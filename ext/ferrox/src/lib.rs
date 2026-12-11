@@ -68,6 +68,7 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     native.define_singleton_method("server_stop", function!(server::server_stop, 1))?;
     native.define_singleton_method("record_respawn", function!(server::record_respawn, 1))?;
     native.define_singleton_method("mark_draining", function!(server::mark_draining, 1))?;
+    native.define_singleton_method("server_heartbeat", function!(server::server_heartbeat, 1))?;
     native.define_singleton_method(
         "server_set_target_workers",
         function!(server::server_set_target_workers, 2),
@@ -153,6 +154,14 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     native.define_singleton_method(
         "control_record_phased_restart",
         function!(control::control_record_phased_restart, 1),
+    )?;
+    native.define_singleton_method(
+        "control_record_watchdog_kill",
+        function!(control::control_record_watchdog_kill, 1),
+    )?;
+    native.define_singleton_method(
+        "control_record_rss_rotation",
+        function!(control::control_record_rss_rotation, 1),
     )?;
     native.define_singleton_method("control_stop", function!(control::control_stop, 1))?;
     native.define_singleton_method(

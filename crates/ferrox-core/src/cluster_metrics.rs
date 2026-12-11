@@ -19,6 +19,8 @@ pub struct SharedChildSlot {
     pub queue_wait_buckets: [AtomicU64; 15],
     pub queue_wait_count: AtomicU64,
     pub queue_wait_sum_ns: AtomicU64,
+    pub rss_bytes: AtomicU64,
+    pub heartbeat_seq: AtomicU64,
 }
 
 #[repr(C, align(64))]
@@ -49,6 +51,8 @@ pub struct ChildMetricsSnapshot {
     pub ready_workers: usize,
     pub worker_respawns: u64,
     pub max_worker_busy_ms: f64,
+    pub rss_bytes: u64,
+    pub heartbeat_seq: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -300,6 +304,8 @@ impl SharedClusterMetrics {
         slot.queue_depth.store(0, Ordering::Release);
         slot.ready_workers.store(0, Ordering::Release);
         slot.max_worker_busy_us.store(0, Ordering::Release);
+        slot.rss_bytes.store(0, Ordering::Release);
+        slot.heartbeat_seq.store(0, Ordering::Release);
     }
 
     /// Atomically banks a crashed/exiting logical child's active slot counters.
@@ -376,6 +382,8 @@ impl SharedClusterMetrics {
             let rw = slot.ready_workers.load(Ordering::Relaxed);
             let resp = slot.worker_respawns.load(Ordering::Relaxed);
             let busy_us = slot.max_worker_busy_us.load(Ordering::Relaxed);
+            let rss_bytes = slot.rss_bytes.load(Ordering::Relaxed);
+            let heartbeat_seq = slot.heartbeat_seq.load(Ordering::Acquire);
 
             children.push(ChildMetricsSnapshot {
                 index: idx,
@@ -390,6 +398,8 @@ impl SharedClusterMetrics {
                 ready_workers: rw,
                 worker_respawns: resp,
                 max_worker_busy_ms: (busy_us as f64) / 1_000.0,
+                rss_bytes,
+                heartbeat_seq,
             });
         }
 

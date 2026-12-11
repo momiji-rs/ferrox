@@ -176,6 +176,8 @@ pub struct MasterControlState {
     pub phased_restart_requested: AtomicBool,
     pub phased_restarting: AtomicBool,
     pub phased_restarts: AtomicU64,
+    pub watchdog_kills: AtomicU64,
+    pub rss_rotations: AtomicU64,
     pub alive_children: AtomicUsize,
     pub pids: Mutex<Vec<i32>>,
     pub cluster_metrics: Option<Arc<SharedClusterMetrics>>,
@@ -210,7 +212,7 @@ fn control_registry() -> &'static Mutex<HashMap<u64, Arc<ControlState>>> {
 }
 
 #[cfg(target_os = "macos")]
-fn current_rss_bytes() -> u64 {
+pub fn current_rss_bytes() -> u64 {
     let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
     let rc = unsafe {
         libc::proc_pid_rusage(
@@ -227,7 +229,7 @@ fn current_rss_bytes() -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-fn current_rss_bytes() -> u64 {
+pub fn current_rss_bytes() -> u64 {
     let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
         return 0;
     };
@@ -247,7 +249,7 @@ fn current_rss_bytes() -> u64 {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn current_rss_bytes() -> u64 {
+pub fn current_rss_bytes() -> u64 {
     0
 }
 
@@ -473,6 +475,8 @@ pub fn control_start_master(
         phased_restart_requested: AtomicBool::new(false),
         phased_restarting: AtomicBool::new(false),
         phased_restarts: AtomicU64::new(0),
+        watchdog_kills: AtomicU64::new(0),
+        rss_rotations: AtomicU64::new(0),
         alive_children: AtomicUsize::new(0),
         pids: Mutex::new(Vec::new()),
         cluster_metrics,
@@ -553,6 +557,24 @@ pub fn control_update_master_processes(control_id: u64, processes: usize) -> Val
     if let Some(state) = control_registry().lock().get(&control_id).cloned() {
         if let ControlTarget::Master(ref master) = state.target {
             master.processes.store(processes, Ordering::Release);
+        }
+    }
+    Ruby::get().unwrap().qnil().as_value()
+}
+
+pub fn control_record_watchdog_kill(control_id: u64) -> Value {
+    if let Some(state) = control_registry().lock().get(&control_id).cloned() {
+        if let ControlTarget::Master(ref master) = state.target {
+            master.watchdog_kills.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    Ruby::get().unwrap().qnil().as_value()
+}
+
+pub fn control_record_rss_rotation(control_id: u64) -> Value {
+    if let Some(state) = control_registry().lock().get(&control_id).cloned() {
+        if let ControlTarget::Master(ref master) = state.target {
+            master.rss_rotations.fetch_add(1, Ordering::Relaxed);
         }
     }
     Ruby::get().unwrap().qnil().as_value()
@@ -1135,7 +1157,7 @@ fn render_stats_json(target: &ControlTarget) -> String {
             let cur_processes = master.processes.load(Ordering::Acquire);
             let _ = write!(
                 out,
-                ",\"port\":{},\"uptime\":{:.3},\"rss_bytes\":{},\"processes\":{},\"workers\":{},\"total_workers\":{},\"alive_children\":{},\"respawns\":{},\"phased_restarts\":{},\"phased_restarting\":{}",
+                ",\"port\":{},\"uptime\":{:.3},\"rss_bytes\":{},\"processes\":{},\"workers\":{},\"total_workers\":{},\"alive_children\":{},\"respawns\":{},\"phased_restarts\":{},\"phased_restarting\":{},\"watchdog_kills\":{},\"rss_rotations\":{}",
                 master.port,
                 uptime,
                 rss_bytes,
@@ -1146,6 +1168,8 @@ fn render_stats_json(target: &ControlTarget) -> String {
                 master.respawns.load(Ordering::Relaxed),
                 master.phased_restarts.load(Ordering::Relaxed),
                 master.phased_restarting.load(Ordering::Relaxed),
+                master.watchdog_kills.load(Ordering::Relaxed),
+                master.rss_rotations.load(Ordering::Relaxed),
             );
             if let Some(ref s) = snap {
                 let _ = write!(
@@ -1186,7 +1210,7 @@ fn render_stats_json(target: &ControlTarget) -> String {
                     }
                     let _ = write!(
                         out,
-                        "{{\"index\":{},\"pid\":{},\"requests_total\":{},\"requests_rejected\":{},\"requests_timed_out\":{},\"responses_aborted\":{},\"in_flight_requests\":{},\"active_connections\":{},\"queue_depth\":{},\"ready_workers\":{},\"worker_respawns\":{},\"max_worker_busy_ms\":{:.3}}}",
+                        "{{\"index\":{},\"pid\":{},\"requests_total\":{},\"requests_rejected\":{},\"requests_timed_out\":{},\"responses_aborted\":{},\"in_flight_requests\":{},\"active_connections\":{},\"queue_depth\":{},\"ready_workers\":{},\"worker_respawns\":{},\"max_worker_busy_ms\":{:.3},\"rss_bytes\":{}}}",
                         c.index,
                         c.pid,
                         c.requests_total,
@@ -1199,6 +1223,7 @@ fn render_stats_json(target: &ControlTarget) -> String {
                         c.ready_workers,
                         c.worker_respawns,
                         c.max_worker_busy_ms,
+                        c.rss_bytes,
                     );
                 }
                 out.push(']');
@@ -1496,6 +1521,28 @@ fn render_prometheus_metrics(target: &ControlTarget) -> String {
                 "ferrox_phased_restarts_total {}",
                 master.phased_restarts.load(Ordering::Relaxed)
             );
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_watchdog_kills_total",
+                "Total hung child process kills triggered by worker_timeout watchdog.",
+                "counter",
+            );
+            let _ = writeln!(
+                out,
+                "ferrox_watchdog_kills_total {}",
+                master.watchdog_kills.load(Ordering::Relaxed)
+            );
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_rss_rotations_total",
+                "Total zero-downtime child process rotations triggered by max_worker_rss.",
+                "counter",
+            );
+            let _ = writeln!(
+                out,
+                "ferrox_rss_rotations_total {}",
+                master.rss_rotations.load(Ordering::Relaxed)
+            );
 
             if let Some(ref cm) = master.cluster_metrics {
                 let snap = cm.snapshot();
@@ -1608,6 +1655,19 @@ fn render_prometheus_metrics(target: &ControlTarget) -> String {
                         out,
                         "ferrox_child_requests_total{{child=\"{}\"}} {}",
                         c.index, c.requests_total
+                    );
+                }
+                write_prom_metric_header(
+                    &mut out,
+                    "ferrox_child_rss_bytes",
+                    "Resident set size in bytes per child process slot.",
+                    "gauge",
+                );
+                for c in &snap.children {
+                    let _ = writeln!(
+                        out,
+                        "ferrox_child_rss_bytes{{child=\"{}\"}} {}",
+                        c.index, c.rss_bytes
                     );
                 }
                 write_prom_metric_header(

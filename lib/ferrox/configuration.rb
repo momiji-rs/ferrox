@@ -81,6 +81,40 @@ module Ferrox
       float_val
     end
 
+    def self.validate_positive_float(name, value)
+      float_val = Float(value)
+      raise ArgumentError, "#{name} must be positive (got #{float_val})" if !float_val.finite? || float_val <= 0
+
+      float_val
+    end
+
+    def self.validate_byte_size(name, value)
+      bytes = case value
+      when Integer
+        value
+      when String
+        str = value.strip
+        unless /\A(\d+(?:\.\d+)?)\s*(k|kb|m|mb|g|gb|b)?\z/i.match(str)
+          raise ArgumentError, "invalid #{name}: #{value.inspect} (expected positive bytes or size like '256MB', '1GB')"
+        end
+
+        num = Float(Regexp.last_match(1))
+        unit = (Regexp.last_match(2) || "b").downcase
+        mult = case unit
+        when "b" then 1
+        when "k", "kb" then 1024
+        when "m", "mb" then 1024 * 1024
+        when "g", "gb" then 1024 * 1024 * 1024
+        end
+        (num * mult).round
+      else
+        raise ArgumentError, "invalid #{name}: #{value.inspect}"
+      end
+      raise ArgumentError, "#{name} must be positive (got #{bytes})" if bytes <= 0
+
+      bytes
+    end
+
     def initialize(&block)
       @options = {}
       @cors_rules = []
@@ -217,6 +251,18 @@ module Ferrox
       return @options[:request_timeout] if val.equal?(UNSET)
 
       @options[:request_timeout] = self.class.validate_non_negative_float("request_timeout", val)
+    end
+
+    def worker_timeout(val = UNSET)
+      return @options[:worker_timeout] if val.equal?(UNSET)
+
+      @options[:worker_timeout] = val.nil? ? nil : self.class.validate_positive_float("worker_timeout", val)
+    end
+
+    def max_worker_rss(val = UNSET)
+      return @options[:max_worker_rss] if val.equal?(UNSET)
+
+      @options[:max_worker_rss] = val.nil? ? nil : self.class.validate_byte_size("max_worker_rss", val)
     end
 
     def queue_depth(val = UNSET)

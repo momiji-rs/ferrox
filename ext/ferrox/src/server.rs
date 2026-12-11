@@ -224,6 +224,12 @@ pub fn record_respawn(server_id: u64) -> Value {
     if let Some(state) = get_server(server_id) {
         state.stats.respawns.fetch_add(1, Ordering::Relaxed);
         state.sync_shared_slot();
+        if let Some((ref cm, raw_idx)) = state.shared_slot {
+            if let Some(slot) = cm.raw_slot(raw_idx) {
+                slot.rss_bytes
+                    .store(crate::control::current_rss_bytes(), Ordering::Relaxed);
+            }
+        }
     }
     Ruby::get().unwrap().qnil().as_value()
 }
@@ -231,6 +237,20 @@ pub fn record_respawn(server_id: u64) -> Value {
 pub fn mark_draining(server_id: u64) -> Value {
     if let Some(state) = get_server(server_id) {
         state.draining.store(true, Ordering::SeqCst);
+    }
+    Ruby::get().unwrap().qnil().as_value()
+}
+
+pub fn server_heartbeat(server_id: u64) -> Value {
+    if let Some(state) = get_server(server_id) {
+        state.sync_shared_slot();
+        if let Some((ref cm, raw_idx)) = state.shared_slot {
+            if let Some(slot) = cm.raw_slot(raw_idx) {
+                slot.rss_bytes
+                    .store(crate::control::current_rss_bytes(), Ordering::Relaxed);
+                slot.heartbeat_seq.fetch_add(1, Ordering::Release);
+            }
+        }
     }
     Ruby::get().unwrap().qnil().as_value()
 }
@@ -382,6 +402,8 @@ pub fn cluster_metrics_snapshot(ruby: &Ruby, id: u64) -> Result<RHash, Error> {
         ch.aset(ruby.to_symbol("ready_workers"), c.ready_workers)?;
         ch.aset(ruby.to_symbol("worker_respawns"), c.worker_respawns)?;
         ch.aset(ruby.to_symbol("max_worker_busy_ms"), c.max_worker_busy_ms)?;
+        ch.aset(ruby.to_symbol("rss_bytes"), c.rss_bytes)?;
+        ch.aset(ruby.to_symbol("heartbeat_seq"), c.heartbeat_seq)?;
         children.push(ch)?;
     }
     h.aset(ruby.to_symbol("children"), children)?;
@@ -1048,6 +1070,12 @@ pub fn server_start(
         threads: Mutex::new(Vec::with_capacity(num_shards)),
     });
     state.sync_shared_slot();
+    if let Some((ref cm, raw_idx)) = state.shared_slot {
+        if let Some(slot) = cm.raw_slot(raw_idx) {
+            slot.rss_bytes
+                .store(crate::control::current_rss_bytes(), Ordering::Relaxed);
+        }
+    }
 
     for (shard_id, poll) in shard_polls.into_iter().enumerate() {
         let handle = Arc::clone(&state.io_shards[shard_id]);

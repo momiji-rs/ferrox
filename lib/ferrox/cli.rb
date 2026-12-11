@@ -23,6 +23,8 @@ module Ferrox
       header_timeout
       keepalive_timeout
       request_timeout
+      worker_timeout
+      max_worker_rss
       queue_depth
       pidfile
       control_bind
@@ -53,6 +55,8 @@ module Ferrox
               --header-timeout SEC         Request header timeout in seconds (default: 5.0)
               --keepalive-timeout SEC      Keep-alive idle timeout in seconds (default: 30.0)
               --request-timeout SEC        Request execution timeout in seconds (default: 30.0)
+              --worker-timeout SEC         Kill and replace hung child worker processes after SEC seconds
+              --max-worker-rss SIZE        Gracefully rotate child worker process above SIZE (e.g. 512MB)
               --[no-]log-requests          Log each request to stderr
               --check                      Check Ractor shareability of the app and exit
           -v, --version                    Print version and exit
@@ -90,6 +94,8 @@ module Ferrox
       --header-timeout
       --keepalive-timeout
       --request-timeout
+      --worker-timeout
+      --max-worker-rss
     ].freeze
 
     def self.parse(argv, env = ENV)
@@ -251,6 +257,10 @@ module Ferrox
         options[:keepalive_timeout] = Ferrox::Configuration.validate_non_negative_float("keepalive_timeout", Float(val))
       when "--request-timeout"
         options[:request_timeout] = Ferrox::Configuration.validate_non_negative_float("request_timeout", Float(val))
+      when "--worker-timeout"
+        options[:worker_timeout] = Ferrox::Configuration.validate_positive_float("worker_timeout", Float(val))
+      when "--max-worker-rss"
+        options[:max_worker_rss] = Ferrox::Configuration.validate_byte_size("max_worker_rss", val)
       end
     end
     private_class_method :apply_option

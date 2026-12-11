@@ -314,6 +314,8 @@ module Ferrox
       header_timeout: 5.0,
       keepalive_timeout: 30.0,
       request_timeout: 30.0,
+      worker_timeout: nil,
+      max_worker_rss: nil,
       queue_depth: 1024,
       pidfile: nil,
       control_bind: nil,
@@ -340,7 +342,8 @@ module Ferrox
 
     attr_reader :host, :port, :ports, :processes, :max_processes, :workers, :max_workers, :mode,
                 :pidfile, :unix, :tls_cert, :tls_key, :child_pids, :control_bind, :control_port,
-                :preload_app, :directory, :phased_restarts
+                :preload_app, :directory, :phased_restarts, :worker_timeout, :max_worker_rss,
+                :watchdog_kills, :rss_rotations
 
     def initialize(
       app = nil,
@@ -361,6 +364,8 @@ module Ferrox
       header_timeout: UNSET,
       keepalive_timeout: UNSET,
       request_timeout: UNSET,
+      worker_timeout: UNSET,
+      max_worker_rss: UNSET,
       queue_depth: UNSET,
       pidfile: UNSET,
       control_bind: UNSET,
@@ -451,6 +456,10 @@ module Ferrox
       @header_timeout = resolve.call(header_timeout, :header_timeout)
       @keepalive_timeout = resolve.call(keepalive_timeout, :keepalive_timeout)
       @request_timeout = resolve.call(request_timeout, :request_timeout)
+      raw_wt = resolve.call(worker_timeout, :worker_timeout)
+      @worker_timeout = raw_wt.nil? ? nil : Ferrox::Configuration.validate_positive_float("worker_timeout", raw_wt)
+      raw_rss = resolve.call(max_worker_rss, :max_worker_rss)
+      @max_worker_rss = raw_rss.nil? ? nil : Ferrox::Configuration.validate_byte_size("max_worker_rss", raw_rss)
       @queue_depth = resolve.call(queue_depth, :queue_depth)
       @pidfile = resolve.call(pidfile, :pidfile)
       @control_bind = resolve.call(control_bind, :control_bind)
@@ -547,12 +556,17 @@ module Ferrox
       @worker_supervisor_thread = nil
       @supervisor_thread = nil
       @scale_poller_thread = nil
+      @child_heartbeat_thread = nil
       @scale_mutex = Mutex.new
       @scale_wakeup_r = nil
       @scale_wakeup_w = nil
       @stopping = false
       @respawns = 0
       @phased_restarts = 0
+      @watchdog_kills = 0
+      @rss_rotations = 0
+      @child_watchdog_state = {}
+      @last_health_check_at = 0.0
       @phased_restart_requested = false
       @phased_restart_mutex = Mutex.new
       @phased_restart_thread = nil
@@ -701,6 +715,8 @@ module Ferrox
           pids: live_pids,
           respawns: @respawns,
           phased_restarts: @phased_restarts,
+          watchdog_kills: @watchdog_kills,
+          rss_rotations: @rss_rotations,
           port: @port,
           control_port: @control_port,
           mode: @mode,
@@ -811,6 +827,7 @@ module Ferrox
       exit_ch = nil
       sup_thread = nil
       scale_thread = nil
+      hb_thread = nil
       @stop_mutex.synchronize do
         return unless @server_id
 
@@ -828,12 +845,15 @@ module Ferrox
         @worker_supervisor_thread = nil
         scale_thread = @scale_poller_thread
         @scale_poller_thread = nil
+        hb_thread = @child_heartbeat_thread
+        @child_heartbeat_thread = nil
         remove_pidfile!
       end
 
       wake_scale_poller!
       invoke_main_hook(@before_shutdown, self)
       scale_thread&.join
+      hb_thread&.join
       close_scale_wakeup_pipe!
       if exit_ch
         begin
@@ -948,7 +968,7 @@ module Ferrox
     end
 
     def wait
-      if @processes > 1 && @child_pids
+      if @multiprocess && @child_pids
         @supervisor_thread&.join
         pids = @workers_mutex.synchronize { @child_pids.compact }
         pids.each do |pid|
@@ -1749,6 +1769,7 @@ module Ferrox
       ready_r, ready_w = IO.pipe
       pid = Process.fork do
         ready_r.close
+        close_scale_wakeup_pipe!
         Native.control_detach_in_child(ctrl_id) if ctrl_id
         @control_id = nil
         @control_port = nil
@@ -1757,6 +1778,9 @@ module Ferrox
         @multiprocess = false
         @child_pids = nil
         @draining_pids = nil
+        @child_watchdog_state = nil
+        @watchdog_kills = 0
+        @rss_rotations = 0
         @master_listener_fd = nil
         @master_extra_binds = nil
         @pidfile = nil
@@ -1771,6 +1795,7 @@ module Ferrox
         load_deferred_app! if @app.nil?
         trap_child_signals
         invoke_main_hook(@after_fork, idx)
+        init_scale_wakeup_pipe!
         start_single_process(
           listener_fd: fd_for_child,
           shared_listener: true,
@@ -1779,6 +1804,8 @@ module Ferrox
           child_index: idx,
           metrics_slot: metrics_slot
         )
+        Native.server_heartbeat(@server_id)
+        start_child_heartbeat_thread
         Native.close_fd(fd_for_child)
         extra_binds&.each { |eb| Native.close_fd(eb[:listener_fd]) if eb[:listener_fd] }
         ready_w.write("R")
@@ -1832,6 +1859,7 @@ module Ferrox
           break if @stopping
 
           process_pending_scale_events!
+          check_child_health!
 
           if @phased_restart_requested || (@control_id && Native.control_take_phased_restart(@control_id))
             @phased_restart_requested = false
@@ -1965,6 +1993,167 @@ module Ferrox
     rescue StandardError
       stop
       raise
+    end
+
+    def start_child_heartbeat_thread
+      return unless @server_id && @scale_wakeup_r
+
+      hb_interval = [[(@worker_timeout || 2.0) / 4.0, 0.05].max, 0.5].min
+      @child_heartbeat_thread = Thread.new do
+        until @stopping
+          IO.select([@scale_wakeup_r], nil, nil, hb_interval) rescue nil
+          break if @stopping || @server_id.nil?
+
+          Native.server_heartbeat(@server_id)
+        end
+      end
+    end
+
+    def check_child_health!
+      return if @stopping || @cluster_metrics_id.nil? || (!@worker_timeout && !@max_worker_rss)
+      return if @phased_restart_mutex.locked?
+
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      return if (now - @last_health_check_at) < 0.05
+
+      @last_health_check_at = now
+      snap = Native.cluster_metrics_snapshot(@cluster_metrics_id)
+      children = snap[:children]
+      return unless children
+
+      children.each do |c|
+        idx = c[:index]
+        cur_pid = @workers_mutex.synchronize { idx < @processes ? @child_pids[idx] : nil }
+        next unless cur_pid && cur_pid > 0 && c[:pid] == cur_pid
+
+        state = @child_watchdog_state[idx]
+        if state.nil? || state[:pid] != cur_pid
+          @child_watchdog_state[idx] = {
+            pid: cur_pid,
+            seq: c[:heartbeat_seq],
+            booted_at: now,
+            last_seen_at: now
+          }
+          next
+        end
+
+        if c[:heartbeat_seq] > state[:seq]
+          state[:seq] = c[:heartbeat_seq]
+          state[:last_seen_at] = now
+        end
+
+        if @worker_timeout
+          hb_stale = (now - state[:last_seen_at]) >= @worker_timeout
+          busy_hung = c[:max_worker_busy_ms] > 0 && (c[:max_worker_busy_ms] / 1000.0) >= @worker_timeout
+          if hb_stale || busy_hung
+            watchdog_replace_child(idx, cur_pid)
+            return
+          end
+        end
+
+        if @max_worker_rss && c[:rss_bytes] > @max_worker_rss && (now - state[:booted_at]) >= 0.2
+          rss_rotate_child(idx, cur_pid)
+          return
+        end
+      end
+    rescue StandardError => e
+      warn("[ferrox] child health check error: #{e.class}: #{e.message}")
+    end
+
+    def watchdog_replace_child(idx, expected_pid)
+      @phased_restart_mutex.synchronize do
+        return if @stopping || @master_listener_fd.nil?
+
+        actual = @workers_mutex.synchronize { idx < @processes ? @child_pids[idx] : nil }
+        return unless actual == expected_pid
+
+        @workers_mutex.synchronize do
+          @draining_pids[expected_pid] = { raw_slot: nil, done: false }
+          @child_pids[idx] = nil
+          @watchdog_kills += 1
+          @respawns += 1
+        end
+        Native.control_record_watchdog_kill(@control_id) if @control_id
+        invoke_main_hook(@on_worker_exit, idx, :worker_timeout)
+        begin
+          Process.kill("KILL", expected_pid)
+        rescue Errno::ESRCH, Errno::ECHILD
+          nil
+        end
+        begin
+          Process.waitpid(expected_pid)
+        rescue Errno::ECHILD, Errno::EINTR
+          nil
+        end
+        @workers_mutex.synchronize { @draining_pids.delete(expected_pid) }
+        Native.cluster_metrics_bank_slot(@cluster_metrics_id, idx) if @cluster_metrics_id
+
+        unless @stopping
+          new_pid = fork_child_process(
+            idx,
+            @master_listener_fd,
+            @control_id,
+            @cluster_metrics_id,
+            extra_binds: @master_extra_binds
+          )
+          @workers_mutex.synchronize do
+            @child_pids[idx] = new_pid if @child_pids && idx < @processes
+            @child_backoff.record_boot(idx)
+          end
+        end
+        if @control_id
+          live = @workers_mutex.synchronize { @child_pids.compact }
+          Native.control_update_master(@control_id, true, false, @respawns, live)
+        end
+        @child_watchdog_state.delete(idx)
+      end
+    end
+
+    def rss_rotate_child(idx, expected_pid, grace_timeout: 5.0)
+      @phased_restart_mutex.synchronize do
+        return if @stopping || @master_listener_fd.nil?
+
+        actual = @workers_mutex.synchronize { idx < @processes ? @child_pids[idx] : nil }
+        return unless actual == expected_pid
+
+        shadow_slot = @cluster_metrics_id ? Native.cluster_metrics_shadow_slot(@cluster_metrics_id, idx) : nil
+        new_pid = fork_child_process(
+          idx,
+          @master_listener_fd,
+          @control_id,
+          @cluster_metrics_id,
+          extra_binds: @master_extra_binds,
+          metrics_slot: shadow_slot
+        )
+
+        if @stopping
+          drain_or_kill_pid(new_pid, 1.0)
+          return
+        end
+
+        old_raw_slot = @cluster_metrics_id ? Native.cluster_metrics_promote_shadow(@cluster_metrics_id, idx) : nil
+        @workers_mutex.synchronize do
+          @child_pids[idx] = new_pid
+          @draining_pids[expected_pid] = { raw_slot: old_raw_slot, done: false }
+          @child_backoff.record_boot(idx)
+          @rss_rotations += 1
+        end
+        Native.control_record_rss_rotation(@control_id) if @control_id
+
+        if @control_id
+          live = @workers_mutex.synchronize { @child_pids.compact }
+          Native.control_update_master(@control_id, true, false, @respawns, live)
+        end
+
+        drain_or_kill_pid(expected_pid, grace_timeout) do
+          @workers_mutex.synchronize { @draining_pids[expected_pid]&.[](:done) }
+        end
+        @workers_mutex.synchronize { @draining_pids.delete(expected_pid) }
+        if @cluster_metrics_id && !old_raw_slot.nil?
+          Native.cluster_metrics_bank_raw_slot(@cluster_metrics_id, old_raw_slot)
+        end
+        @child_watchdog_state.delete(idx)
+      end
     end
 
     def stop_multiprocess_children(pids, listener_fd, extra_binds = [])
@@ -2115,6 +2304,7 @@ module Ferrox
           break if @stopping
 
           process_pending_scale_events!
+          check_child_health!
         end
       end
     end

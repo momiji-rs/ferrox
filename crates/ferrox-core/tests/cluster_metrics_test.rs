@@ -211,3 +211,23 @@ fn dynamic_capacity_scales_up_and_down_monotonically() {
     assert_eq!(down_snap.children.len(), 1);
     assert_eq!(down_snap.requests_total, 100);
 }
+
+#[test]
+fn rss_and_heartbeat_propagate_and_reset_on_bank() {
+    let cm = SharedClusterMetrics::new(2).unwrap();
+    let slot = cm.slot(0).unwrap();
+    slot.pid.store(777, Ordering::Release);
+    slot.rss_bytes.store(64 * 1024 * 1024, Ordering::Relaxed);
+    slot.heartbeat_seq.fetch_add(5, Ordering::Release);
+
+    let snap = cm.snapshot();
+    assert_eq!(snap.children[0].pid, 777);
+    assert_eq!(snap.children[0].rss_bytes, 64 * 1024 * 1024);
+    assert_eq!(snap.children[0].heartbeat_seq, 5);
+
+    cm.bank_and_reset_slot(0);
+    let after = cm.snapshot();
+    assert_eq!(after.children[0].pid, 0);
+    assert_eq!(after.children[0].rss_bytes, 0);
+    assert_eq!(after.children[0].heartbeat_seq, 0);
+}
