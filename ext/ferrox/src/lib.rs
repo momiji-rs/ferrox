@@ -6,6 +6,7 @@ mod control;
 mod env_strings;
 mod gvl;
 mod io_shard;
+mod logger;
 mod server;
 mod transport;
 mod worker;
@@ -80,6 +81,13 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     native.define_singleton_method("cache_clear", function!(cache::cache_clear, 1))?;
     native.define_singleton_method("cache_size", function!(cache::cache_size, 1))?;
     native.define_singleton_method("cache_destroy", function!(cache::cache_destroy, 1))?;
+
+    native.define_singleton_method("logger_create", function!(logger::logger_create, 2))?;
+    native.define_singleton_method("logger_write", function!(logger::logger_write, 2))?;
+    native.define_singleton_method("logger_flush", function!(logger::logger_flush, 1))?;
+    native.define_singleton_method("logger_reopen", function!(logger::logger_reopen, 1))?;
+    native.define_singleton_method("logger_stats", function!(logger::logger_stats, 1))?;
+    native.define_singleton_method("logger_close", function!(logger::logger_close, 1))?;
 
     let worker_class = native.define_class("Worker", ruby.class_object())?;
     worker_class.define_singleton_method("new", function!(worker::NativeWorker::new, 3))?;
