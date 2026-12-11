@@ -77,6 +77,7 @@ struct Conn {
     write_pos: usize,
     state: ConnState,
     keep_alive: bool,
+    pending_read: bool,
 }
 
 impl Conn {
@@ -90,6 +91,7 @@ impl Conn {
             write_pos: 0,
             state: ConnState::Reading,
             keep_alive: true,
+            pending_read: false,
         }
     }
 }
@@ -109,6 +111,7 @@ struct ShardRunner {
     to_read: Vec<usize>,
     to_write: Vec<usize>,
     to_close: Vec<usize>,
+    to_mark_readable: Vec<usize>,
     local_bufs: Vec<Vec<u8>>,
     scratch_resps: Vec<ReadyResponse>,
     scratch_new_conns: Vec<mio::net::TcpStream>,
@@ -136,6 +139,7 @@ pub fn run_io_shard(
         to_read: Vec::with_capacity(128),
         to_write: Vec::with_capacity(128),
         to_close: Vec::with_capacity(32),
+        to_mark_readable: Vec::with_capacity(64),
         local_bufs: Vec::with_capacity(MAX_LOCAL_BUFS),
         scratch_resps: Vec::with_capacity(128),
         scratch_new_conns: Vec::with_capacity(64),
@@ -338,6 +342,7 @@ impl ShardRunner {
         self.to_read.clear();
         self.to_write.clear();
         self.to_close.clear();
+        self.to_mark_readable.clear();
 
         for event in self.events.iter() {
             let token = event.token();
@@ -352,14 +357,26 @@ impl ShardRunner {
                 self.to_close.push(conn_id);
                 continue;
             }
-            if event.is_writable() && conn.state == ConnState::Writing {
+            if (event.is_writable() || event.is_write_closed()) && conn.state == ConnState::Writing
+            {
                 self.to_write.push(conn_id);
             }
-            if (event.is_readable() || event.is_read_closed()) && conn.state == ConnState::Reading {
-                self.to_read.push(conn_id);
+            if event.is_readable() || event.is_read_closed() {
+                if conn.state == ConnState::Reading {
+                    self.to_read.push(conn_id);
+                } else {
+                    // Preserve edge-triggered (EPOLLET) readability while InFlight or Writing.
+                    self.to_mark_readable.push(conn_id);
+                }
             }
         }
 
+        for i in 0..self.to_mark_readable.len() {
+            let conn_id = self.to_mark_readable[i];
+            if let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) {
+                conn.pending_read = true;
+            }
+        }
         for i in 0..self.to_close.len() {
             self.close_conn(self.to_close[i]);
         }
@@ -413,7 +430,8 @@ impl ShardRunner {
                     Token(conn_id),
                     Interest::READABLE,
                 );
-                if conn.read_pos < conn.read_buf.len() {
+                if conn.read_pos < conn.read_buf.len() || conn.pending_read {
+                    conn.pending_read = false;
                     self.ready_queue.push_back(conn_id);
                 }
                 if let Some(wb) = recycled {
@@ -438,7 +456,8 @@ impl ShardRunner {
                 let recycled = conn.write_buf.take();
                 conn.write_pos = 0;
                 conn.state = ConnState::Reading;
-                if conn.read_pos < conn.read_buf.len() {
+                if conn.read_pos < conn.read_buf.len() || conn.pending_read {
+                    conn.pending_read = false;
                     self.ready_queue.push_back(conn_id);
                 }
                 if let Some(wb) = recycled {
@@ -479,6 +498,7 @@ impl ShardRunner {
         if conn.state != ConnState::Reading {
             return;
         }
+        conn.pending_read = false;
 
         let mut eof = false;
         loop {

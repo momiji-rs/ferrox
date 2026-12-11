@@ -16,6 +16,9 @@ class HttpProtocolTest < Minitest::Test
       case path
       when "/ping"
         [200, { "content-type" => "text/plain" }, ["pong"]]
+      when "/slow_ping"
+        sleep 0.03
+        [200, { "content-type" => "text/plain" }, ["slow-pong"]]
       when "/echo_body"
         body = env["rack.input"].read
         [200, { "content-type" => "text/plain" }, ["#{method}:#{body.bytesize}:#{body}"]]
@@ -48,10 +51,17 @@ class HttpProtocolTest < Minitest::Test
   end
 
   def connect_tcp(rcvbuf: nil)
-    sock = TCPSocket.new("127.0.0.1", @port)
-    sock.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
-    sock.setsockopt(Socket::SOL_SOCKET, Socket::SO_RCVBUF, rcvbuf) if rcvbuf
-    sock
+    if rcvbuf
+      sock = Socket.new(:INET, :STREAM, 0)
+      sock.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
+      sock.setsockopt(Socket::SOL_SOCKET, Socket::SO_RCVBUF, rcvbuf)
+      sock.connect(Socket.sockaddr_in(@port, "127.0.0.1"))
+      sock
+    else
+      sock = TCPSocket.new("127.0.0.1", @port)
+      sock.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
+      sock
+    end
   end
 
   # Reads a single HTTP/1.x response from `sock`, starting with any `buf` leftover
@@ -507,10 +517,12 @@ class HttpProtocolTest < Minitest::Test
   end
 
   def test_large_1m_response_backpressure_and_aborted_client_recovery
-    # 1) Full 1 MiB response read cleanly under small SO_RCVBUF backpressure, then reuse keep-alive
-    sock = connect_tcp(rcvbuf: 8192)
+    # 1) Full 1 MiB response read cleanly under constrained SO_RCVBUF backpressure (128 KiB, set pre-connect
+    #    above Linux's 64 KiB loopback MTU to avoid kernel SWS stalls), then reuse keep-alive.
+    sock = connect_tcp(rcvbuf: 131_072)
     sock.write("GET /large_1m HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
     sock.flush
+    sleep 0.02
 
     code, _line, headers, body, buf = read_raw_response(sock, +"", timeout: 5.0)
     assert_equal 200, code
@@ -527,7 +539,7 @@ class HttpProtocolTest < Minitest::Test
     sock.close
 
     # 2) Aborted client mid-1 MiB response
-    aborted = connect_tcp(rcvbuf: 4096)
+    aborted = connect_tcp(rcvbuf: 131_072)
     aborted.write("GET /large_1m HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
     aborted.flush
     aborted.wait_readable(3.0)
@@ -552,5 +564,26 @@ class HttpProtocolTest < Minitest::Test
     sock&.close
     aborted&.close
     healthy&.close
+  end
+
+  def test_pipelined_request_arriving_while_inflight_epollet
+    sock = connect_tcp
+    sock.write("GET /slow_ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    sock.flush
+    # Send second request while the first is still InFlight on the server
+    sleep 0.008
+    sock.write("GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    sock.flush
+
+    code1, _line1, _h1, body1, buf = read_raw_response(sock)
+    assert_equal 200, code1
+    assert_equal "slow-pong", body1
+
+    code2, _line2, _h2, body2, leftover = read_raw_response(sock, buf)
+    assert_equal 200, code2
+    assert_equal "pong", body2
+    assert_equal "", leftover
+  ensure
+    sock&.close
   end
 end
