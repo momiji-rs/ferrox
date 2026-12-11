@@ -10,7 +10,7 @@ end
 require_relative "ferrox/server"
 
 module Ferrox
-  VERSION = "0.1.0"
+  VERSION = "0.2.0"
 
   autoload :Scheduler, File.expand_path("ferrox/scheduler", __dir__)
   autoload :Cache, File.expand_path("ferrox/cache", __dir__)

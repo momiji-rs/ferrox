@@ -292,7 +292,7 @@ Verified baseline coverage:
 
 ## Project Status
 
-> Ferrox (`0.1.0` + `main`) includes full Rack 3 HTTP/1.1 & HTTP/2 (`h2` + `h2c` ALPN), streaming responses, zero-copy `sendfile(2)`, full/partial `rack.hijack` & WebSockets, native `rustls` TLS, Unix domain sockets, bounded queue/timeout hardening, near-VM-floor cold startup (`~43 ms` default / `~13–14 ms` `--disable-gems`), CLI/Rackup/Rails integration, CI across Linux & macOS, and precompiled native gem packaging (`release.yml`) across 6 Linux (glibc/musl) and macOS architectures.
+> Ferrox (`0.2.0`) includes full Rack 3 HTTP/1.1 & HTTP/2 (`h2` + `h2c` ALPN), streaming responses, zero-copy `sendfile(2)`, full/partial `rack.hijack` & WebSockets, native `rustls` TLS, Unix domain sockets, bounded queue/timeout hardening, near-VM-floor cold startup (`~43 ms` default / `~13–14 ms` `--disable-gems`), CLI/Rackup/Rails integration, CI across Linux & macOS, and precompiled native gem packaging (`release.yml`) across 6 Linux (glibc/musl) and macOS architectures.
 
 ---
 
