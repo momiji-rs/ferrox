@@ -11,6 +11,11 @@ on:
         required: true
         type: boolean
         default: false
+      release_tag:
+        description: "Optional existing GitHub Release tag (e.g. v0.5.0) to republish verified assets without rebuilding"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -18,6 +23,7 @@ permissions:
 jobs:
   build-source-gem:
     name: Build source gem (ruby)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.release_tag == '' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -36,6 +42,7 @@ jobs:
 
   build-native-gems:
     name: Build native gem (${{ matrix.platform }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.release_tag == '' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -69,6 +76,7 @@ jobs:
   smoke-test-native-gems:
     name: Smoke-test ${{ matrix.name }}
     needs: build-native-gems
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.release_tag == '' }}
     runs-on: ${{ matrix.runs-on }}
     strategy:
       fail-fast: false
@@ -114,7 +122,12 @@ jobs:
   publish:
     name: Publish gems
     needs: [build-source-gem, smoke-test-native-gems]
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
+    if: >-
+      always() && (
+        (startsWith(github.ref, 'refs/tags/v') && needs.build-source-gem.result == 'success' && needs.smoke-test-native-gems.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.release_tag == '' && needs.build-source-gem.result == 'success' && needs.smoke-test-native-gems.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.release_tag != '')
+      )
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -126,14 +139,24 @@ jobs:
         with:
           ruby-version: "4.0"
       - uses: actions/download-artifact@v8
+        if: ${{ inputs.release_tag == '' }}
         with:
           pattern: gem-*
           path: dist
           merge-multiple: true
       - name: Generate SHA256 checksums
+        if: ${{ inputs.release_tag == '' }}
         run: |
           (cd dist && sha256sum *.gem > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
+      - name: Download and verify gems from existing GitHub Release
+        if: ${{ inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist
+          gh release download "${{ inputs.release_tag }}" --dir dist --pattern "*.gem" --pattern "SHA256SUMS.txt"
+          (cd dist && sha256sum -c SHA256SUMS.txt)
       - name: Upload gems to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -149,5 +172,29 @@ jobs:
       - name: Push gems to RubyGems
         run: |
           for f in dist/*.gem; do
-            gem push "$f"
+            attempt=1
+            max_attempts=5
+            while true; do
+              echo "Pushing $f (attempt $attempt/$max_attempts)..."
+              set +e
+              out=$(gem push "$f" 2>&1)
+              status=$?
+              set -e
+              echo "$out"
+              if [ "$status" -eq 0 ]; then
+                break
+              fi
+              if echo "$out" | grep -qi "Repushing of gem versions is not allowed"; then
+                echo "Skipping $f: already published on RubyGems."
+                break
+              fi
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                echo "Failed to push $f after $max_attempts attempts."
+                exit "$status"
+              fi
+              sleep_secs=$((attempt * 5))
+              echo "Transient push failure for $f; retrying in ${sleep_secs}s..."
+              sleep "$sleep_secs"
+              attempt=$((attempt + 1))
+            done
           done
