@@ -1920,6 +1920,10 @@ module Ferrox
               fiber_hijack = allow_full_hijack ? Hijack.new(worker, 0, nil) : nil
               fiber_early_hints = early_hints ? EarlyHints.new(worker, 0) : nil
               loop do
+                unless cur_env
+                  Fiber.yield
+                  next
+                end
                 cid = cur_id
                 env = cur_env
                 cur_id = nil

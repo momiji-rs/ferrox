@@ -4,9 +4,11 @@ module Ferrox
   class Scheduler
     def initialize(worker = nil)
       @worker = worker
+      @mu = Mutex.new
       @timers = []
       @min_deadline = nil
       @ready = []
+      @ready_set = {}.compare_by_identity
       @waiting_ios = []
       @blocked = {}.compare_by_identity
       @batch_pending = false
@@ -19,30 +21,38 @@ module Ferrox
     def kernel_sleep(duration = nil)
       if duration.nil?
         fiber = Fiber.current
-        @blocked[fiber] = true
+        @mu.synchronize { @blocked[fiber] = true }
         begin
           Fiber.yield
         ensure
-          @blocked.delete(fiber)
+          @mu.synchronize { @blocked.delete(fiber) }
         end
         return
       end
 
       secs = duration.to_f
       if secs <= 0.0
-        @ready << Fiber.current
+        fiber = Fiber.current
+        @mu.synchronize do
+          unless @ready_set[fiber]
+            @ready_set[fiber] = true
+            @ready << fiber
+          end
+        end
         Fiber.yield
         return
       end
 
       deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + secs
       timer_entry = [deadline, Fiber.current, true]
-      @timers << timer_entry
-      @min_deadline = deadline if @min_deadline.nil? || deadline < @min_deadline
+      @mu.synchronize do
+        @timers << timer_entry
+        @min_deadline = deadline if @min_deadline.nil? || deadline < @min_deadline
+      end
       begin
         Fiber.yield
       ensure
-        timer_entry[2] = false
+        @mu.synchronize { timer_entry[2] = false }
       end
     end
 
@@ -54,25 +64,43 @@ module Ferrox
 
     def block(_blocker, timeout = nil)
       fiber = Fiber.current
-      @blocked[fiber] = true
       timer_entry = nil
-      if timeout
-        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout.to_f
-        timer_entry = [deadline, fiber, true]
-        @timers << timer_entry
-        @min_deadline = deadline if @min_deadline.nil? || deadline < @min_deadline
+      @mu.synchronize do
+        if timeout
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout.to_f
+          timer_entry = [deadline, fiber, true]
+          @timers << timer_entry
+          @min_deadline = deadline if @min_deadline.nil? || deadline < @min_deadline
+          @blocked[fiber] = timer_entry
+        else
+          @blocked[fiber] = true
+        end
       end
       begin
         Fiber.yield
       ensure
-        @blocked.delete(fiber)
-        timer_entry[2] = false if timer_entry
+        @mu.synchronize do
+          @blocked.delete(fiber)
+          timer_entry[2] = false if timer_entry
+        end
       end
     end
 
     def unblock(_blocker, fiber)
-      @ready << fiber
-      @worker&.wake
+      should_wake = false
+      @mu.synchronize do
+        entry = @blocked[fiber]
+        return unless entry
+
+        entry[2] = false if entry.is_a?(Array)
+        unless @ready_set[fiber]
+          @ready_set[fiber] = true
+          @ready << fiber
+        end
+        @blocked.delete(fiber)
+        should_wake = true
+      end
+      @worker&.wake if should_wake
     end
 
     def fiber_interrupt(fiber, exception)
@@ -80,14 +108,18 @@ module Ferrox
     end
 
     def has_pending?
-      @batch_pending || !@timers.empty? || !@ready.empty? || !@waiting_ios.empty? || !@blocked.empty?
+      @mu.synchronize do
+        @batch_pending || !@timers.empty? || !@ready.empty? || !@waiting_ios.empty? || !@blocked.empty?
+      end
     end
 
     def next_timeout_us(default_us = 50_000)
-      return 0 unless @ready.empty?
-      return 500 unless @waiting_ios.empty?
+      min_deadline = @mu.synchronize do
+        return 0 unless @ready.empty?
+        return 500 unless @waiting_ios.empty?
 
-      min_deadline = @min_deadline
+        @min_deadline
+      end
       return default_us unless min_deadline
 
       now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -106,32 +138,58 @@ module Ferrox
     end
 
     def resume_due_work!
-      min_dl = @min_deadline
-      if min_dl && !@timers.empty?
-        now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        if now >= min_dl
-          remaining = []
-          new_min = nil
+      batch = nil
+      @mu.synchronize do
+        min_dl = @min_deadline
+        if min_dl && !@timers.empty?
+          now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          if now >= min_dl
+            remaining = []
+            new_min = nil
 
-          @timers.each do |entry|
-            next unless entry[2]
+            @timers.each do |entry|
+              next unless entry[2]
 
-            d = entry[0]
-            if d <= now
-              @ready << entry[1]
-            else
-              remaining << entry
-              new_min = d if new_min.nil? || d < new_min
+              d = entry[0]
+              if d <= now
+                entry[2] = false
+                fiber = entry[1]
+                @blocked.delete(fiber)
+                unless @ready_set[fiber]
+                  @ready_set[fiber] = true
+                  @ready << fiber
+                end
+              else
+                remaining << entry
+                new_min = d if new_min.nil? || d < new_min
+              end
             end
-          end
 
-          @timers = remaining
-          @min_deadline = new_min
+            @timers = remaining
+            @min_deadline = new_min
+          end
+        end
+
+        unless @ready.empty?
+          batch = @ready.dup
+          @ready.clear
+          @ready_set.clear
         end
       end
 
-      while (f = @ready.shift)
-        f.resume if f.alive?
+      if batch
+        len = batch.length
+        i = 0
+        begin
+          while i < len
+            @batch_pending = (i + 1) < len
+            f = batch[i]
+            f.resume if f.alive?
+            i += 1
+          end
+        ensure
+          @batch_pending = false
+        end
       end
 
       resume_ready_ios! unless @waiting_ios.empty?

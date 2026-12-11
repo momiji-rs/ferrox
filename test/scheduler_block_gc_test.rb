@@ -142,5 +142,19 @@ class SchedulerBlockGcTest < Minitest::Test
     scheduler.resume_due_work!
     assert_equal 1, state[:timed_resumed]
     refute_predicate scheduler, :has_pending?
+
+    # Simultaneous timeout expiry + unblock must resume the fiber exactly once
+    race_resumed = 0
+    f_race = scheduler.fiber do
+      scheduler.block(blocker, 0.02)
+      race_resumed += 1
+    end
+    f_race.resume
+    sleep 0.03
+    scheduler.unblock(blocker, f_race)
+    scheduler.resume_due_work!
+    scheduler.resume_due_work!
+    assert_equal 1, race_resumed
+    refute_predicate scheduler, :has_pending?
   end
 end
