@@ -272,7 +272,7 @@ impl ShardRunner {
             self.drain_hijacks();
             self.drain_responses();
 
-            let shutdown = self.server.shutdown.load(Ordering::Acquire);
+            let shutdown = self.server.shards_shutdown.load(Ordering::Acquire);
             if shutdown {
                 if self.shutdown_deadline.is_none() {
                     self.shutdown_deadline = Some(Instant::now() + Duration::from_secs(2));
@@ -316,7 +316,7 @@ impl ShardRunner {
             if timeout != Some(Duration::ZERO) {
                 self.handle.sleeping.store(true, Ordering::SeqCst);
                 if self.handle.pending.load(Ordering::SeqCst) > 0
-                    || self.server.shutdown.load(Ordering::SeqCst)
+                    || self.server.shards_shutdown.load(Ordering::SeqCst)
                 {
                     self.handle.sleeping.store(false, Ordering::Release);
                     timeout = Some(Duration::ZERO);
@@ -876,7 +876,7 @@ impl ShardRunner {
                         conn.state = ConnState::Reading;
                         conn.stream_done = false;
                         conn.stream_closed = None;
-                        if !conn.keep_alive || self.server.shutdown.load(Ordering::Relaxed) {
+                        if !conn.keep_alive || self.server.shards_shutdown.load(Ordering::Relaxed) {
                             self.close_conn(conn_id);
                             return;
                         }
@@ -952,7 +952,7 @@ impl ShardRunner {
         }
         match flush_conn_write(conn) {
             Ok(true) => {
-                if !conn.keep_alive || self.server.shutdown.load(Ordering::Relaxed) {
+                if !conn.keep_alive || self.server.shards_shutdown.load(Ordering::Relaxed) {
                     self.close_conn(conn_id);
                     return;
                 }
@@ -984,7 +984,7 @@ impl ShardRunner {
         };
         match flush_conn_write(conn) {
             Ok(true) => {
-                if !conn.keep_alive || self.server.shutdown.load(Ordering::Relaxed) {
+                if !conn.keep_alive || self.server.shards_shutdown.load(Ordering::Relaxed) {
                     self.close_conn(conn_id);
                     return;
                 }
@@ -1493,7 +1493,7 @@ impl ShardRunner {
                         .as_ref()
                         .is_some_and(|h| h.is_closed() && h.in_flight_count() == 0);
                     if should_close
-                        || self.server.shutdown.load(Ordering::Relaxed)
+                        || self.server.shards_shutdown.load(Ordering::Relaxed)
                             && conn.h2.as_ref().is_some_and(|h| h.in_flight_count() == 0)
                     {
                         self.close_conn(conn_id);

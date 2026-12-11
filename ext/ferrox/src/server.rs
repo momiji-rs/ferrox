@@ -67,6 +67,7 @@ pub struct ServerState {
     pub skip_unix_unlink: AtomicBool,
     pub listener_fds: Mutex<Vec<i32>>,
     pub acceptor_stop: AtomicBool,
+    pub shards_shutdown: AtomicBool,
     pub shutdown: AtomicBool,
     pub buffer_pool: BufferPool,
     pub dispatcher: Dispatcher,
@@ -1246,6 +1247,7 @@ pub fn server_start(
         skip_unix_unlink: AtomicBool::new(false),
         listener_fds: Mutex::new(listener_fds),
         acceptor_stop: AtomicBool::new(false),
+        shards_shutdown: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
         buffer_pool: BufferPool::default(),
         dispatcher: Dispatcher::with_max_depth(max_workers, limits.queue_depth),
@@ -1607,21 +1609,23 @@ pub fn server_stop(server_id: u64) -> Value {
         });
         let _ = state.acceptor_waker.lock().take();
 
-        state.shutdown.store(true, Ordering::SeqCst);
-        {
-            let _guard = state.ready_mu.lock();
-            state.ready_cv.notify_all();
-        }
+        state.shards_shutdown.store(true, Ordering::SeqCst);
         for shard in &state.io_shards {
             shard.wake();
         }
-        state.dispatcher.wake_all();
         let handles: Vec<JoinHandle<()>> = state.threads.lock().drain(..).collect();
         crate::gvl::without_gvl(|| {
             for h in handles {
                 let _ = h.join();
             }
         });
+
+        state.shutdown.store(true, Ordering::SeqCst);
+        {
+            let _guard = state.ready_mu.lock();
+            state.ready_cv.notify_all();
+        }
+        state.dispatcher.wake_all();
         for shard in &state.io_shards {
             shard.close_fds();
         }

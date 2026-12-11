@@ -221,7 +221,8 @@ impl NativeWorker {
     pub fn fiber_resumed(&self) {}
 
     pub fn is_shutdown(&self) -> bool {
-        self.server.shutdown.load(Ordering::Acquire)
+        self.server.shards_shutdown.load(Ordering::Acquire)
+            || self.server.shutdown.load(Ordering::Acquire)
     }
 
     fn do_take_one_us(&self, ruby: &Ruby, timeout_us: i64, out_slot: RArray) -> Result<i32, Error> {
