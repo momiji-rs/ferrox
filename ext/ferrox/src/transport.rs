@@ -5,6 +5,10 @@ use rustls::crypto::ring::default_provider;
 use rustls::{ServerConfig, ServerConnection};
 use std::fs::File;
 use std::io::{self, BufReader, ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 
 pub enum Listener {
@@ -238,6 +242,151 @@ impl ConnStream {
                 Self::flush_tls_pair(io, tls)?;
                 Ok(n)
             }
+        }
+    }
+
+    pub fn sendfile_chunk(
+        &mut self,
+        file: &File,
+        offset: &mut u64,
+        remaining: &mut u64,
+    ) -> io::Result<bool> {
+        #[cfg(target_os = "macos")]
+        if let ConnStream::Plain(RawStream::Tcp(ref tcp)) = self {
+            while *remaining > 0 {
+                let mut len = (*remaining).min(i64::MAX as u64) as libc::off_t;
+                let ret = unsafe {
+                    libc::sendfile(
+                        file.as_raw_fd(),
+                        tcp.as_raw_fd(),
+                        *offset as libc::off_t,
+                        &mut len,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                if len > 0 {
+                    let sent = len as u64;
+                    *offset += sent;
+                    *remaining = remaining.saturating_sub(sent);
+                }
+                if ret == 0 {
+                    if *remaining == 0 {
+                        return Ok(true);
+                    }
+                    if len == 0 {
+                        return Err(io::Error::new(
+                            ErrorKind::UnexpectedEof,
+                            "sendfile reached EOF",
+                        ));
+                    }
+                    continue;
+                }
+                let err = io::Error::last_os_error();
+                match err.kind() {
+                    ErrorKind::WouldBlock => return Ok(false),
+                    ErrorKind::Interrupted => continue,
+                    _ => return Err(err),
+                }
+            }
+            return Ok(true);
+        }
+
+        #[cfg(target_os = "linux")]
+        if let ConnStream::Plain(RawStream::Tcp(ref tcp)) = self {
+            while *remaining > 0 {
+                let mut off = *offset as libc::off_t;
+                let count = (*remaining).min(usize::MAX as u64) as usize;
+                let n =
+                    unsafe { libc::sendfile(tcp.as_raw_fd(), file.as_raw_fd(), &mut off, count) };
+                if n > 0 {
+                    let sent = n as u64;
+                    *offset = off as u64;
+                    *remaining = remaining.saturating_sub(sent);
+                    continue;
+                }
+                if n == 0 {
+                    return Err(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "sendfile reached EOF",
+                    ));
+                }
+                let err = io::Error::last_os_error();
+                match err.kind() {
+                    ErrorKind::WouldBlock => return Ok(false),
+                    ErrorKind::Interrupted => continue,
+                    _ => return Err(err),
+                }
+            }
+            return Ok(true);
+        }
+
+        // Fallback path for TLS, Unix domain sockets, or other platforms.
+        let mut buf = [0u8; 32 * 1024];
+        while *remaining > 0 {
+            let to_read = (*remaining as usize).min(buf.len());
+            #[cfg(unix)]
+            let n = file.read_at(&mut buf[..to_read], *offset)?;
+            #[cfg(not(unix))]
+            let n = {
+                use std::io::Seek;
+                let mut f = file;
+                f.seek(io::SeekFrom::Start(*offset))?;
+                f.read(&mut buf[..to_read])?
+            };
+            if n == 0 {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "sendfile fallback reached EOF",
+                ));
+            }
+            let mut pos = 0usize;
+            while pos < n {
+                match self.write_plain(&buf[pos..n]) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            ErrorKind::WriteZero,
+                            "sendfile write_plain returned 0",
+                        ))
+                    }
+                    Ok(w) => {
+                        pos += w;
+                        *offset += w as u64;
+                        *remaining = remaining.saturating_sub(w as u64);
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        self.flush_tls()
+    }
+
+    #[cfg(unix)]
+    pub fn into_hijacked_fd(self) -> io::Result<(i32, bool)> {
+        match self {
+            ConnStream::Plain(raw) => {
+                let (raw_fd, is_unix) = match &raw {
+                    RawStream::Tcp(s) => (s.as_raw_fd(), false),
+                    RawStream::Unix(s) => (s.as_raw_fd(), true),
+                };
+                let dup_fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
+                if dup_fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let flags = unsafe { libc::fcntl(dup_fd, libc::F_GETFL) };
+                if flags >= 0 {
+                    let _ =
+                        unsafe { libc::fcntl(dup_fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+                }
+                drop(raw);
+                Ok((dup_fd, is_unix))
+            }
+            ConnStream::Tls { .. } => Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "full rack.hijack is not supported on TLS connections",
+            )),
         }
     }
 }

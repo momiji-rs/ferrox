@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Zero-copy `to_path` static file serving via kernel `sendfile(2)` on macOS/Linux TCP sockets (`Ferrox::Native::Worker#respond_file`, `ReadyResponse::file`) with non-blocking chunked fallback over TLS and Unix domain sockets, plus `206` / `Content-Range` fallback and `body.close` lifecycle handling.
+- Full and partial Rack 3 `rack.hijack` support (`rack.hijack? = true`, `101 Switching Protocols` status line, WebSocket upgrades via `Ferrox::Hijack` + `TCPSocket.for_fd`/`UNIXSocket.for_fd` with pipelined leftover byte restoration, and streaming partial hijack via `headers["rack.hijack"]` across TCP, UDS, and TLS).
+
 ## [0.1.0] - 2026-12-10
 
 - True incremental Rack 3 response streaming (`#each` enumerables and callable `#call(stream)` SSE bodies via `Ferrox::ResponseStream`) with zero-allocation `Transfer-Encoding: chunked` framing, client disconnect detection, and `Rack::Lint` compliance.

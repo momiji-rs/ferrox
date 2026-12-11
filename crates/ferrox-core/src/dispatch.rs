@@ -134,6 +134,7 @@ pub struct ReadyResponse {
     pub abort: bool,
     pub stream_closed: Option<Arc<AtomicBool>>,
     pub buf: Vec<u8>,
+    pub file: Option<(std::fs::File, u64)>,
 }
 
 impl ReadyResponse {
@@ -147,6 +148,28 @@ impl ReadyResponse {
             abort: false,
             stream_closed: None,
             buf,
+            file: None,
+        }
+    }
+
+    #[inline]
+    pub fn file(
+        conn_id: usize,
+        gen: u16,
+        keep_alive: bool,
+        buf: Vec<u8>,
+        file: std::fs::File,
+        len: u64,
+    ) -> Self {
+        Self {
+            conn_id,
+            gen,
+            keep_alive,
+            is_final: true,
+            abort: false,
+            stream_closed: None,
+            buf,
+            file: Some((file, len)),
         }
     }
 }

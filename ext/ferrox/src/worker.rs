@@ -1,5 +1,6 @@
 use crate::env_strings;
-use crate::gvl::{thread_schedule, without_gvl_worker};
+use crate::gvl::{thread_schedule, without_gvl, without_gvl_worker};
+use crate::io_shard::HijackRequest;
 use crate::server::{get_server, ServerState};
 use ferrox_core::cors::PendingCors;
 use ferrox_core::date::current_http_date;
@@ -317,7 +318,7 @@ impl NativeWorker {
                 }
             };
 
-        let chunked = meta_snapshot.http11 && !saw_content_length;
+        let chunked = status != 101 && meta_snapshot.http11 && !saw_content_length;
         if chunked {
             write_buf.extend_from_slice(b"transfer-encoding: chunked\r\n");
         }
@@ -350,6 +351,7 @@ impl NativeWorker {
                 abort: false,
                 stream_closed: Some(closed_flag),
                 buf: write_buf,
+                file: None,
             });
             Ok(true)
         } else {
@@ -400,6 +402,7 @@ impl NativeWorker {
                 abort: false,
                 stream_closed: None,
                 buf: write_buf,
+                file: None,
             });
             Ok(true)
         } else {
@@ -440,6 +443,7 @@ impl NativeWorker {
                 abort: !clean,
                 stream_closed: None,
                 buf: write_buf,
+                file: None,
             });
         } else {
             rb_self
@@ -448,6 +452,170 @@ impl NativeWorker {
                 .put_buf(&rb_self.server, write_buf);
         }
         Ok(())
+    }
+
+    pub fn respond_file(
+        rb_self: &Self,
+        req_id: u64,
+        status: u16,
+        headers: RHash,
+        path: String,
+    ) -> Result<bool, Error> {
+        if status == 206 {
+            return Ok(false);
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
+            return Ok(false);
+        };
+        let Ok(file_meta) = file.metadata() else {
+            return Ok(false);
+        };
+        if !file_meta.is_file() {
+            return Ok(false);
+        }
+        let file_len = file_meta.len();
+
+        let mut eligible = true;
+        headers.foreach(|key: RString, val: Value| -> Result<ForEach, Error> {
+            if val.is_nil() {
+                return Ok(ForEach::Continue);
+            }
+            let kbytes = unsafe { key.as_slice() };
+            if kbytes.eq_ignore_ascii_case(b"content-range") {
+                eligible = false;
+                return Ok(ForEach::Stop);
+            }
+            if kbytes.eq_ignore_ascii_case(b"content-length") {
+                let parsed = if let Some(s) = RString::from_value(val) {
+                    unsafe { std::str::from_utf8(s.as_slice()) }
+                        .ok()
+                        .and_then(|t| t.trim().parse::<u64>().ok())
+                } else {
+                    None
+                };
+                if parsed != Some(file_len) {
+                    eligible = false;
+                    return Ok(ForEach::Stop);
+                }
+            }
+            Ok(ForEach::Continue)
+        })?;
+        if !eligible {
+            return Ok(false);
+        }
+
+        let (meta, mut write_buf) = {
+            let mut inner = rb_self.inner.borrow_mut();
+            let pos = inner
+                .in_flight_meta
+                .iter()
+                .position(|(id, _)| *id == req_id);
+            let Some(idx) = pos else {
+                return Ok(true);
+            };
+            let meta = inner.in_flight_meta.swap_remove(idx).1;
+            let buf = inner.take_buf(&rb_self.server);
+            (meta, buf)
+        };
+        write_buf.clear();
+
+        let (saw_content_length, effective_keep_alive) =
+            match write_response_head(status, headers, &meta, false, &mut write_buf) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    rb_self
+                        .inner
+                        .borrow_mut()
+                        .put_buf(&rb_self.server, write_buf);
+                    return Err(e);
+                }
+            };
+        if !saw_content_length {
+            write_buf.extend_from_slice(b"content-length: ");
+            let mut itoa_buf = itoa::Buffer::new();
+            write_buf.extend_from_slice(itoa_buf.format(file_len).as_bytes());
+            write_buf.extend_from_slice(b"\r\n");
+        }
+        write_buf.extend_from_slice(b"\r\n");
+
+        let (shard_id, gen, conn_id) = unpack_req_id(req_id);
+        if let Some(shard) = rb_self.server.io_shards.get(shard_id) {
+            shard.push_response(ReadyResponse::file(
+                conn_id,
+                gen,
+                effective_keep_alive,
+                write_buf,
+                file,
+                file_len,
+            ));
+        } else {
+            rb_self
+                .inner
+                .borrow_mut()
+                .put_buf(&rb_self.server, write_buf);
+        }
+        Ok(true)
+    }
+
+    pub fn hijack(ruby: &Ruby, rb_self: &Self, req_id: u64) -> Result<Value, Error> {
+        if rb_self.server.tls_config.is_some() {
+            return Err(Error::new(
+                ruby.exception_not_imp_error(),
+                "full rack.hijack is not supported on TLS connections",
+            ));
+        }
+        let existed = {
+            let mut inner = rb_self.inner.borrow_mut();
+            let pos = inner
+                .in_flight_meta
+                .iter()
+                .position(|(id, _)| *id == req_id);
+            if let Some(idx) = pos {
+                inner.in_flight_meta.swap_remove(idx);
+                true
+            } else {
+                false
+            }
+        };
+        if !existed {
+            return Ok(ruby.qnil().as_value());
+        }
+
+        let (shard_id, gen, conn_id) = unpack_req_id(req_id);
+        let Some(shard) = rb_self.server.io_shards.get(shard_id) else {
+            return Ok(ruby.qnil().as_value());
+        };
+
+        let reply = Arc::new((parking_lot::Mutex::new(None), parking_lot::Condvar::new()));
+        shard.push_hijack(HijackRequest {
+            conn_id,
+            gen,
+            reply: Arc::clone(&reply),
+        });
+
+        let res = without_gvl(|| {
+            let (lock, cv) = &*reply;
+            let mut guard = lock.lock();
+            while guard.is_none() {
+                cv.wait(&mut guard);
+            }
+            guard.take().unwrap()
+        });
+
+        match res {
+            Ok(h) => Ok(ruby
+                .ary_new_from_values(&[
+                    ruby.integer_from_i64(i64::from(h.fd)).as_value(),
+                    if h.is_unix {
+                        ruby.qtrue().as_value()
+                    } else {
+                        ruby.qfalse().as_value()
+                    },
+                    ruby.str_from_slice(&h.leftover).as_value(),
+                ])
+                .as_value()),
+            Err(()) => Ok(ruby.qnil().as_value()),
+        }
     }
 
     pub fn take_one(
@@ -525,6 +693,7 @@ fn write_response_head(
         let kbytes = unsafe { key.as_slice() };
         if kbytes.eq_ignore_ascii_case(b"connection")
             || kbytes.eq_ignore_ascii_case(b"transfer-encoding")
+            || kbytes.eq_ignore_ascii_case(b"rack.hijack")
         {
             return Ok(ForEach::Continue);
         }
@@ -725,7 +894,7 @@ fn build_rack_env(ruby: &Ruby, req: &ParsedRequest, is_tls: bool) -> Result<RHas
         ruby.get_inner(es.k_rack_errors),
         ruby.get_inner(es.v_errors_stream),
     )?;
-    env.aset(ruby.get_inner(es.k_rack_hijack_q), ruby.qfalse())?;
+    env.aset(ruby.get_inner(es.k_rack_hijack_q), ruby.qtrue())?;
     env.aset(
         ruby.get_inner(es.k_remote_addr),
         ruby.get_inner(es.v_remote_addr),

@@ -54,6 +54,11 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
         "stream_finish",
         method!(worker::NativeWorker::stream_finish, 2),
     )?;
+    worker_class.define_method(
+        "respond_file",
+        method!(worker::NativeWorker::respond_file, 4),
+    )?;
+    worker_class.define_method("hijack", method!(worker::NativeWorker::hijack, 1))?;
     worker_class.define_method("wake", method!(worker::NativeWorker::wake, 0))?;
     worker_class.define_method(
         "fiber_parked",

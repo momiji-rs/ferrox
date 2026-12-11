@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "socket"
 require "stringio"
 
 module Ferrox
@@ -111,10 +112,43 @@ module Ferrox
     end
   end
 
+  class Hijack
+    def initialize(worker, cid, env)
+      @worker = worker
+      @cid = cid
+      @env = env
+      @hijacked = false
+      @io = nil
+    end
+
+    def call
+      return @io if @hijacked
+
+      res = @worker.hijack(@cid)
+      raise IOError, "connection is no longer available for hijack" unless res
+
+      fd, is_unix, leftover = res
+      io = is_unix ? UNIXSocket.for_fd(fd) : TCPSocket.for_fd(fd)
+      io.binmode
+      io.sync = true
+      io.ungetbyte(leftover) if leftover && !leftover.empty?
+      @hijacked = true
+      @io = io
+      @env[Server::RACK_HIJACK_IO] = io
+      io
+    end
+
+    def hijacked?
+      @hijacked
+    end
+  end
+
   class Server
     ERROR_HEADERS = Ractor.make_shareable({ "content-type" => "text/plain" }.freeze)
     ERROR_BODY = Ractor.make_shareable(["Internal Server Error\n".freeze].freeze)
     EMPTY_STRING = "".freeze
+    RACK_HIJACK = "rack.hijack".freeze
+    RACK_HIJACK_IO = "rack.hijack_io".freeze
 
     UNSET = Object.new.freeze
 
@@ -254,17 +288,18 @@ module Ferrox
         StringIO
       )
 
+      allow_hijack = !tls?
       if @mode == :ractor
         @workers.times do |wid|
-          @ractors << Ractor.new(@server_id, wid, @app, @fiber_scheduler) do |sid, worker_id, app, use_sched|
-            Ferrox::Server.run_worker_loop(sid, worker_id, app, use_sched, false)
+          @ractors << Ractor.new(@server_id, wid, @app, @fiber_scheduler, allow_hijack) do |sid, worker_id, app, use_sched, allow_full|
+            Ferrox::Server.run_worker_loop(sid, worker_id, app, use_sched, false, allow_full)
           end
         end
         sleep 0.001 until Native.workers_ready?(@server_id)
       else
         @workers.times do |wid|
-          @threads << Thread.new(@server_id, wid, @app, @fiber_scheduler) do |sid, worker_id, app, use_sched|
-            Ferrox::Server.run_worker_loop(sid, worker_id, app, use_sched, true)
+          @threads << Thread.new(@server_id, wid, @app, @fiber_scheduler, allow_hijack) do |sid, worker_id, app, use_sched, allow_full|
+            Ferrox::Server.run_worker_loop(sid, worker_id, app, use_sched, true, allow_full)
           end
         end
         sleep 0.001 until Native.workers_ready?(@server_id)
@@ -391,8 +426,42 @@ module Ferrox
       end
     end
 
-    def self.dispatch_request(worker, cid, env, app)
+    def self.partial_hijack_response(worker, cid, status, headers, hijack_cb, body)
+      unless worker.stream_start(cid, status, headers)
+        body.close if body.respond_to?(:close)
+        return
+      end
+
+      stream = ResponseStream.new(worker, cid)
+      completed = false
+      begin
+        hijack_cb.call(stream)
+        completed = true
+      ensure
+        body.close if body.respond_to?(:close)
+        if completed
+          stream.close unless stream.closed?
+        else
+          stream.abort!
+        end
+      end
+    end
+
+    def self.dispatch_request(worker, cid, env, app, allow_full_hijack = true)
+      hijack = nil
+      if allow_full_hijack
+        hijack = Hijack.new(worker, cid, env)
+        env[RACK_HIJACK] = hijack
+      end
+
       status, headers, body = app.call(env)
+      return if hijack&.hijacked?
+
+      if headers && (partial_cb = headers[RACK_HIJACK]) && partial_cb.respond_to?(:call)
+        partial_hijack_response(worker, cid, status, headers, partial_cb, body)
+        return
+      end
+
       is_head = env["REQUEST_METHOD"] == "HEAD"
       if is_head || status == 204 || status == 304
         body.close if body.respond_to?(:close)
@@ -403,14 +472,21 @@ module Ferrox
         payload = body.to_ary
         body.close if body.respond_to?(:close)
         worker.respond(cid, status, headers, payload)
+      elsif body.respond_to?(:to_path)
+        path = body.to_path
+        if path.is_a?(String) && worker.respond_file(cid, status, headers, path)
+          body.close if body.respond_to?(:close)
+        else
+          stream_response(worker, cid, status, headers, body)
+        end
       else
         stream_response(worker, cid, status, headers, body)
       end
     rescue StandardError
-      worker.respond(cid, 500, ERROR_HEADERS, ERROR_BODY)
+      worker.respond(cid, 500, ERROR_HEADERS, ERROR_BODY) unless hijack&.hijacked?
     end
 
-    def self.run_worker_loop(server_id, worker_id, app, use_scheduler = true, threaded = false)
+    def self.run_worker_loop(server_id, worker_id, app, use_scheduler = true, threaded = false, allow_full_hijack = true)
       worker = Native::Worker.new(server_id, worker_id, threaded)
       out_slot = [nil, nil]
 
@@ -423,10 +499,19 @@ module Ferrox
             cid = out_slot[0]
             env = out_slot[1]
             out_slot[1] = nil
+            hijack = nil
+            if allow_full_hijack
+              hijack = Hijack.new(worker, cid, env)
+              env[RACK_HIJACK] = hijack
+            end
             begin
               status, headers, body = app.call(env)
-              is_head = env["REQUEST_METHOD"] == "HEAD"
-              if is_head || status == 204 || status == 304
+              if hijack&.hijacked?
+                res = worker.take_one_us(50_000, out_slot)
+              elsif headers && (partial_cb = headers[RACK_HIJACK]) && partial_cb.respond_to?(:call)
+                partial_hijack_response(worker, cid, status, headers, partial_cb, body)
+                res = worker.take_one_us(50_000, out_slot)
+              elsif env["REQUEST_METHOD"] == "HEAD" || status == 204 || status == 304
                 body.close if body.respond_to?(:close)
                 res = worker.respond_and_take_one(cid, status, headers, EMPTY_STRING, 50_000, out_slot)
               elsif body.instance_of?(Array)
@@ -435,12 +520,24 @@ module Ferrox
                 payload = body.to_ary
                 body.close if body.respond_to?(:close)
                 res = worker.respond_and_take_one(cid, status, headers, payload, 50_000, out_slot)
+              elsif body.respond_to?(:to_path)
+                path = body.to_path
+                if path.is_a?(String) && worker.respond_file(cid, status, headers, path)
+                  body.close if body.respond_to?(:close)
+                else
+                  stream_response(worker, cid, status, headers, body)
+                end
+                res = worker.take_one_us(50_000, out_slot)
               else
                 stream_response(worker, cid, status, headers, body)
                 res = worker.take_one_us(50_000, out_slot)
               end
             rescue StandardError
-              res = worker.respond_and_take_one(cid, 500, ERROR_HEADERS, ERROR_BODY, 50_000, out_slot)
+              if hijack&.hijacked?
+                res = worker.take_one_us(50_000, out_slot)
+              else
+                res = worker.respond_and_take_one(cid, 500, ERROR_HEADERS, ERROR_BODY, 50_000, out_slot)
+              end
             end
           else
             res = worker.take_one_us(50_000, out_slot)
@@ -479,7 +576,7 @@ module Ferrox
               env = cur_env
               cur_id = nil
               cur_env = nil
-              dispatch_request(worker, cid, env, app)
+              dispatch_request(worker, cid, env, app, allow_full_hijack)
               idle_fibers << Fiber.current
               Fiber.yield
             end

@@ -6,7 +6,7 @@ use ferrox_core::http::{
     parse_http_frame, write_error_response, FrameParseResult, ParseError, MAX_REQUEST_BYTES,
 };
 use mio::{Events, Interest, Poll, Token, Waker};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -18,9 +18,24 @@ const MAX_READ_CHUNK: usize = 16 * 1024;
 const MAX_LOCAL_BUFS: usize = 64;
 const MAX_RETAINED_CAP: usize = 64 * 1024;
 
+pub struct HijackResult {
+    pub fd: i32,
+    pub is_unix: bool,
+    pub leftover: Vec<u8>,
+}
+
+pub type HijackReply = Arc<(Mutex<Option<Result<HijackResult, ()>>>, Condvar)>;
+
+pub struct HijackRequest {
+    pub conn_id: usize,
+    pub gen: u16,
+    pub reply: HijackReply,
+}
+
 pub struct IoShardHandle {
     pub new_conns: Mutex<VecDeque<ConnStream>>,
     pub resp_inbox: Mutex<VecDeque<ReadyResponse>>,
+    pub hijack_inbox: Mutex<VecDeque<HijackRequest>>,
     pub sleeping: AtomicBool,
     pub pending: AtomicUsize,
     pub waker: Arc<Waker>,
@@ -32,10 +47,22 @@ impl IoShardHandle {
         Self {
             new_conns: Mutex::new(VecDeque::with_capacity(64)),
             resp_inbox: Mutex::new(VecDeque::with_capacity(128)),
+            hijack_inbox: Mutex::new(VecDeque::with_capacity(16)),
             sleeping: AtomicBool::new(false),
             pending: AtomicUsize::new(0),
             waker,
             active_conns: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn push_hijack(&self, req: HijackRequest) {
+        {
+            self.hijack_inbox.lock().push_back(req);
+        }
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        if self.sleeping.swap(false, Ordering::SeqCst) {
+            let _ = self.waker.wake();
         }
     }
 
@@ -71,6 +98,12 @@ enum ConnState {
     Streaming,
 }
 
+struct PendingFile {
+    file: std::fs::File,
+    offset: u64,
+    remaining: u64,
+}
+
 struct Conn {
     stream: ConnStream,
     gen: u16,
@@ -79,6 +112,7 @@ struct Conn {
     write_buf: Option<Vec<u8>>,
     write_queue: VecDeque<Vec<u8>>,
     write_pos: usize,
+    send_file: Option<PendingFile>,
     state: ConnState,
     state_since: Instant,
     served_requests: u64,
@@ -98,6 +132,7 @@ impl Conn {
             write_buf: None,
             write_queue: VecDeque::new(),
             write_pos: 0,
+            send_file: None,
             state: ConnState::Reading,
             state_since: now,
             served_requests: 0,
@@ -213,6 +248,7 @@ impl ShardRunner {
 
     fn run_loop(&mut self) {
         loop {
+            self.drain_hijacks();
             self.drain_responses();
 
             let shutdown = self.server.shutdown.load(Ordering::Acquire);
@@ -270,12 +306,78 @@ impl ShardRunner {
             }
             self.handle.sleeping.store(false, Ordering::Release);
 
+            self.drain_hijacks();
             self.drain_responses();
             self.process_events();
         }
     }
 
+    fn drain_hijacks(&mut self) {
+        let mut reqs: Vec<HijackRequest> = Vec::new();
+        {
+            let mut inbox = self.handle.hijack_inbox.lock();
+            if inbox.is_empty() {
+                return;
+            }
+            reqs.extend(inbox.drain(..));
+        }
+        self.handle.pending.fetch_sub(reqs.len(), Ordering::SeqCst);
+
+        for req in reqs {
+            let result = {
+                let valid = self
+                    .conns
+                    .get(req.conn_id)
+                    .and_then(|c| c.as_ref())
+                    .is_some_and(|c| c.gen == req.gen && c.state == ConnState::InFlight);
+                if valid {
+                    let mut conn = self.conns[req.conn_id].take().unwrap();
+                    self.server
+                        .stats
+                        .in_flight_requests
+                        .fetch_sub(1, Ordering::Relaxed);
+                    let _ = self.poll.registry().deregister(&mut conn.stream);
+                    let leftover = if conn.read_pos < conn.read_buf.len() {
+                        conn.read_buf[conn.read_pos..].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    self.put_buf(conn.read_buf);
+                    if let Some(wb) = conn.write_buf {
+                        self.put_buf(wb);
+                    }
+                    for wb in conn.write_queue.drain(..) {
+                        self.put_buf(wb);
+                    }
+                    self.free_ids.push(req.conn_id);
+                    self.active_conns = self.active_conns.saturating_sub(1);
+                    self.handle.active_conns.fetch_sub(1, Ordering::Relaxed);
+                    #[cfg(unix)]
+                    match conn.stream.into_hijacked_fd() {
+                        Ok((fd, is_unix)) => Ok(HijackResult {
+                            fd,
+                            is_unix,
+                            leftover,
+                        }),
+                        Err(_) => Err(()),
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = leftover;
+                        Err(())
+                    }
+                } else {
+                    Err(())
+                }
+            };
+            let (lock, cv) = &*req.reply;
+            *lock.lock() = Some(result);
+            cv.notify_one();
+        }
+    }
+
     fn discard_inbox_and_idle(&mut self) {
+        self.drain_hijacks();
         let cleared = {
             let mut inbox = self.handle.new_conns.lock();
             let n = inbox.len();
@@ -385,10 +487,18 @@ impl ShardRunner {
                             .stats
                             .in_flight_requests
                             .fetch_sub(1, Ordering::Relaxed);
+                        let send_file = resp.file.and_then(|(file, remaining)| {
+                            (remaining > 0).then_some(PendingFile {
+                                file,
+                                offset: 0,
+                                remaining,
+                            })
+                        });
                         let old = {
                             let conn = self.conns[resp.conn_id].as_mut().unwrap();
                             conn.state = ConnState::Writing;
                             conn.state_since = Instant::now();
+                            conn.send_file = send_file;
                             let old = conn.write_buf.replace(resp.buf);
                             conn.write_pos = 0;
                             conn.keep_alive = resp.keep_alive;
@@ -532,6 +642,7 @@ impl ShardRunner {
                 if let Some(flag) = conn.stream_closed.take() {
                     flag.store(true, Ordering::Release);
                 }
+                conn.send_file = None;
                 let _ = self.poll.registry().deregister(&mut conn.stream);
                 self.put_buf(conn.read_buf);
                 if let Some(wb) = conn.write_buf {
@@ -1051,6 +1162,16 @@ fn flush_conn_write(conn: &mut Conn) -> Result<bool, ()> {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => return Err(()),
             }
+        }
+    }
+    if let Some(ref mut pf) = conn.send_file {
+        match conn
+            .stream
+            .sendfile_chunk(&pf.file, &mut pf.offset, &mut pf.remaining)
+        {
+            Ok(true) => conn.send_file = None,
+            Ok(false) => return Ok(false),
+            Err(_) => return Err(()),
         }
     }
     match conn.stream.flush_tls() {

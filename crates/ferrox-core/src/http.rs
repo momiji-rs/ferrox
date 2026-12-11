@@ -404,6 +404,7 @@ pub fn classify_header(name: &str, span: Span) -> HeaderKeyKind {
 #[inline]
 pub fn write_status_line(status: u16, out: &mut Vec<u8>) {
     match status {
+        101 => out.extend_from_slice(b"HTTP/1.1 101 Switching Protocols\r\n"),
         200 => out.extend_from_slice(b"HTTP/1.1 200 OK\r\n"),
         201 => out.extend_from_slice(b"HTTP/1.1 201 Created\r\n"),
         204 => out.extend_from_slice(b"HTTP/1.1 204 No Content\r\n"),
