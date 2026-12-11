@@ -277,6 +277,8 @@ impl ShardRunner {
                 if self.shutdown_deadline.is_none() {
                     self.shutdown_deadline = Some(Instant::now() + Duration::from_secs(2));
                 }
+                self.accept_new_conns();
+                self.drain_ready();
                 self.discard_inbox_and_idle();
                 if self.active_conns == 0 {
                     break;
@@ -401,22 +403,14 @@ impl ShardRunner {
 
     fn discard_inbox_and_idle(&mut self) {
         self.drain_hijacks();
-        let cleared = {
-            let mut inbox = self.handle.new_conns.lock();
-            let n = inbox.len();
-            inbox.clear();
-            n
-        };
-        if cleared > 0 {
-            self.handle.pending.fetch_sub(cleared, Ordering::SeqCst);
-            self.handle
-                .active_conns
-                .fetch_sub(cleared, Ordering::Relaxed);
-        }
-        self.ready_queue.clear();
+        let now = Instant::now();
+        let grace = Duration::from_millis(50);
         for conn_id in 0..self.conns.len() {
             let close_h2 = match self.conns[conn_id].as_mut() {
-                Some(c) if c.state == ConnState::Reading => true,
+                Some(c) if c.state == ConnState::Reading => {
+                    c.read_pos >= c.read_buf.len()
+                        && (c.served_requests > 0 || now.duration_since(c.state_since) >= grace)
+                }
                 Some(c) if c.state == ConnState::H2 => {
                     if let Some(ref mut h2) = c.h2 {
                         if h2.in_flight_count() == 0 {

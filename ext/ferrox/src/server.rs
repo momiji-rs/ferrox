@@ -64,6 +64,7 @@ pub struct ServerState {
     pub extra_unix_paths: Vec<String>,
     pub bound_ports: Vec<u16>,
     pub shared_listener: bool,
+    pub acceptor_stop: AtomicBool,
     pub shutdown: AtomicBool,
     pub buffer_pool: BufferPool,
     pub dispatcher: Dispatcher,
@@ -74,6 +75,7 @@ pub struct ServerState {
     ready_mu: Mutex<()>,
     ready_cv: Condvar,
     acceptor_waker: Mutex<Option<Waker>>,
+    acceptor_thread: Mutex<Option<JoinHandle<()>>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -971,6 +973,7 @@ pub fn server_start(
         extra_unix_paths,
         bound_ports,
         shared_listener,
+        acceptor_stop: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
         buffer_pool: BufferPool::default(),
         dispatcher: Dispatcher::with_max_depth(workers, limits.queue_depth),
@@ -981,7 +984,8 @@ pub fn server_start(
         ready_mu: Mutex::new(()),
         ready_cv: Condvar::new(),
         acceptor_waker,
-        threads: Mutex::new(Vec::with_capacity(num_shards + 1)),
+        acceptor_thread: Mutex::new(None),
+        threads: Mutex::new(Vec::with_capacity(num_shards)),
     });
     state.sync_shared_slot();
 
@@ -1015,7 +1019,7 @@ pub fn server_start(
                 usize::MAX
             };
             loop {
-                if acceptor_state.shutdown.load(Ordering::Relaxed) {
+                if acceptor_state.acceptor_stop.load(Ordering::Acquire) {
                     break;
                 }
                 let any_pending_before = pending.iter().any(|&p| p);
@@ -1023,7 +1027,7 @@ pub fn server_start(
                     if pending_pause_us > 0 {
                         std::thread::sleep(std::time::Duration::from_micros(pending_pause_us));
                     }
-                    if acceptor_state.shutdown.load(Ordering::Relaxed) {
+                    if acceptor_state.acceptor_stop.load(Ordering::Acquire) {
                         break;
                     }
                     Some(std::time::Duration::ZERO)
@@ -1035,13 +1039,13 @@ pub fn server_start(
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
-                if acceptor_state.shutdown.load(Ordering::Relaxed) {
+                if acceptor_state.acceptor_stop.load(Ordering::Acquire) {
                     break;
                 }
                 for event in events.iter() {
                     let tok = event.token();
                     if tok == ACCEPT_WAKER_TOKEN {
-                        if acceptor_state.shutdown.load(Ordering::Relaxed) {
+                        if acceptor_state.acceptor_stop.load(Ordering::Acquire) {
                             return;
                         }
                     } else if tok.0 < listeners.len() {
@@ -1051,12 +1055,18 @@ pub fn server_start(
                 let mut any_hit_burst = false;
                 let num_listeners = listeners.len();
                 for off in 0..num_listeners {
+                    if acceptor_state.acceptor_stop.load(Ordering::Acquire) {
+                        break;
+                    }
                     let lidx = (rr_start + off) % num_listeners;
                     if !pending[lidx] {
                         continue;
                     }
                     let mut accepted_in_burst = 0usize;
                     loop {
+                        if acceptor_state.acceptor_stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         if accepted_in_burst >= max_burst {
                             any_hit_burst = true;
                             break;
@@ -1064,10 +1074,6 @@ pub fn server_start(
                         match listeners[lidx].accept() {
                             Ok(raw_stream) => {
                                 accepted_in_burst += 1;
-                                if acceptor_state.shutdown.load(Ordering::Relaxed) {
-                                    drop(raw_stream);
-                                    return;
-                                }
                                 let n = acceptor_state.io_shards.len();
                                 let mut total_active = 0usize;
                                 let mut best_idx = next % n;
@@ -1154,7 +1160,7 @@ pub fn server_start(
             )
         })?;
 
-    state.threads.lock().push(accept_thread);
+    *state.acceptor_thread.lock() = Some(accept_thread);
 
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     registry().lock().insert(id, state);
@@ -1267,13 +1273,22 @@ pub fn server_stats(ruby: &Ruby, server_id: u64) -> Result<RHash, Error> {
 pub fn server_stop(server_id: u64) -> Value {
     if let Some(state) = get_server(server_id) {
         state.draining.store(true, Ordering::SeqCst);
+        state.acceptor_stop.store(true, Ordering::SeqCst);
+        if let Some(ref waker) = *state.acceptor_waker.lock() {
+            let _ = waker.wake();
+        }
+        let accept_handle = state.acceptor_thread.lock().take();
+        crate::gvl::without_gvl(|| {
+            if let Some(h) = accept_handle {
+                let _ = h.join();
+            }
+        });
+        let _ = state.acceptor_waker.lock().take();
+
         state.shutdown.store(true, Ordering::SeqCst);
         {
             let _guard = state.ready_mu.lock();
             state.ready_cv.notify_all();
-        }
-        if let Some(ref waker) = *state.acceptor_waker.lock() {
-            let _ = waker.wake();
         }
         for shard in &state.io_shards {
             shard.wake();
@@ -1285,7 +1300,6 @@ pub fn server_stop(server_id: u64) -> Value {
                 let _ = h.join();
             }
         });
-        let _ = state.acceptor_waker.lock().take();
         for shard in &state.io_shards {
             shard.close_fds();
         }
