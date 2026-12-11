@@ -285,6 +285,24 @@ module Ferrox
     end
   end
 
+  class EarlyHints
+    def initialize(worker, cid = 0)
+      @worker = worker
+      @cid = cid
+    end
+
+    def reset!(cid)
+      @cid = cid
+      self
+    end
+
+    def call(headers)
+      return false unless headers.is_a?(Hash) && !headers.empty?
+
+      @worker.send_early_hints(@cid, headers)
+    end
+  end
+
   class Server
     ERROR_HEADERS = Ractor.make_shareable({ "content-type" => "text/plain" }.freeze)
     ERROR_BODY = Ractor.make_shareable(["Internal Server Error\n".freeze].freeze)
@@ -293,6 +311,7 @@ module Ferrox
     RACK_HIJACK_IO = "rack.hijack_io".freeze
     RACK_UPGRADE = "rack.upgrade".freeze
     RACK_UPGRADE_Q = "rack.upgrade?".freeze
+    RACK_EARLY_HINTS = "rack.early_hints".freeze
 
     UNSET = Object.new.freeze
 
@@ -309,6 +328,7 @@ module Ferrox
       max_workers: nil,
       mode: :ractor,
       fiber_scheduler: true,
+      early_hints: false,
       cors: [],
       max_connections: 1024,
       header_timeout: 5.0,
@@ -361,6 +381,7 @@ module Ferrox
       max_workers: UNSET,
       mode: UNSET,
       fiber_scheduler: UNSET,
+      early_hints: UNSET,
       cors: UNSET,
       max_connections: UNSET,
       header_timeout: UNSET,
@@ -544,6 +565,7 @@ module Ferrox
       end
       @native_options[:max_workers] = @max_workers
       @fiber_scheduler = !!fiber_scheduler
+      @early_hints = !!resolve.call(early_hints, :early_hints)
       @cors_rules = normalize_cors_rules(cors)
       @server_id = nil
       @cluster_metrics_id = nil
@@ -1187,12 +1209,13 @@ module Ferrox
       end
     end
 
-    def self.dispatch_request(worker, cid, env, app, allow_full_hijack = true)
+    def self.dispatch_request(worker, cid, env, app, allow_full_hijack = true, early_hints = false)
       hijack = nil
       if allow_full_hijack && env["SERVER_PROTOCOL"] != "HTTP/2"
         hijack = Hijack.new(worker, cid, env)
         env[RACK_HIJACK] = hijack
       end
+      env[RACK_EARLY_HINTS] = EarlyHints.new(worker, cid) if early_hints
 
       status, headers, body = app.call(env)
       return if hijack&.hijacked?
@@ -1323,6 +1346,7 @@ module Ferrox
       after_worker_boot: nil,
       before_worker_shutdown: nil,
       after_request_complete: nil,
+      early_hints: false,
       exit_channel: nil
     )
       worker = Native::Worker.new(server_id, worker_id, threaded)
@@ -1337,6 +1361,7 @@ module Ferrox
       begin
         unless use_scheduler
           pooled_hijack = allow_full_hijack ? Hijack.new(worker, 0, nil) : nil
+          pooled_early_hints = early_hints ? EarlyHints.new(worker, 0) : nil
           res = worker.take_one_us(50_000, out_slot)
           loop do
             if res == -1
@@ -1359,6 +1384,7 @@ module Ferrox
                 env[RACK_HIJACK] = pooled_hijack
                 hijack = pooled_hijack
               end
+              env[RACK_EARLY_HINTS] = pooled_early_hints.reset!(cid) if pooled_early_hints
               begin
                 status, headers, body = app.call(env)
                 if hijack&.hijacked?
@@ -1497,6 +1523,7 @@ module Ferrox
             out_slot[1] = nil
             fiber = idle_fibers.pop || Fiber.new(blocking: false) do
               fiber_hijack = allow_full_hijack ? Hijack.new(worker, 0, nil) : nil
+              fiber_early_hints = early_hints ? EarlyHints.new(worker, 0) : nil
               loop do
                 cid = cur_id
                 env = cur_env
@@ -1510,6 +1537,7 @@ module Ferrox
                     env[RACK_HIJACK] = fiber_hijack
                     req_hijack = fiber_hijack
                   end
+                  env[RACK_EARLY_HINTS] = fiber_early_hints.reset!(cid) if fiber_early_hints
 
                   sync_payload = nil
                   sent_status = nil
@@ -1774,10 +1802,11 @@ module Ferrox
       after_req = @after_request_complete
       exit_ch = @exit_channel
       threaded = @mode != :ractor
+      eh = @early_hints
 
       @worker_backoff.record_boot(wid)
       handle = if threaded
-        Thread.new(sid, wid, @app, @fiber_scheduler, allow_hijack, ll_err, on_err, after_wb, before_ws, after_req, exit_ch) do |s, w, a, us, af, lle, oe, awb, bws, arc, ec|
+        Thread.new(sid, wid, @app, @fiber_scheduler, allow_hijack, ll_err, on_err, after_wb, before_ws, after_req, eh, exit_ch) do |s, w, a, us, af, lle, oe, awb, bws, arc, ehp, ec|
           Ferrox::Server.run_worker_loop(
             s, w, a, us, true, af,
             lowlevel_error_handler: lle,
@@ -1785,11 +1814,12 @@ module Ferrox
             after_worker_boot: awb,
             before_worker_shutdown: bws,
             after_request_complete: arc,
+            early_hints: ehp,
             exit_channel: ec
           )
         end
       else
-        Ractor.new(sid, wid, @app, @fiber_scheduler, allow_hijack, ll_err, on_err, after_wb, before_ws, after_req, exit_ch) do |s, w, a, us, af, lle, oe, awb, bws, arc, ec|
+        Ractor.new(sid, wid, @app, @fiber_scheduler, allow_hijack, ll_err, on_err, after_wb, before_ws, after_req, eh, exit_ch) do |s, w, a, us, af, lle, oe, awb, bws, arc, ehp, ec|
           Ferrox::Server.run_worker_loop(
             s, w, a, us, false, af,
             lowlevel_error_handler: lle,
@@ -1797,6 +1827,7 @@ module Ferrox
             after_worker_boot: awb,
             before_worker_shutdown: bws,
             after_request_complete: arc,
+            early_hints: ehp,
             exit_channel: ec
           )
         end

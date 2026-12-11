@@ -28,6 +28,7 @@ struct RequestMeta {
     http11: bool,
     is_head: bool,
     chunked: bool,
+    early_hints_sent: bool,
     stream_closed: Option<Arc<AtomicBool>>,
     pending_cors: Option<PendingCors>,
 }
@@ -280,6 +281,7 @@ impl NativeWorker {
             http11: req.http11,
             is_head: req.is_head,
             chunked: false,
+            early_hints_sent: false,
             stream_closed: None,
             pending_cors: req.pending_cors.take(),
         };
@@ -499,6 +501,7 @@ impl NativeWorker {
                 http11: m.http11,
                 is_head: m.is_head,
                 chunked: false,
+                early_hints_sent: m.early_hints_sent,
                 stream_closed: None,
                 pending_cors: m.pending_cors.clone(),
             };
@@ -715,7 +718,7 @@ impl NativeWorker {
             .in_flight_meta
             .iter()
             .find(|(id, _)| *id == req_id)
-            .is_some_and(|(_, m)| m.h2_stream_id != 0)
+            .is_some_and(|(_, m)| m.h2_stream_id != 0 || m.early_hints_sent)
         {
             return Ok(false);
         }
@@ -899,6 +902,130 @@ impl NativeWorker {
         rb_self.do_respond(ruby, req_id, status, headers, body)
     }
 
+    pub fn send_early_hints(rb_self: &Self, req_id: u64, headers: RHash) -> Result<bool, Error> {
+        let (meta_snapshot, mut write_buf) = {
+            let mut inner = rb_self.inner.lock();
+            let pos = inner
+                .in_flight_meta
+                .iter()
+                .position(|(id, _)| *id == req_id);
+            let Some(idx) = pos else {
+                return Ok(false);
+            };
+            let m = &inner.in_flight_meta[idx].1;
+            if m.stream_closed.is_some() || (m.h2_stream_id == 0 && !m.http11) {
+                return Ok(false);
+            }
+            let snapshot = RequestMeta {
+                req_id: m.req_id,
+                h2_stream_id: m.h2_stream_id,
+                keep_alive: m.keep_alive,
+                http11: m.http11,
+                is_head: m.is_head,
+                chunked: m.chunked,
+                early_hints_sent: true,
+                stream_closed: None,
+                pending_cors: None,
+            };
+            let buf = inner.take_buf(&rb_self.server);
+            (snapshot, buf)
+        };
+        write_buf.clear();
+
+        if meta_snapshot.h2_stream_id != 0 {
+            let h2_headers = match collect_clean_headers(headers) {
+                Ok(h) => h,
+                Err(e) => {
+                    rb_self.inner.lock().put_buf(&rb_self.server, write_buf);
+                    return Err(e);
+                }
+            };
+            {
+                let mut inner = rb_self.inner.lock();
+                if let Some((_, m)) = inner
+                    .in_flight_meta
+                    .iter_mut()
+                    .find(|(id, _)| *id == req_id)
+                {
+                    m.early_hints_sent = true;
+                } else {
+                    inner.put_buf(&rb_self.server, write_buf);
+                    return Ok(false);
+                }
+            }
+            let (shard_id, gen, conn_id) = unpack_req_id(meta_snapshot.req_id);
+            if let Some(shard) = rb_self.server.io_shards.get(shard_id) {
+                shard.push_response(ReadyResponse {
+                    conn_id,
+                    gen,
+                    keep_alive: true,
+                    is_final: false,
+                    abort: false,
+                    stream_closed: None,
+                    buf: write_buf,
+                    file: None,
+                    h2_stream_id: meta_snapshot.h2_stream_id,
+                    h2_head: Some(H2Head {
+                        status: 103,
+                        headers: h2_headers,
+                    }),
+                });
+                return Ok(true);
+            }
+            rb_self.inner.lock().put_buf(&rb_self.server, write_buf);
+            return Ok(false);
+        }
+
+        write_buf.extend_from_slice(b"HTTP/1.1 103 Early Hints\r\n");
+        let pairs = match collect_clean_headers(headers) {
+            Ok(p) => p,
+            Err(e) => {
+                rb_self.inner.lock().put_buf(&rb_self.server, write_buf);
+                return Err(e);
+            }
+        };
+        for (k, v) in &pairs {
+            write_buf.extend_from_slice(k.as_bytes());
+            write_buf.extend_from_slice(b": ");
+            write_buf.extend_from_slice(v.as_bytes());
+            write_buf.extend_from_slice(b"\r\n");
+        }
+        write_buf.extend_from_slice(b"\r\n");
+
+        {
+            let mut inner = rb_self.inner.lock();
+            if let Some((_, m)) = inner
+                .in_flight_meta
+                .iter_mut()
+                .find(|(id, _)| *id == req_id)
+            {
+                m.early_hints_sent = true;
+            } else {
+                inner.put_buf(&rb_self.server, write_buf);
+                return Ok(false);
+            }
+        }
+
+        let (shard_id, gen, conn_id) = unpack_req_id(meta_snapshot.req_id);
+        if let Some(shard) = rb_self.server.io_shards.get(shard_id) {
+            shard.push_response(ReadyResponse {
+                conn_id,
+                gen,
+                keep_alive: meta_snapshot.keep_alive,
+                is_final: false,
+                abort: false,
+                stream_closed: None,
+                buf: write_buf,
+                file: None,
+                h2_stream_id: 0,
+                h2_head: None,
+            });
+            return Ok(true);
+        }
+        rb_self.inner.lock().put_buf(&rb_self.server, write_buf);
+        Ok(false)
+    }
+
     // Exposed directly to Ruby as a 6-argument fused response/poll FFI method.
     #[allow(clippy::too_many_arguments)]
     pub fn respond_and_take_one(
@@ -914,6 +1041,51 @@ impl NativeWorker {
         rb_self.do_respond(ruby, req_id, status, headers, body)?;
         rb_self.do_take_one_us(ruby, timeout_us, out_slot)
     }
+}
+
+fn collect_clean_headers(headers: RHash) -> Result<Vec<(String, String)>, Error> {
+    let mut out: Vec<(String, String)> = Vec::with_capacity(8);
+    headers.foreach(|key: RString, val: Value| -> Result<ForEach, Error> {
+        if val.is_nil() {
+            return Ok(ForEach::Continue);
+        }
+        let kbytes = unsafe { key.as_slice() };
+        let klower = std::str::from_utf8(kbytes)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if klower.is_empty()
+            || klower.contains([':', '\r', '\n'])
+            || is_hop_by_hop_lower(klower.as_bytes())
+        {
+            return Ok(ForEach::Continue);
+        }
+
+        let push_val = |vstr: &str, dst: &mut Vec<(String, String)>, key_s: &str| {
+            for line in vstr.split('\n') {
+                let clean = line.trim_end_matches('\r');
+                dst.push((key_s.to_string(), clean.to_string()));
+            }
+        };
+
+        if let Some(vs) = RString::from_value(val) {
+            let vstr = unsafe { std::str::from_utf8(vs.as_slice()) }.unwrap_or("");
+            push_val(vstr, &mut out, &klower);
+        } else if let Some(arr) = RArray::from_value(val) {
+            for elem in unsafe { arr.as_slice() } {
+                if let Some(vs) = RString::from_value(*elem) {
+                    let vstr = unsafe { std::str::from_utf8(vs.as_slice()) }.unwrap_or("");
+                    push_val(vstr, &mut out, &klower);
+                }
+            }
+        } else {
+            let vs = val.to_r_string()?;
+            let vstr = unsafe { std::str::from_utf8(vs.as_slice()) }.unwrap_or("");
+            push_val(vstr, &mut out, &klower);
+        }
+        Ok(ForEach::Continue)
+    })?;
+    Ok(out)
 }
 
 fn collect_h2_headers(headers: RHash, meta: &RequestMeta) -> Result<Vec<(String, String)>, Error> {

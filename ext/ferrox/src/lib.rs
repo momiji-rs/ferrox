@@ -210,6 +210,10 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     worker_class.define_method("take_one_us", method!(worker::NativeWorker::take_one_us, 2))?;
     worker_class.define_method("respond", method!(worker::NativeWorker::respond, 4))?;
     worker_class.define_method(
+        "send_early_hints",
+        method!(worker::NativeWorker::send_early_hints, 2),
+    )?;
+    worker_class.define_method(
         "respond_and_take_one",
         method!(worker::NativeWorker::respond_and_take_one, 6),
     )?;

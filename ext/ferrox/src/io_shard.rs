@@ -630,6 +630,7 @@ impl ShardRunner {
                             conn.state_since = Instant::now();
                             if resp.is_final {
                                 conn.stream_done = true;
+                                conn.keep_alive = resp.keep_alive;
                             }
                             if resp_buf.is_empty() {
                                 Some(resp_buf)

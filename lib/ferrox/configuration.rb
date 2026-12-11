@@ -246,6 +246,12 @@ module Ferrox
       @options[:fiber_scheduler] = !!val
     end
 
+    def early_hints(val = UNSET)
+      return @options[:early_hints] if val.equal?(UNSET)
+
+      @options[:early_hints] = !!val
+    end
+
     def max_connections(val = UNSET)
       return @options[:max_connections] if val.equal?(UNSET)
 

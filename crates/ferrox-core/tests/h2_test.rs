@@ -775,3 +775,66 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn early_hints_103_precedes_final_200_headers_and_data() {
+    let mut conn = establish_conn();
+    let mut encoder = Encoder::new();
+    let mut events = Vec::new();
+    let mut buf = Vec::new();
+    let hdr_block = encode_hpack(
+        &mut encoder,
+        &[(":method", "GET"), (":path", "/app"), (":scheme", "https")],
+    );
+    push_frame(
+        &mut buf,
+        FRAME_HEADERS,
+        FLAG_END_HEADERS | FLAG_END_STREAM,
+        1,
+        &hdr_block,
+    );
+    conn.feed(&mut buf, &mut events).unwrap();
+    assert_eq!(events.len(), 1);
+    let _ = take_frames(&mut conn);
+
+    conn.send_response(
+        1,
+        103,
+        &[(
+            "link".to_string(),
+            "</app.css>; rel=preload; as=style".to_string(),
+        )],
+        &[],
+        false,
+        None,
+    );
+    conn.send_response(
+        1,
+        200,
+        &[("content-type".to_string(), "text/plain".to_string())],
+        b"ok",
+        true,
+        None,
+    );
+
+    let frames = take_frames(&mut conn);
+    let header_frames: Vec<&RawFrame> =
+        frames.iter().filter(|f| f.ftype == FRAME_HEADERS).collect();
+    let data_frames: Vec<&RawFrame> = frames.iter().filter(|f| f.ftype == FRAME_DATA).collect();
+    assert_eq!(header_frames.len(), 2);
+    assert_eq!(header_frames[0].flags & FLAG_END_STREAM, 0);
+    assert_eq!(header_frames[1].flags & FLAG_END_STREAM, 0);
+    assert_eq!(data_frames.len(), 1);
+    assert_eq!(data_frames[0].payload, b"ok");
+    assert_ne!(data_frames[0].flags & FLAG_END_STREAM, 0);
+
+    let mut dec = fluke_hpack::Decoder::new();
+    let h103 = dec.decode(&header_frames[0].payload).unwrap();
+    assert!(h103.contains(&(b":status".to_vec(), b"103".to_vec())));
+    assert!(h103.contains(&(
+        b"link".to_vec(),
+        b"</app.css>; rel=preload; as=style".to_vec()
+    )));
+    let h200 = dec.decode(&header_frames[1].payload).unwrap();
+    assert!(h200.contains(&(b":status".to_vec(), b"200".to_vec())));
+}

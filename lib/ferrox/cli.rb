@@ -18,6 +18,7 @@ module Ferrox
       workers
       mode
       fiber_scheduler
+      early_hints
       cors
       max_connections
       header_timeout
@@ -59,6 +60,7 @@ module Ferrox
               --worker-timeout SEC         Kill and replace hung child worker processes after SEC seconds
               --max-worker-rss SIZE        Gracefully rotate child worker process above SIZE (e.g. 512MB)
               --[no-]log-requests          Log each request to stderr
+              --[no-]early-hints           Enable Rack 103 Early Hints (env["rack.early_hints"])
               --check                      Check Ractor shareability of the app and exit
           -v, --version                    Print version and exit
           -h, --help                       Show this help message and exit
@@ -146,6 +148,16 @@ module Ferrox
 
         if arg == "--no-preload"
           options[:preload_app] = false
+          next
+        end
+
+        if arg == "--early-hints"
+          options[:early_hints] = true
+          next
+        end
+
+        if arg == "--no-early-hints"
+          options[:early_hints] = false
           next
         end
 
