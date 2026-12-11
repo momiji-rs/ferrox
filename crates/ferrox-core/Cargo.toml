@@ -10,5 +10,8 @@ httpdate = "1.0"
 itoa = "1.0"
 fluke-hpack = "0.3"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 proptest = "1"

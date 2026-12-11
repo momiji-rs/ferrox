@@ -52,20 +52,40 @@ impl QueueWaitHistogram {
         self.sum_ns.fetch_add(wait_ns, Ordering::Relaxed);
     }
 
-    pub fn snapshot(&self) -> QueueWaitSnapshot {
+    pub fn raw_buckets(&self) -> [u64; 15] {
+        let mut raw = [0u64; 15];
+        for (i, slot) in self.bucket_counts.iter().enumerate() {
+            raw[i] = slot.load(Ordering::Relaxed);
+        }
+        raw
+    }
+
+    #[inline]
+    pub fn count(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn sum_ns(&self) -> u64 {
+        self.sum_ns.load(Ordering::Relaxed)
+    }
+
+    pub fn from_raw(raw_buckets: [u64; 15], count: u64, sum_ns: u64) -> QueueWaitSnapshot {
         let mut cumulative = [0u64; 15];
         let mut running = 0u64;
-        for (i, slot) in self.bucket_counts.iter().enumerate() {
-            running = running.saturating_add(slot.load(Ordering::Relaxed));
+        for (i, &val) in raw_buckets.iter().enumerate() {
+            running = running.saturating_add(val);
             cumulative[i] = running;
         }
-        let count = self.count.load(Ordering::Relaxed);
-        let sum_ns = self.sum_ns.load(Ordering::Relaxed);
         QueueWaitSnapshot {
             buckets: cumulative,
             count,
             sum_seconds: (sum_ns as f64) / 1_000_000_000.0,
         }
+    }
+
+    pub fn snapshot(&self) -> QueueWaitSnapshot {
+        Self::from_raw(self.raw_buckets(), self.count(), self.sum_ns())
     }
 }
 

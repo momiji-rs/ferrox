@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod cluster_metrics;
 pub mod cors;
 pub mod date;
 pub mod dispatch;
