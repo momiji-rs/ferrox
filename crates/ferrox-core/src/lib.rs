@@ -8,4 +8,5 @@ pub mod dispatch;
 pub mod h2;
 pub mod http;
 pub mod metrics;
+pub mod proxy_protocol;
 pub mod ws;

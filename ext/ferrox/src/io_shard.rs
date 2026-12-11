@@ -10,8 +10,12 @@ use ferrox_core::http::{
     find_header_end, parse_http_head, write_error_response, BodyFraming, ChunkedDecoder,
     ChunkedFeedResult, HeadParseResult, ParseError, ParsedHead, MAX_HEADER_BYTES,
 };
+use ferrox_core::proxy_protocol::{
+    parse_proxy_protocol, ProxyHeader, ProxyParseResult, ProxyProtocolMode,
+};
 use mio::{Events, Interest, Poll, Token, Waker};
 use parking_lot::{Condvar, Mutex};
+use rustls::ServerConfig;
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -37,8 +41,15 @@ pub struct HijackRequest {
     pub reply: HijackReply,
 }
 
+pub struct NewConn {
+    pub stream: ConnStream,
+    pub remote_addr: Option<Arc<str>>,
+    pub proxy_mode: ProxyProtocolMode,
+    pub pending_tls: Option<Arc<ServerConfig>>,
+}
+
 pub struct IoShardHandle {
-    pub new_conns: Mutex<VecDeque<(ConnStream, Option<Arc<str>>)>>,
+    pub new_conns: Mutex<VecDeque<NewConn>>,
     pub resp_inbox: Mutex<VecDeque<ReadyResponse>>,
     pub hijack_inbox: Mutex<VecDeque<HijackRequest>>,
     pub sleeping: AtomicBool,
@@ -87,10 +98,21 @@ impl IoShardHandle {
     }
 
     #[inline]
-    pub fn push_new_conn(&self, stream: ConnStream, remote_addr: Option<Arc<str>>) {
+    pub fn push_new_conn(
+        &self,
+        stream: ConnStream,
+        remote_addr: Option<Arc<str>>,
+        proxy_mode: ProxyProtocolMode,
+        pending_tls: Option<Arc<ServerConfig>>,
+    ) {
         self.active_conns.fetch_add(1, Ordering::Relaxed);
         {
-            self.new_conns.lock().push_back((stream, remote_addr));
+            self.new_conns.lock().push_back(NewConn {
+                stream,
+                remote_addr,
+                proxy_mode,
+                pending_tls,
+            });
         }
         self.pending.fetch_add(1, Ordering::SeqCst);
         if self.sleeping.swap(false, Ordering::SeqCst) {
@@ -112,6 +134,7 @@ impl IoShardHandle {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConnState {
+    ProxyProtocol,
     Reading,
     InFlight,
     Writing,
@@ -205,17 +228,26 @@ struct Conn {
     stream_ctrl: Option<Arc<StreamControl>>,
     h2: Option<Box<H2Conn>>,
     h2_write_credits: Vec<(Arc<StreamControl>, usize)>,
+    proxy_mode: ProxyProtocolMode,
+    pending_tls: Option<Arc<ServerConfig>>,
 }
 
 impl Conn {
     fn new(
         stream: ConnStream,
         remote_addr: Option<Arc<str>>,
+        proxy_mode: ProxyProtocolMode,
+        pending_tls: Option<Arc<ServerConfig>>,
         gen: u16,
         read_buf: Vec<u8>,
         now: Instant,
     ) -> Self {
-        let tls_handshaking = stream.is_handshaking();
+        let initial_state = if proxy_mode == ProxyProtocolMode::Off {
+            ConnState::Reading
+        } else {
+            ConnState::ProxyProtocol
+        };
+        let tls_handshaking = proxy_mode == ProxyProtocolMode::Off && stream.is_handshaking();
         Self {
             stream,
             remote_addr,
@@ -226,7 +258,7 @@ impl Conn {
             write_queue: VecDeque::new(),
             write_pos: 0,
             send_file: None,
-            state: ConnState::Reading,
+            state: initial_state,
             state_since: now,
             served_requests: 0,
             keep_alive: true,
@@ -241,6 +273,8 @@ impl Conn {
             stream_ctrl: None,
             h2: None,
             h2_write_credits: Vec::new(),
+            proxy_mode,
+            pending_tls,
         }
     }
 }
@@ -266,7 +300,7 @@ struct ShardRunner {
     to_mark_readable: Vec<usize>,
     local_bufs: Vec<Vec<u8>>,
     scratch_resps: Vec<ReadyResponse>,
-    scratch_new_conns: Vec<(ConnStream, Option<Arc<str>>)>,
+    scratch_new_conns: Vec<NewConn>,
     shutdown_deadline: Option<Instant>,
     sweep_interval: Option<Duration>,
     next_sweep: Instant,
@@ -549,7 +583,7 @@ impl ShardRunner {
             self.handle
                 .pending
                 .fetch_sub(drained_count, Ordering::SeqCst);
-            for (stream, remote_addr) in drained.drain(..) {
+            for nc in drained.drain(..) {
                 let (conn_id, gen) = if let Some(id) = self.free_ids.pop() {
                     let g = self.gens[id].wrapping_add(1);
                     self.gens[id] = g;
@@ -561,7 +595,15 @@ impl ShardRunner {
                     (id, 1)
                 };
                 let read_buf = self.take_buf();
-                let mut conn = Conn::new(stream, remote_addr, gen, read_buf, now);
+                let mut conn = Conn::new(
+                    nc.stream,
+                    nc.remote_addr,
+                    nc.proxy_mode,
+                    nc.pending_tls,
+                    gen,
+                    read_buf,
+                    now,
+                );
                 if self
                     .poll
                     .registry()
@@ -796,7 +838,8 @@ impl ShardRunner {
                 self.to_write.push(conn_id);
             }
             if event.is_readable() || event.is_read_closed() {
-                if conn.state == ConnState::Reading
+                if conn.state == ConnState::ProxyProtocol
+                    || conn.state == ConnState::Reading
                     || conn.state == ConnState::H2
                     || conn.state == ConnState::LingeringClose
                 {
@@ -893,6 +936,16 @@ impl ShardRunner {
             };
             let elapsed_ms = now.saturating_duration_since(conn.state_since).as_millis() as u64;
             match conn.state {
+                ConnState::ProxyProtocol => {
+                    let timeout_ms = if conn.pending_tls.is_some() && tls_handshake_ms > 0 {
+                        tls_handshake_ms
+                    } else {
+                        header_ms
+                    };
+                    if timeout_ms > 0 && elapsed_ms >= timeout_ms {
+                        self.to_close.push(conn_id);
+                    }
+                }
                 ConnState::Reading => {
                     if conn.tls_handshaking {
                         if tls_handshake_ms > 0 && elapsed_ms >= tls_handshake_ms {
@@ -1498,11 +1551,119 @@ impl ShardRunner {
         }
     }
 
+    fn handle_proxy_protocol_readable(&mut self, conn_id: usize) {
+        const MAX_PROXY_PRELUDE_BYTES: usize = 4096 + 64;
+        let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) else {
+            return;
+        };
+        conn.pending_read = false;
+
+        let mut eof = false;
+        loop {
+            match conn.stream.read_plain(self.scratch_read_buf.as_mut()) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    conn.read_buf.extend_from_slice(&self.scratch_read_buf[..n]);
+                    if conn.read_buf[conn.read_pos..].len() > MAX_PROXY_PRELUDE_BYTES {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.close_conn(conn_id);
+                    return;
+                }
+            }
+        }
+
+        let mode = conn.proxy_mode;
+        match parse_proxy_protocol(&conn.read_buf[conn.read_pos..], mode) {
+            ProxyParseResult::NeedMore => {
+                if eof || conn.read_buf[conn.read_pos..].len() > MAX_PROXY_PRELUDE_BYTES {
+                    self.close_conn(conn_id);
+                }
+            }
+            ProxyParseResult::Invalid => {
+                self.close_conn(conn_id);
+            }
+            ProxyParseResult::Complete { header, consumed } => {
+                if let ProxyHeader::Proxied { src_ip, .. } = header {
+                    conn.remote_addr = Some(Arc::from(src_ip.to_canonical().to_string()));
+                }
+                conn.read_pos += consumed;
+                conn.proxy_mode = ProxyProtocolMode::Off;
+
+                if let Some(tls_cfg) = conn.pending_tls.take() {
+                    let leftover = conn.read_buf[conn.read_pos..].to_vec();
+                    conn.read_buf.clear();
+                    conn.read_pos = 0;
+
+                    let mut owned_conn = self.conns[conn_id].take().unwrap();
+                    let raw_stream = owned_conn.stream;
+                    match raw_stream.into_tls(tls_cfg, &leftover) {
+                        Ok(tls_stream) => {
+                            owned_conn.stream = tls_stream;
+                            owned_conn.state = ConnState::Reading;
+                            owned_conn.tls_handshaking = owned_conn.stream.is_handshaking();
+                            owned_conn.state_since = Instant::now();
+                            let wants_write = owned_conn.stream.wants_write();
+                            self.conns[conn_id] = Some(owned_conn);
+                            if wants_write {
+                                if let Some(c) = self.conns[conn_id].as_mut() {
+                                    let _ = self.poll.registry().reregister(
+                                        &mut c.stream,
+                                        Token(conn_id),
+                                        Interest::READABLE | Interest::WRITABLE,
+                                    );
+                                }
+                            }
+                            if eof
+                                && self.conns[conn_id]
+                                    .as_ref()
+                                    .is_some_and(|c| c.tls_handshaking)
+                            {
+                                self.close_conn(conn_id);
+                            } else {
+                                self.handle_readable(conn_id);
+                            }
+                        }
+                        Err((restored_stream, _)) => {
+                            owned_conn.stream = restored_stream;
+                            self.conns[conn_id] = Some(owned_conn);
+                            self.close_conn(conn_id);
+                        }
+                    }
+                    return;
+                }
+
+                conn.state = ConnState::Reading;
+                conn.state_since = Instant::now();
+                if conn.read_pos < conn.read_buf.len() {
+                    self.handle_readable(conn_id);
+                } else {
+                    conn.read_buf.clear();
+                    conn.read_pos = 0;
+                    if eof {
+                        self.close_conn(conn_id);
+                    }
+                }
+            }
+        }
+    }
+
     fn handle_readable(&mut self, conn_id: usize) {
         let state = match self.conns.get(conn_id).and_then(|c| c.as_ref()) {
             Some(c) => c.state,
             None => return,
         };
+        if state == ConnState::ProxyProtocol {
+            self.handle_proxy_protocol_readable(conn_id);
+            return;
+        }
         if state == ConnState::LingeringClose {
             let conn = self.conns[conn_id].as_mut().unwrap();
             let mut close_now = false;

@@ -157,6 +157,68 @@ module Ferrox
       int_val
     end
 
+    def self.validate_proxy_protocol(value)
+      return false if value.nil? || value == false
+      return :auto if value == true
+
+      unless value.is_a?(Symbol) || value.is_a?(String)
+        raise ArgumentError, "invalid proxy_protocol: #{value.inspect} (expected false, :v1, :v2, or :auto)"
+      end
+
+      case value.to_s.strip.downcase
+      when "off", "none", "false"
+        false
+      when "auto", "true"
+        :auto
+      when "v1"
+        :v1
+      when "v2"
+        :v2
+      else
+        raise ArgumentError, "invalid proxy_protocol: #{value.inspect} (expected false, :v1, :v2, or :auto)"
+      end
+    end
+
+    def self.proxy_protocol_to_native(value)
+      case validate_proxy_protocol(value)
+      when :v1 then "v1"
+      when :v2 then "v2"
+      when :auto then "auto"
+      else "off"
+      end
+    end
+
+    def self.parse_bind_spec(value)
+      str = value.to_s.strip
+      raise ArgumentError, "bind value cannot be empty" if str.empty?
+
+      extra_params = {}
+      if str.include?("?")
+        base, query = str.split("?", 2)
+        str = base
+        require "uri"
+        URI.decode_www_form(query.to_s).each do |k, v|
+          case k
+          when "proxy_protocol"
+            extra_params[:proxy_protocol] = validate_proxy_protocol(v)
+          else
+            raise ArgumentError, "unsupported bind query parameter #{k.inspect} in #{value.inspect}"
+          end
+        end
+      end
+
+      first, second = parse_bind(str)
+      entry = if first == :unix
+        { unix: second }
+      else
+        h = { host: first }
+        h[:port] = second if second
+        h
+      end
+      entry.merge!(extra_params)
+      entry
+    end
+
     def initialize(&block)
       @options = {}
       @cors_rules = []
@@ -164,21 +226,17 @@ module Ferrox
       instance_eval(&block) if block_given?
     end
 
-    def bind(host_or_url, port_num = nil)
+    def bind(host_or_url, port_num = nil, proxy_protocol: UNSET)
       first_bind = @binds.empty?
       if port_num.nil?
-        first, second = self.class.parse_bind(host_or_url)
-        if first == :unix
-          unix(second) if first_bind
-          @binds << { unix: second }
+        entry = self.class.parse_bind_spec(host_or_url)
+        if entry[:unix]
+          unix(entry[:unix]) if first_bind
         else
           if first_bind
-            host(first)
-            port(second) if second
+            host(entry[:host])
+            port(entry[:port]) if entry.key?(:port)
           end
-          entry = { host: first }
-          entry[:port] = second if second
-          @binds << entry
         end
       else
         validated_port = self.class.validate_port(port_num)
@@ -186,8 +244,15 @@ module Ferrox
           host(host_or_url)
           port(validated_port)
         end
-        @binds << { host: host_or_url.to_s, port: validated_port }
+        entry = { host: host_or_url.to_s, port: validated_port }
       end
+      if !proxy_protocol.equal?(UNSET)
+        entry[:proxy_protocol] = self.class.validate_proxy_protocol(proxy_protocol)
+      end
+      if first_bind && entry.key?(:proxy_protocol) && !@options.key?(:proxy_protocol)
+        @options[:proxy_protocol] = entry[:proxy_protocol]
+      end
+      @binds << entry
       self
     end
 
@@ -312,6 +377,12 @@ module Ferrox
       return @options[:early_hints] if val.equal?(UNSET)
 
       @options[:early_hints] = !!val
+    end
+
+    def proxy_protocol(val = UNSET)
+      return @options[:proxy_protocol] if val.equal?(UNSET)
+
+      @options[:proxy_protocol] = self.class.validate_proxy_protocol(val)
     end
 
     def max_connections(val = UNSET)

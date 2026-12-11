@@ -23,6 +23,7 @@ module Ferrox
       mode
       fiber_scheduler
       early_hints
+      proxy_protocol
       cors
       max_connections
       tls_handshake_timeout
@@ -82,6 +83,7 @@ module Ferrox
               --[no-]fiber-scheduler       Enable per-worker Fiber Scheduler (default: on in :ractor, off in :threaded)
               --restart-file PATH          Touch PATH (e.g. tmp/restart.txt) to trigger automatic reload
               --[no-]early-hints           Enable Rack 103 Early Hints (env["rack.early_hints"])
+              --[no-]proxy-protocol[=MODE] Enable HAProxy PROXY protocol (v1, v2, or auto)
               --check                      Check Ractor shareability of the app and exit
           -v, --version                    Print version and exit
           -h, --help                       Show this help message and exit
@@ -219,6 +221,21 @@ module Ferrox
           next
         end
 
+        if arg == "--proxy-protocol"
+          options[:proxy_protocol] = :auto
+          next
+        end
+
+        if arg == "--no-proxy-protocol"
+          options[:proxy_protocol] = false
+          next
+        end
+
+        if arg.start_with?("--proxy-protocol=")
+          options[:proxy_protocol] = Ferrox::Configuration.validate_proxy_protocol(arg.split("=", 2)[1])
+          next
+        end
+
         if arg == "--fiber-scheduler"
           options[:fiber_scheduler] = true
           next
@@ -289,19 +306,19 @@ module Ferrox
     def self.apply_option(options, flag, val, binds_acc = [])
       case flag
       when "--bind"
-        first, second = Ferrox::Configuration.parse_bind(val)
-        if first == :unix
-          options[:unix] = second if binds_acc.empty?
-          binds_acc << { unix: second }
-        else
-          if binds_acc.empty?
-            options[:host] = first
-            options[:port] = second if second
+        entry = Ferrox::Configuration.parse_bind_spec(val)
+        if binds_acc.empty?
+          if entry[:unix]
+            options[:unix] = entry[:unix]
+          else
+            options[:host] = entry[:host]
+            options[:port] = entry[:port] if entry.key?(:port)
           end
-          entry = { host: first }
-          entry[:port] = second if second
-          binds_acc << entry
+          if entry.key?(:proxy_protocol) && !options.key?(:proxy_protocol)
+            options[:proxy_protocol] = entry[:proxy_protocol]
+          end
         end
+        binds_acc << entry
       when "--unix"
         options[:unix] = val
       when "--tls-cert"

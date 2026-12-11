@@ -35,6 +35,7 @@ module Rackup
         [:control_token, nil, :to_s],
         [:config_file, nil, :to_s],
         [:cors, nil, :identity],
+        [:proxy_protocol, nil, :proxy_protocol],
         [:log_requests, nil, :bool],
         [:fiber_scheduler, nil, :bool]
       ].freeze
@@ -80,6 +81,7 @@ module Rackup
           "state_path=PATH" => "Path to control state file (JSON for ferroxctl)",
           "control_bind=ADDRESS" => "Native control plane address (host:port, tcp://..., or unix:///path)",
           "control_token=TOKEN" => "Bearer token for control /stats, /metrics, and actions",
+          "proxy_protocol=MODE" => "Enable HAProxy PROXY protocol (v1, v2, auto, or off)",
           "log_requests=BOOL" => "Log requests to stderr (default: false)",
           "config_file=PATH" => "Path to Ferrox configuration file",
           "fiber_scheduler=BOOL" => "Enable per-worker Fiber Scheduler (default: true in :ractor, false in :threaded)"
@@ -115,6 +117,7 @@ module Rackup
         when :Integer then Integer(val)
         when :Float then Float(val)
         when :optional_byte_size then ::Ferrox::Configuration.validate_optional_byte_size("max_body_size", val)
+        when :proxy_protocol then ::Ferrox::Configuration.validate_proxy_protocol(val)
         when :bool then parse_bool(val)
         when :identity then val
         end

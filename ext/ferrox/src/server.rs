@@ -3,6 +3,7 @@ use crate::transport::{load_tls_config, ClientAuthMode, ConnStream, Listener};
 use ferrox_core::cluster_metrics::SharedClusterMetrics;
 use ferrox_core::cors::{CorsEngine, CorsRuleConfig};
 use ferrox_core::dispatch::{BufferPool, Dispatcher};
+use ferrox_core::proxy_protocol::ProxyProtocolMode;
 use magnus::{prelude::*, Error, RArray, RHash, Ruby, Value};
 use mio::{Events, Interest, Poll, Token, Waker};
 use parking_lot::{Condvar, Mutex};
@@ -1074,6 +1075,32 @@ fn parse_server_limits(ruby: &Ruby, options: Value) -> Result<ServerLimits, Erro
     })
 }
 
+fn parse_proxy_protocol_opt(ruby: &Ruby, h: RHash, key: &str) -> Result<ProxyProtocolMode, Error> {
+    let Some(raw) = hash_opt(ruby, h, key) else {
+        return Ok(ProxyProtocolMode::Off);
+    };
+    if raw.is_nil() {
+        return Ok(ProxyProtocolMode::Off);
+    }
+    if let Ok(s) = String::try_convert(raw) {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "" | "off" | "none" | "false" => Ok(ProxyProtocolMode::Off),
+            "v1" => Ok(ProxyProtocolMode::V1),
+            "v2" => Ok(ProxyProtocolMode::V2),
+            "auto" | "true" => Ok(ProxyProtocolMode::Auto),
+            _ => Err(Error::new(
+                ruby.exception_arg_error(),
+                format!("invalid {key}: {s} (expected false/off, v1, v2, or auto)"),
+            )),
+        };
+    }
+    if bool::try_convert(raw)? {
+        Ok(ProxyProtocolMode::Auto)
+    } else {
+        Ok(ProxyProtocolMode::Off)
+    }
+}
+
 pub fn server_start(
     ruby: &Ruby,
     host: String,
@@ -1103,9 +1130,22 @@ pub fn server_start(
         metrics_slot,
         extra_binds_val,
         max_workers_opt,
+        primary_proxy_mode,
     ) = if options.is_nil() {
         (
-            None, None, None, None, None, None, false, None, None, None, None, 0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            0,
+            ProxyProtocolMode::Off,
         )
     } else {
         let h = RHash::from_value(options)
@@ -1127,6 +1167,7 @@ pub fn server_start(
                 .transpose()?,
             hash_opt(ruby, h, "extra_binds"),
             parse_usize_opt(ruby, h, "max_workers")?,
+            parse_proxy_protocol_opt(ruby, h, "proxy_protocol")?,
         )
     };
     let max_workers = if max_workers_opt == 0 {
@@ -1189,6 +1230,7 @@ pub fn server_start(
     let (primary_listener, actual_port) =
         bind_one_listener(ruby, &host, port, unix_path.as_deref(), listener_fd)?;
     let mut listeners = vec![primary_listener];
+    let mut listener_proxy_modes = vec![primary_proxy_mode];
     let mut bound_ports = vec![actual_port];
     let mut extra_unix_paths = Vec::new();
 
@@ -1211,9 +1253,15 @@ pub fn server_start(
                 .transpose()?
                 .unwrap_or(0);
             let b_fd = parse_i32_opt(ruby, bh, "listener_fd")?;
+            let b_proxy = if hash_opt(ruby, bh, "proxy_protocol").is_some() {
+                parse_proxy_protocol_opt(ruby, bh, "proxy_protocol")?
+            } else {
+                primary_proxy_mode
+            };
             let (extra_listener, extra_port) =
                 bind_one_listener(ruby, &b_host, b_port_raw, b_unix.as_deref(), b_fd)?;
             listeners.push(extra_listener);
+            listener_proxy_modes.push(b_proxy);
             bound_ports.push(extra_port);
             if let Some(u_path) = b_unix {
                 extra_unix_paths.push(u_path);
@@ -1423,6 +1471,7 @@ pub fn server_start(
                                         best_idx = cand;
                                     }
                                 }
+                                let proxy_mode = listener_proxy_modes[lidx];
                                 let max_conns = acceptor_state.limits.max_connections;
                                 if max_conns > 0 && total_active >= max_conns {
                                     acceptor_state
@@ -1430,7 +1479,9 @@ pub fn server_start(
                                         .requests_rejected
                                         .fetch_add(1, Ordering::Relaxed);
                                     let mut s = raw_stream;
-                                    if acceptor_state.tls_config.is_none() {
+                                    if acceptor_state.tls_config.is_none()
+                                        && proxy_mode == ProxyProtocolMode::Off
+                                    {
                                         s.set_nodelay(true);
                                         let _ = std::io::Write::write(
                                             &mut s,
@@ -1442,14 +1493,20 @@ pub fn server_start(
                                     continue;
                                 }
                                 raw_stream.set_nodelay(true);
-                                let conn_stream = if let Some(ref tls_cfg) =
-                                    acceptor_state.tls_config
-                                {
+                                let (conn_stream, pending_tls) = if proxy_mode != ProxyProtocolMode::Off {
+                                    (
+                                        ConnStream::Plain(raw_stream),
+                                        acceptor_state.tls_config.clone(),
+                                    )
+                                } else if let Some(ref tls_cfg) = acceptor_state.tls_config {
                                     match ServerConnection::new(Arc::clone(tls_cfg)) {
-                                        Ok(conn) => ConnStream::Tls {
-                                            io: raw_stream,
-                                            tls: Box::new(conn),
-                                        },
+                                        Ok(conn) => (
+                                            ConnStream::Tls {
+                                                io: raw_stream,
+                                                tls: Box::new(conn),
+                                            },
+                                            None,
+                                        ),
                                         Err(_) => {
                                             drop(raw_stream);
                                             next = next.wrapping_add(1);
@@ -1457,7 +1514,7 @@ pub fn server_start(
                                         }
                                     }
                                 } else {
-                                    ConnStream::Plain(raw_stream)
+                                    (ConnStream::Plain(raw_stream), None)
                                 };
                                 let remote_addr: Option<std::sync::Arc<str>> = match peer_ip {
                                     Some(std::net::IpAddr::V4(v4))
@@ -1469,8 +1526,12 @@ pub fn server_start(
                                     None => None,
                                 };
                                 next = next.wrapping_add(1);
-                                acceptor_state.io_shards[best_idx]
-                                    .push_new_conn(conn_stream, remote_addr);
+                                acceptor_state.io_shards[best_idx].push_new_conn(
+                                    conn_stream,
+                                    remote_addr,
+                                    proxy_mode,
+                                    pending_tls,
+                                );
                             }
                             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                                 pending[lidx] = false;

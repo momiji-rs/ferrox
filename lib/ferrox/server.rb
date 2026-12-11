@@ -489,6 +489,7 @@ module Ferrox
       log_requests: false,
       unix: nil,
       binds: nil,
+      proxy_protocol: false,
       tls_cert: nil,
       tls_key: nil,
       tls_ca: nil,
@@ -507,7 +508,7 @@ module Ferrox
     }.freeze
 
     attr_reader :host, :port, :ports, :processes, :max_processes, :workers, :max_workers, :mode,
-                :fiber_scheduler, :pidfile, :state_path, :unix, :tls_cert, :tls_key, :tls_ca, :tls_verify_client,
+                :fiber_scheduler, :pidfile, :state_path, :unix, :proxy_protocol, :tls_cert, :tls_key, :tls_ca, :tls_verify_client,
                 :child_pids, :control_bind, :control_port, :preload_app, :directory, :phased_restarts,
                 :nakayoshi_fork, :fork_worker, :reforks,
                 :worker_timeout, :max_worker_rss, :watchdog_kills, :rss_rotations,
@@ -558,6 +559,7 @@ module Ferrox
       log_requests: UNSET,
       unix: UNSET,
       binds: UNSET,
+      proxy_protocol: UNSET,
       tls_cert: UNSET,
       tls_key: UNSET,
       tls_ca: UNSET,
@@ -712,6 +714,7 @@ module Ferrox
       @restart_file_mtime = nil
       @last_restart_file_check = 0.0
 
+      @proxy_protocol = Ferrox::Configuration.validate_proxy_protocol(resolve.call(proxy_protocol, :proxy_protocol))
       host = resolve.call(host, :host)
       port = resolve.call(port, :port)
       @host = host.to_s
@@ -728,12 +731,19 @@ module Ferrox
           @host = primary[:host] || @host
           @port = primary.key?(:port) ? Integer(primary[:port]) : DEFAULTS[:port]
         end
+        if primary.key?(:proxy_protocol) && proxy_protocol.equal?(UNSET)
+          @proxy_protocol = primary[:proxy_protocol]
+        end
         @extra_binds = parsed_binds[1..].map do |spec|
-          if spec[:unix]
+          item = if spec[:unix]
             { unix: spec[:unix] }
           else
             { host: spec[:host] || DEFAULTS[:host], port: spec.key?(:port) ? Integer(spec[:port]) : DEFAULTS[:port] }
           end
+          if spec.key?(:proxy_protocol)
+            item[:proxy_protocol] = Ferrox::Configuration.proxy_protocol_to_native(spec[:proxy_protocol])
+          end
+          item
         end
       end
 
@@ -748,6 +758,7 @@ module Ferrox
         max_body_size: @max_body_size,
         queue_depth: @queue_depth,
         unix: @unix,
+        proxy_protocol: Ferrox::Configuration.proxy_protocol_to_native(@proxy_protocol),
         tls_cert: @tls_cert,
         tls_key: @tls_key,
         tls_ca: @tls_ca,
@@ -2603,6 +2614,7 @@ module Ferrox
             host: eb[:host] || "127.0.0.1",
             port: eport,
             unix: eb[:unix],
+            proxy_protocol: eb[:proxy_protocol],
             listener_fd: efd
           }.compact
           extra_ports << eport
@@ -2917,7 +2929,10 @@ module Ferrox
         @host = primary[:host]
         @port = primary[:port]
       end
-      @inherited_extra_binds = specs[1..]
+      @inherited_extra_binds = specs[1..].each_with_index.map do |spec, idx|
+        cfg = @extra_binds&.[](idx)
+        cfg && cfg[:proxy_protocol] ? spec.merge(proxy_protocol: cfg[:proxy_protocol]) : spec
+      end
       @inherited_listeners = true
     end
 
@@ -3923,23 +3938,20 @@ module Ferrox
       Array(raw_binds).map do |entry|
         case entry
         when String
-          first, second = Ferrox::Configuration.parse_bind(entry)
-          if first == :unix
-            { unix: second }
-          else
-            h = { host: first }
-            h[:port] = second if second
-            h
-          end
+          Ferrox::Configuration.parse_bind_spec(entry)
         when Hash
           sym = entry.transform_keys(&:to_sym)
-          if sym[:unix] && !sym[:unix].to_s.empty?
+          item = if sym[:unix] && !sym[:unix].to_s.empty?
             { unix: sym[:unix].to_s }
           else
             h = { host: (sym[:host] || DEFAULTS[:host]).to_s }
             h[:port] = Integer(sym[:port]) if sym.key?(:port) && !sym[:port].nil?
             h
           end
+          if sym.key?(:proxy_protocol)
+            item[:proxy_protocol] = Ferrox::Configuration.validate_proxy_protocol(sym[:proxy_protocol])
+          end
+          item
         else
           raise ArgumentError, "invalid bind specification: #{entry.inspect}"
         end

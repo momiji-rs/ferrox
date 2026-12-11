@@ -251,6 +251,51 @@ impl ConnStream {
         }
     }
 
+    pub fn into_tls(
+        mut self,
+        tls_cfg: Arc<ServerConfig>,
+        prefixed_bytes: &[u8],
+    ) -> Result<Self, (Self, io::Error)> {
+        let mut tls = match ServerConnection::new(tls_cfg) {
+            Ok(c) => c,
+            Err(e) => return Err((self, io::Error::new(ErrorKind::InvalidData, e))),
+        };
+        if !prefixed_bytes.is_empty() {
+            let mut cursor = io::Cursor::new(prefixed_bytes);
+            while (cursor.position() as usize) < prefixed_bytes.len() {
+                match tls.read_tls(&mut cursor) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if let Err(e) = tls.process_new_packets() {
+                            return Err((self, io::Error::new(ErrorKind::InvalidData, e)));
+                        }
+                    }
+                    Err(e) => return Err((self, e)),
+                }
+            }
+        }
+        match self {
+            ConnStream::Plain(ref mut raw) => {
+                if let Err(e) = Self::flush_tls_pair(raw, &mut tls) {
+                    return Err((self, e));
+                }
+            }
+            ConnStream::Tls { .. } => {
+                return Err((
+                    self,
+                    io::Error::new(ErrorKind::InvalidInput, "stream is already TLS"),
+                ));
+            }
+        }
+        let ConnStream::Plain(io) = self else {
+            unreachable!()
+        };
+        Ok(ConnStream::Tls {
+            io,
+            tls: Box::new(tls),
+        })
+    }
+
     pub fn shutdown_write(&mut self) {
         match self {
             ConnStream::Plain(io) => io.shutdown_write(),
