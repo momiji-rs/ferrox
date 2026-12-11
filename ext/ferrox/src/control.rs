@@ -1,4 +1,5 @@
-use crate::server::{get_server, ServerState};
+use crate::server::{get_cluster_metrics, get_server, ServerState};
+use ferrox_core::cluster_metrics::SharedClusterMetrics;
 use ferrox_core::metrics::{constant_time_eq, QUEUE_WAIT_BUCKET_LABELS};
 use magnus::{prelude::*, Error, RArray, Ruby, Value};
 use mio::{Events, Interest, Poll, Token, Waker};
@@ -7,13 +8,13 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
 #[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
 #[cfg(unix)]
 use std::os::unix::io::{AsRawFd, RawFd};
 #[cfg(unix)]
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
@@ -21,6 +22,19 @@ use std::time::{Duration, Instant};
 
 const CONTROL_LISTENER_TOKEN: Token = Token(0);
 const CONTROL_WAKER_TOKEN: Token = Token(1);
+const MAX_CONTROL_CONNS: usize = 64;
+const MAX_CONTROL_REQ_BYTES: usize = 8192;
+const CONTROL_CONN_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[inline]
+fn conn_token(id: usize) -> Token {
+    Token(id + 2)
+}
+
+#[inline]
+fn token_to_conn_id(token: Token) -> Option<usize> {
+    token.0.checked_sub(2)
+}
 
 enum ControlListener {
     Tcp(mio::net::TcpListener),
@@ -28,26 +42,79 @@ enum ControlListener {
     Unix(mio::net::UnixListener),
 }
 
+enum MioControlStream {
+    Tcp(mio::net::TcpStream),
+    #[cfg(unix)]
+    Unix(mio::net::UnixStream),
+}
+
+impl Read for MioControlStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            MioControlStream::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            MioControlStream::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for MioControlStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            MioControlStream::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            MioControlStream::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            MioControlStream::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            MioControlStream::Unix(s) => s.flush(),
+        }
+    }
+}
+
+impl MioControlStream {
+    fn register(&mut self, poll: &Poll, token: Token, interest: Interest) -> std::io::Result<()> {
+        match self {
+            MioControlStream::Tcp(s) => poll.registry().register(s, token, interest),
+            #[cfg(unix)]
+            MioControlStream::Unix(s) => poll.registry().register(s, token, interest),
+        }
+    }
+
+    fn reregister(&mut self, poll: &Poll, token: Token, interest: Interest) -> std::io::Result<()> {
+        match self {
+            MioControlStream::Tcp(s) => poll.registry().reregister(s, token, interest),
+            #[cfg(unix)]
+            MioControlStream::Unix(s) => poll.registry().reregister(s, token, interest),
+        }
+    }
+
+    fn deregister(&mut self, poll: &Poll) {
+        match self {
+            MioControlStream::Tcp(s) => {
+                let _ = poll.registry().deregister(s);
+            }
+            #[cfg(unix)]
+            MioControlStream::Unix(s) => {
+                let _ = poll.registry().deregister(s);
+            }
+        }
+    }
+}
+
 impl ControlListener {
-    fn accept_blocking_stream(&self) -> std::io::Result<ControlStream> {
+    fn accept_nonblocking(&self) -> std::io::Result<MioControlStream> {
         match self {
             ControlListener::Tcp(l) => l.accept().map(|(s, _)| {
-                let std_s: TcpStream = unsafe {
-                    use std::os::unix::io::{FromRawFd, IntoRawFd};
-                    TcpStream::from_raw_fd(s.into_raw_fd())
-                };
-                let _ = std_s.set_nonblocking(false);
-                ControlStream::Tcp(std_s)
+                let _ = s.set_nodelay(true);
+                MioControlStream::Tcp(s)
             }),
             #[cfg(unix)]
-            ControlListener::Unix(l) => l.accept().map(|(s, _)| {
-                let std_s: UnixStream = unsafe {
-                    use std::os::unix::io::{FromRawFd, IntoRawFd};
-                    UnixStream::from_raw_fd(s.into_raw_fd())
-                };
-                let _ = std_s.set_nonblocking(false);
-                ControlStream::Unix(std_s)
-            }),
+            ControlListener::Unix(l) => l.accept().map(|(s, _)| MioControlStream::Unix(s)),
         }
     }
 
@@ -74,52 +141,24 @@ impl ControlListener {
     }
 }
 
-enum ControlStream {
-    Tcp(TcpStream),
-    #[cfg(unix)]
-    Unix(UnixStream),
+struct ControlConn {
+    stream: MioControlStream,
+    read_buf: Vec<u8>,
+    write_buf: Vec<u8>,
+    write_pos: usize,
+    writing: bool,
+    opened_at: Instant,
 }
 
-impl Read for ControlStream {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            ControlStream::Tcp(s) => s.read(buf),
-            #[cfg(unix)]
-            ControlStream::Unix(s) => s.read(buf),
-        }
-    }
-}
-
-impl Write for ControlStream {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            ControlStream::Tcp(s) => s.write(buf),
-            #[cfg(unix)]
-            ControlStream::Unix(s) => s.write(buf),
-        }
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            ControlStream::Tcp(s) => s.flush(),
-            #[cfg(unix)]
-            ControlStream::Unix(s) => s.flush(),
-        }
-    }
-}
-
-impl ControlStream {
-    fn set_timeouts(&self, dur: Option<Duration>) {
-        match self {
-            ControlStream::Tcp(s) => {
-                let _ = s.set_read_timeout(dur);
-                let _ = s.set_write_timeout(dur);
-            }
-            #[cfg(unix)]
-            ControlStream::Unix(s) => {
-                let _ = s.set_read_timeout(dur);
-                let _ = s.set_write_timeout(dur);
-            }
+impl ControlConn {
+    fn new(stream: MioControlStream) -> Self {
+        Self {
+            stream,
+            read_buf: Vec::with_capacity(512),
+            write_buf: Vec::new(),
+            write_pos: 0,
+            writing: false,
+            opened_at: Instant::now(),
         }
     }
 }
@@ -135,6 +174,7 @@ pub struct MasterControlState {
     pub respawns: AtomicU64,
     pub alive_children: AtomicUsize,
     pub pids: Mutex<Vec<i32>>,
+    pub cluster_metrics: Option<Arc<SharedClusterMetrics>>,
 }
 
 enum ControlTarget {
@@ -162,6 +202,48 @@ static NEXT_CONTROL_ID: AtomicU64 = AtomicU64::new(1);
 
 fn control_registry() -> &'static Mutex<HashMap<u64, Arc<ControlState>>> {
     CONTROL_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(target_os = "macos")]
+fn current_rss_bytes() -> u64 {
+    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            (&raw mut info).cast::<libc::rusage_info_t>(),
+        )
+    };
+    if rc == 0 {
+        info.ri_phys_footprint
+    } else {
+        0
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn current_rss_bytes() -> u64 {
+    let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
+        return 0;
+    };
+    let Some(resident_pages) = statm
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        return 0;
+    };
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size > 0 {
+        resident_pages.saturating_mul(page_size as u64)
+    } else {
+        resident_pages.saturating_mul(4096)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn current_rss_bytes() -> u64 {
+    0
 }
 
 fn bind_control_listener(
@@ -359,6 +441,7 @@ pub fn control_start_for_server(
     ]))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn control_start_master(
     ruby: &Ruby,
     bind: String,
@@ -367,7 +450,9 @@ pub fn control_start_master(
     port: u16,
     processes: usize,
     workers_per_process: usize,
+    cluster_metrics_id: Option<u64>,
 ) -> Result<RArray, Error> {
+    let cluster_metrics = cluster_metrics_id.and_then(get_cluster_metrics);
     let master = Arc::new(MasterControlState {
         started_at: Instant::now(),
         mode,
@@ -379,6 +464,7 @@ pub fn control_start_master(
         respawns: AtomicU64::new(0),
         alive_children: AtomicUsize::new(0),
         pids: Mutex::new(Vec::new()),
+        cluster_metrics,
     });
     let (cid, bound_port) = spawn_control_server(ruby, bind, token, ControlTarget::Master(master))?;
     Ok(ruby.ary_new_from_values(&[
@@ -445,8 +531,6 @@ pub fn control_stop(control_id: u64) -> Value {
 }
 
 /// Detaches inherited control-plane file descriptors in a forked child process.
-/// Prevents macOS GC/Drop of the stale inherited `mio::Waker` (`kqueue` fd) from closing
-/// an unrelated reused fd in the child, while closing the inherited listening socket.
 pub fn control_detach_in_child(control_id: u64) -> Value {
     let state = control_registry().lock().remove(&control_id);
     if let Some(state) = state {
@@ -464,8 +548,144 @@ pub fn control_detach_in_child(control_id: u64) -> Value {
     Ruby::get().unwrap().qnil().as_value()
 }
 
-fn run_control_loop(mut poll: Poll, listener: ControlListener, state: Arc<ControlState>) {
-    let mut events = Events::with_capacity(16);
+fn close_control_conn(
+    poll: &Poll,
+    conns: &mut [Option<ControlConn>],
+    free: &mut Vec<usize>,
+    cid: usize,
+) {
+    if let Some(mut c) = conns[cid].take() {
+        c.stream.deregister(poll);
+        free.push(cid);
+    }
+}
+
+fn try_flush_conn(conn: &mut ControlConn) -> std::io::Result<bool> {
+    while conn.write_pos < conn.write_buf.len() {
+        match conn.stream.write(&conn.write_buf[conn.write_pos..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "control peer closed",
+                ));
+            }
+            Ok(n) => conn.write_pos += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+fn handle_readable_conn(
+    poll: &Poll,
+    conns: &mut [Option<ControlConn>],
+    free: &mut Vec<usize>,
+    cid: usize,
+    state: &ControlState,
+) {
+    let mut tmp = [0u8; 2048];
+    let mut ready_head_end = None;
+    let mut overflow = false;
+    let mut eof_before_head = false;
+    let mut io_err = false;
+
+    if let Some(conn) = conns[cid].as_mut() {
+        if conn.writing {
+            return;
+        }
+        loop {
+            match conn.stream.read(&mut tmp) {
+                Ok(0) => {
+                    eof_before_head = true;
+                    break;
+                }
+                Ok(n) => {
+                    if conn.read_buf.len() + n > MAX_CONTROL_REQ_BYTES {
+                        overflow = true;
+                        break;
+                    }
+                    conn.read_buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = conn.read_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        ready_head_end = Some(pos + 4);
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    io_err = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if io_err || (eof_before_head && ready_head_end.is_none() && !overflow) {
+        close_control_conn(poll, conns, free, cid);
+        return;
+    }
+
+    let response = if overflow {
+        build_http_response(
+            431,
+            "Request Header Fields Too Large",
+            "application/json",
+            "{\"error\":\"request headers too large\"}\n",
+            false,
+        )
+    } else if let Some(end) = ready_head_end {
+        let buf = &conns[cid].as_ref().unwrap().read_buf[..end];
+        build_response_for_request(buf, state)
+    } else {
+        return;
+    };
+
+    let done = if let Some(conn) = conns[cid].as_mut() {
+        conn.write_buf = response;
+        conn.write_pos = 0;
+        conn.writing = true;
+        match try_flush_conn(conn) {
+            Ok(true) => true,
+            Ok(false) => conn
+                .stream
+                .reregister(poll, conn_token(cid), Interest::WRITABLE)
+                .is_err(),
+            Err(_) => true,
+        }
+    } else {
+        true
+    };
+
+    if done {
+        close_control_conn(poll, conns, free, cid);
+    }
+}
+
+fn handle_writable_conn(
+    poll: &Poll,
+    conns: &mut [Option<ControlConn>],
+    free: &mut Vec<usize>,
+    cid: usize,
+) {
+    let done = if let Some(conn) = conns[cid].as_mut() {
+        !conn.writing || !matches!(try_flush_conn(conn), Ok(false))
+    } else {
+        true
+    };
+    if done {
+        close_control_conn(poll, conns, free, cid);
+    }
+}
+
+fn run_control_loop(poll: Poll, listener: ControlListener, state: Arc<ControlState>) {
+    let mut poll = poll;
+    let mut events = Events::with_capacity(64);
+    let mut conns: Vec<Option<ControlConn>> = (0..MAX_CONTROL_CONNS).map(|_| None).collect();
+    let mut free: Vec<usize> = (0..MAX_CONTROL_CONNS).rev().collect();
+    let mut expired = Vec::with_capacity(16);
+
     while !state.shutdown.load(Ordering::Acquire) {
         match poll.poll(&mut events, Some(Duration::from_millis(250))) {
             Ok(()) => {}
@@ -476,70 +696,79 @@ fn run_control_loop(mut poll: Poll, listener: ControlListener, state: Arc<Contro
             break;
         }
         for ev in events.iter() {
-            if ev.token() == CONTROL_WAKER_TOKEN && state.shutdown.load(Ordering::Acquire) {
-                return;
-            }
-            if ev.token() == CONTROL_LISTENER_TOKEN {
+            let tok = ev.token();
+            if tok == CONTROL_WAKER_TOKEN {
+                if state.shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+            } else if tok == CONTROL_LISTENER_TOKEN {
                 loop {
-                    match listener.accept_blocking_stream() {
+                    match listener.accept_nonblocking() {
                         Ok(mut stream) => {
-                            stream.set_timeouts(Some(Duration::from_secs(2)));
-                            handle_control_connection(&mut stream, &state);
+                            let Some(cid) = free.pop() else {
+                                drop(stream);
+                                continue;
+                            };
+                            if stream
+                                .register(&poll, conn_token(cid), Interest::READABLE)
+                                .is_err()
+                            {
+                                free.push(cid);
+                                drop(stream);
+                                continue;
+                            }
+                            conns[cid] = Some(ControlConn::new(stream));
+                            if ev.is_readable() {
+                                handle_readable_conn(&poll, &mut conns, &mut free, cid, &state);
+                            }
                         }
                         Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                         Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
+            } else if let Some(cid) = token_to_conn_id(tok) {
+                if cid < MAX_CONTROL_CONNS && conns[cid].is_some() {
+                    if ev.is_writable() {
+                        handle_writable_conn(&poll, &mut conns, &mut free, cid);
+                    }
+                    if ev.is_readable() && conns[cid].is_some() {
+                        handle_readable_conn(&poll, &mut conns, &mut free, cid, &state);
+                    }
+                    if (ev.is_read_closed() || ev.is_write_closed() || ev.is_error())
+                        && conns[cid].is_some()
+                    {
+                        close_control_conn(&poll, &mut conns, &mut free, cid);
+                    }
+                }
             }
+        }
+
+        expired.clear();
+        for (cid, slot) in conns.iter().enumerate() {
+            if let Some(c) = slot {
+                if c.opened_at.elapsed() >= CONTROL_CONN_TIMEOUT {
+                    expired.push(cid);
+                }
+            }
+        }
+        for &cid in &expired {
+            close_control_conn(&poll, &mut conns, &mut free, cid);
         }
     }
 }
 
-fn handle_control_connection(stream: &mut ControlStream, state: &ControlState) {
-    let mut buf = [0u8; 8192];
-    let mut total = 0usize;
-    let mut header_end = None;
-
-    while total < buf.len() {
-        match stream.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => {
-                total += n;
-                if let Some(pos) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
-                    header_end = Some(pos + 4);
-                    break;
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return,
-        }
-    }
-
-    let Some(end) = header_end else {
-        let _ = write_control_response(
-            stream,
-            400,
-            "Bad Request",
-            "application/json",
-            "{\"error\":\"bad request\"}\n",
-            false,
-        );
-        return;
-    };
-
-    let head = match std::str::from_utf8(&buf[..end]) {
+fn build_response_for_request(req_bytes: &[u8], state: &ControlState) -> Vec<u8> {
+    let head = match std::str::from_utf8(req_bytes) {
         Ok(s) => s,
         Err(_) => {
-            let _ = write_control_response(
-                stream,
+            return build_http_response(
                 400,
                 "Bad Request",
                 "application/json",
                 "{\"error\":\"invalid utf-8\"}\n",
                 false,
             );
-            return;
         }
     };
 
@@ -551,15 +780,13 @@ fn handle_control_connection(stream: &mut ControlStream, state: &ControlState) {
     let path = raw_target.split('?').next().unwrap_or("/");
 
     if method != "GET" && method != "HEAD" {
-        let _ = write_control_response(
-            stream,
+        return build_http_response(
             405,
             "Method Not Allowed",
             "application/json",
             "{\"error\":\"method not allowed\"}\n",
             false,
         );
-        return;
     }
     let is_head = method == "HEAD";
 
@@ -581,78 +808,60 @@ fn handle_control_connection(stream: &mut ControlStream, state: &ControlState) {
     }
 
     match path {
-        "/live" => {
-            let _ = write_control_response(
-                stream,
-                200,
-                "OK",
-                "application/json",
-                "{\"status\":\"live\"}\n",
-                is_head,
-            );
-        }
+        "/live" => build_http_response(
+            200,
+            "OK",
+            "application/json",
+            "{\"status\":\"live\"}\n",
+            is_head,
+        ),
         "/ready" => {
             let (status_code, reason, body) = match readiness_status(&state.target) {
                 Readiness::Ready => (200, "OK", "{\"status\":\"ready\"}\n"),
                 Readiness::Draining => (503, "Service Unavailable", "{\"status\":\"draining\"}\n"),
                 Readiness::Booting => (503, "Service Unavailable", "{\"status\":\"booting\"}\n"),
             };
-            let _ = write_control_response(
-                stream,
-                status_code,
-                reason,
-                "application/json",
-                body,
-                is_head,
-            );
+            build_http_response(status_code, reason, "application/json", body, is_head)
         }
         "/stats" => {
             if !authorized(state.token.as_deref(), bearer_token) {
-                let _ = write_control_response(
-                    stream,
+                return build_http_response(
                     401,
                     "Unauthorized",
                     "application/json",
                     "{\"error\":\"unauthorized\"}\n",
                     is_head,
                 );
-                return;
             }
             let body = render_stats_json(&state.target);
-            let _ = write_control_response(stream, 200, "OK", "application/json", &body, is_head);
+            build_http_response(200, "OK", "application/json", &body, is_head)
         }
         "/metrics" => {
             if !authorized(state.token.as_deref(), bearer_token) {
-                let _ = write_control_response(
-                    stream,
+                return build_http_response(
                     401,
                     "Unauthorized",
                     "application/json",
                     "{\"error\":\"unauthorized\"}\n",
                     is_head,
                 );
-                return;
             }
             let body = render_prometheus_metrics(&state.target);
-            let _ = write_control_response(
-                stream,
+            build_http_response(
                 200,
                 "OK",
                 "text/plain; version=0.0.4; charset=utf-8",
                 &body,
                 is_head,
-            );
+            )
         }
-        _ => {
-            let _ = write_control_response(
-                stream,
-                404,
-                "Not Found",
-                "application/json",
-                "{\"error\":\"not found\"}\n",
-                is_head,
-            );
-        }
+        _ => build_http_response(
+            404,
+            "Not Found",
+            "application/json",
+            "{\"error\":\"not found\"}\n",
+            is_head,
+        ),
     }
 }
 
@@ -716,8 +925,9 @@ fn render_stats_json(target: &ControlTarget) -> String {
         Readiness::Booting => "booting",
         Readiness::Draining => "draining",
     };
+    let rss_bytes = current_rss_bytes();
 
-    let mut out = String::with_capacity(1024);
+    let mut out = String::with_capacity(2048);
     match target {
         ControlTarget::Single { server, mode, port } => {
             let now_ns = server.elapsed_ns();
@@ -728,24 +938,28 @@ fn render_stats_json(target: &ControlTarget) -> String {
                 .map(|s| s.active_conns.load(Ordering::Relaxed))
                 .sum();
             let qw = server.stats.queue_wait.snapshot();
+            let max_busy_ms = (server.max_worker_busy_us(now_ns) as f64) / 1_000.0;
             let _ = write!(out, "{{\"state\":\"{}\",\"version\":", state_str);
             json_escape_str(version, &mut out);
             out.push_str(",\"mode\":");
             json_escape_str(mode, &mut out);
             let _ = write!(
                 out,
-                ",\"port\":{},\"uptime\":{:.3},\"workers\":{},\"ready_workers\":{},\"requests_total\":{},\"requests_rejected\":{},\"requests_timed_out\":{},\"in_flight_requests\":{},\"queue_depth\":{},\"active_connections\":{},\"respawns\":{},\"queue_wait_count\":{},\"queue_wait_seconds_sum\":{:.9},\"worker_status\":[",
+                ",\"port\":{},\"uptime\":{:.3},\"rss_bytes\":{},\"workers\":{},\"ready_workers\":{},\"requests_total\":{},\"requests_rejected\":{},\"requests_timed_out\":{},\"responses_aborted\":{},\"in_flight_requests\":{},\"queue_depth\":{},\"active_connections\":{},\"respawns\":{},\"max_worker_busy_ms\":{:.3},\"queue_wait_count\":{},\"queue_wait_seconds_sum\":{:.9},\"worker_status\":[",
                 port,
                 uptime,
+                rss_bytes,
                 server.num_workers,
                 server.ready_workers.load(Ordering::Relaxed),
                 server.stats.requests_total.load(Ordering::Relaxed),
                 server.stats.requests_rejected.load(Ordering::Relaxed),
                 server.stats.requests_timed_out.load(Ordering::Relaxed),
+                server.stats.responses_aborted.load(Ordering::Relaxed),
                 server.stats.in_flight_requests.load(Ordering::Relaxed),
                 server.dispatcher.queue_len(),
                 active_connections,
                 server.stats.respawns.load(Ordering::Relaxed),
+                max_busy_ms,
                 qw.count,
                 qw.sum_seconds,
             );
@@ -774,21 +988,42 @@ fn render_stats_json(target: &ControlTarget) -> String {
         ControlTarget::Master(master) => {
             let uptime = master.started_at.elapsed().as_secs_f64();
             let pids = master.pids.lock();
+            let snap = master.cluster_metrics.as_ref().map(|cm| cm.snapshot());
             let _ = write!(out, "{{\"state\":\"{}\",\"version\":", state_str);
             json_escape_str(version, &mut out);
             out.push_str(",\"mode\":");
             json_escape_str(&master.mode, &mut out);
             let _ = write!(
                 out,
-                ",\"port\":{},\"uptime\":{:.3},\"processes\":{},\"workers\":{},\"total_workers\":{},\"alive_children\":{},\"respawns\":{},\"pids\":[",
+                ",\"port\":{},\"uptime\":{:.3},\"rss_bytes\":{},\"processes\":{},\"workers\":{},\"total_workers\":{},\"alive_children\":{},\"respawns\":{}",
                 master.port,
                 uptime,
+                rss_bytes,
                 master.processes,
                 master.workers_per_process,
                 master.processes * master.workers_per_process,
                 master.alive_children.load(Ordering::Relaxed),
                 master.respawns.load(Ordering::Relaxed),
             );
+            if let Some(ref s) = snap {
+                let _ = write!(
+                    out,
+                    ",\"requests_total\":{},\"requests_rejected\":{},\"requests_timed_out\":{},\"responses_aborted\":{},\"in_flight_requests\":{},\"active_connections\":{},\"queue_depth\":{},\"ready_workers\":{},\"worker_respawns\":{},\"max_worker_busy_ms\":{:.3},\"queue_wait_count\":{},\"queue_wait_seconds_sum\":{:.9}",
+                    s.requests_total,
+                    s.requests_rejected,
+                    s.requests_timed_out,
+                    s.responses_aborted,
+                    s.in_flight_requests,
+                    s.active_connections,
+                    s.queue_depth,
+                    s.ready_workers,
+                    s.worker_respawns,
+                    s.max_worker_busy_ms,
+                    s.queue_wait.count,
+                    s.queue_wait.sum_seconds,
+                );
+            }
+            out.push_str(",\"pids\":[");
             let mut first = true;
             for &pid in pids.iter() {
                 if pid <= 0 {
@@ -798,12 +1033,43 @@ fn render_stats_json(target: &ControlTarget) -> String {
                     out.push(',');
                 }
                 first = false;
-                let _ = write!(out, "{}", pid);
+                let _ = write!(out, "{pid}");
             }
-            out.push_str("]}\n");
+            out.push(']');
+            if let Some(ref s) = snap {
+                out.push_str(",\"children\":[");
+                for (i, c) in s.children.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(
+                        out,
+                        "{{\"index\":{},\"pid\":{},\"requests_total\":{},\"requests_rejected\":{},\"requests_timed_out\":{},\"responses_aborted\":{},\"in_flight_requests\":{},\"active_connections\":{},\"queue_depth\":{},\"ready_workers\":{},\"worker_respawns\":{},\"max_worker_busy_ms\":{:.3}}}",
+                        c.index,
+                        c.pid,
+                        c.requests_total,
+                        c.requests_rejected,
+                        c.requests_timed_out,
+                        c.responses_aborted,
+                        c.in_flight_requests,
+                        c.active_connections,
+                        c.queue_depth,
+                        c.ready_workers,
+                        c.worker_respawns,
+                        c.max_worker_busy_ms,
+                    );
+                }
+                out.push(']');
+            }
+            out.push_str("}\n");
         }
     }
     out
+}
+
+fn write_prom_metric_header(out: &mut String, name: &str, help: &str, kind: &str) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
 }
 
 fn render_prometheus_metrics(target: &ControlTarget) -> String {
@@ -811,66 +1077,153 @@ fn render_prometheus_metrics(target: &ControlTarget) -> String {
         Readiness::Ready => 1,
         Readiness::Booting | Readiness::Draining => 0,
     };
+    let rss_bytes = current_rss_bytes();
 
-    let mut out = String::with_capacity(2048);
-    let _ = writeln!(out, "# TYPE ferrox_up gauge\nferrox_up 1");
-    let _ = writeln!(out, "# TYPE ferrox_ready gauge\nferrox_ready {ready_val}");
+    let mut out = String::with_capacity(4096);
+    write_prom_metric_header(
+        &mut out,
+        "ferrox_up",
+        "Whether the Ferrox control plane is reachable.",
+        "gauge",
+    );
+    let _ = writeln!(out, "ferrox_up 1");
+    write_prom_metric_header(
+        &mut out,
+        "ferrox_ready",
+        "Whether workers are ready to accept traffic (1 ready, 0 booting/draining).",
+        "gauge",
+    );
+    let _ = writeln!(out, "ferrox_ready {ready_val}");
+    write_prom_metric_header(
+        &mut out,
+        "ferrox_process_resident_memory_bytes",
+        "Resident physical footprint in bytes of the controller process.",
+        "gauge",
+    );
+    let _ = writeln!(out, "ferrox_process_resident_memory_bytes {rss_bytes}");
 
     match target {
         ControlTarget::Single { server, .. } => {
             let now_ns = server.elapsed_ns();
+            let uptime = (now_ns as f64) / 1_000_000_000.0;
             let active_connections: usize = server
                 .io_shards
                 .iter()
                 .map(|s| s.active_conns.load(Ordering::Relaxed))
                 .sum();
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_uptime_seconds",
+                "Server uptime in seconds.",
+                "gauge",
+            );
+            let _ = writeln!(out, "ferrox_uptime_seconds {uptime:.3}");
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_requests_total",
+                "Total HTTP requests dispatched to workers.",
+                "counter",
+            );
             let _ = writeln!(
                 out,
-                "# TYPE ferrox_requests_total counter\nferrox_requests_total {}",
+                "ferrox_requests_total {}",
                 server.stats.requests_total.load(Ordering::Relaxed)
             );
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_requests_rejected_total",
+                "Total requests rejected due to queue or connection limits.",
+                "counter",
+            );
             let _ = writeln!(
                 out,
-                "# TYPE ferrox_requests_rejected_total counter\nferrox_requests_rejected_total {}",
+                "ferrox_requests_rejected_total {}",
                 server.stats.requests_rejected.load(Ordering::Relaxed)
             );
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_requests_timed_out_total",
+                "Total requests terminated by intake or request timeouts.",
+                "counter",
+            );
             let _ = writeln!(
                 out,
-                "# TYPE ferrox_requests_timed_out_total counter\nferrox_requests_timed_out_total {}",
+                "ferrox_requests_timed_out_total {}",
                 server.stats.requests_timed_out.load(Ordering::Relaxed)
             );
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_responses_aborted_total",
+                "Total in-flight or streaming responses aborted before completion.",
+                "counter",
+            );
             let _ = writeln!(
                 out,
-                "# TYPE ferrox_in_flight_requests gauge\nferrox_in_flight_requests {}",
+                "ferrox_responses_aborted_total {}",
+                server.stats.responses_aborted.load(Ordering::Relaxed)
+            );
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_in_flight_requests",
+                "Current number of requests executing in Ruby workers.",
+                "gauge",
+            );
+            let _ = writeln!(
+                out,
+                "ferrox_in_flight_requests {}",
                 server.stats.in_flight_requests.load(Ordering::Relaxed)
             );
-            let _ = writeln!(
-                out,
-                "# TYPE ferrox_queue_depth gauge\nferrox_queue_depth {}",
-                server.dispatcher.queue_len()
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_queue_depth",
+                "Current queued request count awaiting worker pickup.",
+                "gauge",
+            );
+            let _ = writeln!(out, "ferrox_queue_depth {}", server.dispatcher.queue_len());
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_active_connections",
+                "Current open client connections.",
+                "gauge",
+            );
+            let _ = writeln!(out, "ferrox_active_connections {active_connections}");
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_workers",
+                "Configured Ruby worker count.",
+                "gauge",
+            );
+            let _ = writeln!(out, "ferrox_workers {}", server.num_workers);
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_ready_workers",
+                "Currently alive and ready Ruby workers.",
+                "gauge",
             );
             let _ = writeln!(
                 out,
-                "# TYPE ferrox_active_connections gauge\nferrox_active_connections {active_connections}"
-            );
-            let _ = writeln!(
-                out,
-                "# TYPE ferrox_workers gauge\nferrox_workers {}",
-                server.num_workers
-            );
-            let _ = writeln!(
-                out,
-                "# TYPE ferrox_ready_workers gauge\nferrox_ready_workers {}",
+                "ferrox_ready_workers {}",
                 server.ready_workers.load(Ordering::Relaxed)
             );
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_respawns_total",
+                "Total automatic worker respawns.",
+                "counter",
+            );
             let _ = writeln!(
                 out,
-                "# TYPE ferrox_respawns_total counter\nferrox_respawns_total {}",
+                "ferrox_respawns_total {}",
                 server.stats.respawns.load(Ordering::Relaxed)
             );
 
             let qw = server.stats.queue_wait.snapshot();
-            let _ = writeln!(out, "# TYPE ferrox_request_queue_seconds histogram");
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_request_queue_seconds",
+                "Time requests waited in the dispatcher queue before Ruby execution.",
+                "histogram",
+            );
             for (i, label) in QUEUE_WAIT_BUCKET_LABELS.iter().enumerate() {
                 let _ = writeln!(
                     out,
@@ -890,7 +1243,12 @@ fn render_prometheus_metrics(target: &ControlTarget) -> String {
             );
             let _ = writeln!(out, "ferrox_request_queue_seconds_count {}", qw.count);
 
-            let _ = writeln!(out, "# TYPE ferrox_worker_requests_total counter");
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_worker_requests_total",
+                "Total requests completed per worker slot.",
+                "counter",
+            );
             for (idx, slot) in server.worker_slots.iter().enumerate() {
                 let _ = writeln!(
                     out,
@@ -898,7 +1256,12 @@ fn render_prometheus_metrics(target: &ControlTarget) -> String {
                     slot.served.load(Ordering::Relaxed)
                 );
             }
-            let _ = writeln!(out, "# TYPE ferrox_worker_in_flight gauge");
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_worker_in_flight",
+                "In-flight requests per worker slot.",
+                "gauge",
+            );
             for (idx, slot) in server.worker_slots.iter().enumerate() {
                 let _ = writeln!(
                     out,
@@ -906,7 +1269,12 @@ fn render_prometheus_metrics(target: &ControlTarget) -> String {
                     slot.in_flight.load(Ordering::Relaxed)
                 );
             }
-            let _ = writeln!(out, "# TYPE ferrox_worker_busy_ms gauge");
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_worker_busy_ms",
+                "Elapsed busy milliseconds for the active request in each worker slot.",
+                "gauge",
+            );
             for (idx, slot) in server.worker_slots.iter().enumerate() {
                 let in_flight = slot.in_flight.load(Ordering::Relaxed);
                 let since = slot.busy_since_ns.load(Ordering::Relaxed);
@@ -922,40 +1290,247 @@ fn render_prometheus_metrics(target: &ControlTarget) -> String {
             }
         }
         ControlTarget::Master(master) => {
-            let _ = writeln!(
-                out,
-                "# TYPE ferrox_processes gauge\nferrox_processes {}",
-                master.processes
+            let uptime = master.started_at.elapsed().as_secs_f64();
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_uptime_seconds",
+                "Master supervisor uptime in seconds.",
+                "gauge",
+            );
+            let _ = writeln!(out, "ferrox_uptime_seconds {uptime:.3}");
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_processes",
+                "Configured child worker process count.",
+                "gauge",
+            );
+            let _ = writeln!(out, "ferrox_processes {}", master.processes);
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_alive_children",
+                "Currently running child worker processes.",
+                "gauge",
             );
             let _ = writeln!(
                 out,
-                "# TYPE ferrox_alive_children gauge\nferrox_alive_children {}",
+                "ferrox_alive_children {}",
                 master.alive_children.load(Ordering::Relaxed)
             );
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_workers",
+                "Total configured Ruby workers across all child processes.",
+                "gauge",
+            );
             let _ = writeln!(
                 out,
-                "# TYPE ferrox_workers gauge\nferrox_workers {}",
+                "ferrox_workers {}",
                 master.processes * master.workers_per_process
             );
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_respawns_total",
+                "Total automatic child process respawns.",
+                "counter",
+            );
             let _ = writeln!(
                 out,
-                "# TYPE ferrox_respawns_total counter\nferrox_respawns_total {}",
+                "ferrox_respawns_total {}",
                 master.respawns.load(Ordering::Relaxed)
             );
+
+            if let Some(ref cm) = master.cluster_metrics {
+                let snap = cm.snapshot();
+                write_prom_metric_header(
+                    &mut out,
+                    "ferrox_requests_total",
+                    "Cluster-wide HTTP requests dispatched across all child processes.",
+                    "counter",
+                );
+                let _ = writeln!(out, "ferrox_requests_total {}", snap.requests_total);
+                write_prom_metric_header(
+                    &mut out,
+                    "ferrox_requests_rejected_total",
+                    "Cluster-wide rejected requests.",
+                    "counter",
+                );
+                let _ = writeln!(
+                    out,
+                    "ferrox_requests_rejected_total {}",
+                    snap.requests_rejected
+                );
+                write_prom_metric_header(
+                    &mut out,
+                    "ferrox_requests_timed_out_total",
+                    "Cluster-wide timed out requests.",
+                    "counter",
+                );
+                let _ = writeln!(
+                    out,
+                    "ferrox_requests_timed_out_total {}",
+                    snap.requests_timed_out
+                );
+                write_prom_metric_header(
+                    &mut out,
+                    "ferrox_responses_aborted_total",
+                    "Cluster-wide aborted responses.",
+                    "counter",
+                );
+                let _ = writeln!(
+                    out,
+                    "ferrox_responses_aborted_total {}",
+                    snap.responses_aborted
+                );
+                write_prom_metric_header(
+                    &mut out,
+                    "ferrox_in_flight_requests",
+                    "Cluster-wide current in-flight requests.",
+                    "gauge",
+                );
+                let _ = writeln!(out, "ferrox_in_flight_requests {}", snap.in_flight_requests);
+                write_prom_metric_header(
+                    &mut out,
+                    "ferrox_queue_depth",
+                    "Cluster-wide current dispatcher queue depth.",
+                    "gauge",
+                );
+                let _ = writeln!(out, "ferrox_queue_depth {}", snap.queue_depth);
+                write_prom_metric_header(
+                    &mut out,
+                    "ferrox_active_connections",
+                    "Cluster-wide current open connections.",
+                    "gauge",
+                );
+                let _ = writeln!(out, "ferrox_active_connections {}", snap.active_connections);
+                write_prom_metric_header(
+                    &mut out,
+                    "ferrox_ready_workers",
+                    "Cluster-wide ready worker count.",
+                    "gauge",
+                );
+                let _ = writeln!(out, "ferrox_ready_workers {}", snap.ready_workers);
+
+                write_prom_metric_header(
+                    &mut out,
+                    "ferrox_request_queue_seconds",
+                    "Cluster-wide time requests waited in queues before Ruby execution.",
+                    "histogram",
+                );
+                for (i, label) in QUEUE_WAIT_BUCKET_LABELS.iter().enumerate() {
+                    let _ = writeln!(
+                        out,
+                        "ferrox_request_queue_seconds_bucket{{le=\"{label}\"}} {}",
+                        snap.queue_wait.buckets[i]
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "ferrox_request_queue_seconds_bucket{{le=\"+Inf\"}} {}",
+                    snap.queue_wait.count
+                );
+                let _ = writeln!(
+                    out,
+                    "ferrox_request_queue_seconds_sum {:.9}",
+                    snap.queue_wait.sum_seconds
+                );
+                let _ = writeln!(
+                    out,
+                    "ferrox_request_queue_seconds_count {}",
+                    snap.queue_wait.count
+                );
+
+                write_prom_metric_header(
+                    &mut out,
+                    "ferrox_child_requests_total",
+                    "HTTP requests handled per child process slot.",
+                    "counter",
+                );
+                for c in &snap.children {
+                    let _ = writeln!(
+                        out,
+                        "ferrox_child_requests_total{{child=\"{}\"}} {}",
+                        c.index, c.requests_total
+                    );
+                }
+                write_prom_metric_header(
+                    &mut out,
+                    "ferrox_child_active_connections",
+                    "Open client connections per child process slot.",
+                    "gauge",
+                );
+                for c in &snap.children {
+                    let _ = writeln!(
+                        out,
+                        "ferrox_child_active_connections{{child=\"{}\"}} {}",
+                        c.index, c.active_connections
+                    );
+                }
+                write_prom_metric_header(
+                    &mut out,
+                    "ferrox_child_in_flight_requests",
+                    "In-flight requests per child process slot.",
+                    "gauge",
+                );
+                for c in &snap.children {
+                    let _ = writeln!(
+                        out,
+                        "ferrox_child_in_flight_requests{{child=\"{}\"}} {}",
+                        c.index, c.in_flight_requests
+                    );
+                }
+                write_prom_metric_header(
+                    &mut out,
+                    "ferrox_child_queue_depth",
+                    "Dispatcher queue depth per child process slot.",
+                    "gauge",
+                );
+                for c in &snap.children {
+                    let _ = writeln!(
+                        out,
+                        "ferrox_child_queue_depth{{child=\"{}\"}} {}",
+                        c.index, c.queue_depth
+                    );
+                }
+                write_prom_metric_header(
+                    &mut out,
+                    "ferrox_child_ready_workers",
+                    "Ready workers per child process slot.",
+                    "gauge",
+                );
+                for c in &snap.children {
+                    let _ = writeln!(
+                        out,
+                        "ferrox_child_ready_workers{{child=\"{}\"}} {}",
+                        c.index, c.ready_workers
+                    );
+                }
+                write_prom_metric_header(
+                    &mut out,
+                    "ferrox_child_max_worker_busy_ms",
+                    "Longest active request duration in ms per child process slot.",
+                    "gauge",
+                );
+                for c in &snap.children {
+                    let _ = writeln!(
+                        out,
+                        "ferrox_child_max_worker_busy_ms{{child=\"{}\"}} {:.3}",
+                        c.index, c.max_worker_busy_ms
+                    );
+                }
+            }
         }
     }
     out
 }
 
-fn write_control_response(
-    stream: &mut ControlStream,
+fn build_http_response(
     status: u16,
     reason: &str,
     content_type: &str,
     body: &str,
     is_head: bool,
-) -> std::io::Result<()> {
-    let mut head = String::with_capacity(256);
+) -> Vec<u8> {
+    let mut head = String::with_capacity(256 + if is_head { 0 } else { body.len() });
     let _ = write!(
         head,
         "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
@@ -964,9 +1539,8 @@ fn write_control_response(
         content_type,
         body.len(),
     );
-    stream.write_all(head.as_bytes())?;
     if !is_head {
-        stream.write_all(body.as_bytes())?;
+        head.push_str(body);
     }
-    stream.flush()
+    head.into_bytes()
 }

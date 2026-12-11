@@ -34,12 +34,29 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     native.define_singleton_method("mark_draining", function!(server::mark_draining, 1))?;
 
     native.define_singleton_method(
+        "cluster_metrics_create",
+        function!(server::cluster_metrics_create, 1),
+    )?;
+    native.define_singleton_method(
+        "cluster_metrics_bank_slot",
+        function!(server::cluster_metrics_bank_slot, 2),
+    )?;
+    native.define_singleton_method(
+        "cluster_metrics_destroy",
+        function!(server::cluster_metrics_destroy, 1),
+    )?;
+    native.define_singleton_method(
+        "cluster_metrics_snapshot",
+        function!(server::cluster_metrics_snapshot, 1),
+    )?;
+
+    native.define_singleton_method(
         "control_start_for_server",
         function!(control::control_start_for_server, 5),
     )?;
     native.define_singleton_method(
         "control_start_master",
-        function!(control::control_start_master, 6),
+        function!(control::control_start_master, 7),
     )?;
     native.define_singleton_method(
         "control_update_master",

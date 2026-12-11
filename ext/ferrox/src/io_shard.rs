@@ -295,6 +295,7 @@ impl ShardRunner {
                     let now = Instant::now();
                     if now >= self.next_sweep {
                         self.sweep_timeouts(now);
+                        self.server.sync_shared_slot();
                         self.next_sweep = now + interval;
                     }
                 }
@@ -330,6 +331,7 @@ impl ShardRunner {
             self.drain_hijacks();
             self.drain_responses();
             self.process_events();
+            self.server.sync_shared_slot();
         }
     }
 
@@ -503,6 +505,12 @@ impl ShardRunner {
         if count > 0 {
             self.handle.pending.fetch_sub(count, Ordering::SeqCst);
             for resp in resps.drain(..) {
+                if resp.abort {
+                    self.server
+                        .stats
+                        .responses_aborted
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 let state_opt = self
                     .conns
                     .get(resp.conn_id)

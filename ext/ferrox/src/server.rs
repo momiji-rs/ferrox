@@ -1,5 +1,6 @@
 use crate::io_shard::{run_io_shard, IoShardHandle};
 use crate::transport::{load_tls_config, ConnStream, Listener};
+use ferrox_core::cluster_metrics::SharedClusterMetrics;
 use ferrox_core::cors::{CorsEngine, CorsRuleConfig};
 use ferrox_core::dispatch::{BufferPool, Dispatcher};
 use magnus::{prelude::*, Error, RArray, RHash, Ruby, Value};
@@ -46,6 +47,7 @@ pub struct ServerStats {
     pub requests_total: AtomicU64,
     pub requests_rejected: AtomicU64,
     pub requests_timed_out: AtomicU64,
+    pub responses_aborted: AtomicU64,
     pub in_flight_requests: AtomicUsize,
     pub respawns: AtomicU64,
     pub queue_wait: ferrox_core::metrics::QueueWaitHistogram,
@@ -54,6 +56,7 @@ pub struct ServerStats {
 pub struct ServerState {
     pub started_at: Instant,
     pub draining: AtomicBool,
+    pub shared_slot: Option<(Arc<SharedClusterMetrics>, usize)>,
     pub cors: CorsEngine,
     pub limits: ServerLimits,
     pub stats: ServerStats,
@@ -96,6 +99,7 @@ impl ServerState {
             self.mark_worker_ready();
             1
         };
+        self.sync_shared_slot();
         slot_gen
     }
 
@@ -120,6 +124,83 @@ impl ServerState {
                 }
             }
         }
+        self.sync_shared_slot();
+    }
+
+    #[inline]
+    pub fn max_worker_busy_us(&self, now_ns: u64) -> u64 {
+        let mut max_us = 0u64;
+        for slot in &self.worker_slots {
+            if slot.in_flight.load(Ordering::Relaxed) > 0 {
+                let since = slot.busy_since_ns.load(Ordering::Relaxed);
+                if since > 0 {
+                    let us = now_ns.saturating_sub(since) / 1_000;
+                    if us > max_us {
+                        max_us = us;
+                    }
+                }
+            }
+        }
+        max_us
+    }
+
+    #[inline]
+    pub fn sync_shared_slot(&self) {
+        let Some((ref cm, idx)) = self.shared_slot else {
+            return;
+        };
+        let Some(slot) = cm.slot(idx) else {
+            return;
+        };
+        slot.pid.store(std::process::id() as i32, Ordering::Relaxed);
+        slot.requests_total.store(
+            self.stats.requests_total.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        slot.requests_rejected.store(
+            self.stats.requests_rejected.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        slot.requests_timed_out.store(
+            self.stats.requests_timed_out.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        slot.responses_aborted.store(
+            self.stats.responses_aborted.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        slot.in_flight_requests.store(
+            self.stats.in_flight_requests.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        let active_conns: usize = self
+            .io_shards
+            .iter()
+            .map(|s| s.active_conns.load(Ordering::Relaxed))
+            .sum();
+        slot.active_connections
+            .store(active_conns, Ordering::Relaxed);
+        slot.queue_depth
+            .store(self.dispatcher.queue_len(), Ordering::Relaxed);
+        slot.ready_workers.store(
+            self.ready_workers.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        slot.worker_respawns.store(
+            self.stats.respawns.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        let now_ns = self.elapsed_ns();
+        slot.max_worker_busy_us
+            .store(self.max_worker_busy_us(now_ns), Ordering::Relaxed);
+        let raw_buckets = self.stats.queue_wait.raw_buckets();
+        for (i, val) in raw_buckets.into_iter().enumerate() {
+            slot.queue_wait_buckets[i].store(val, Ordering::Relaxed);
+        }
+        slot.queue_wait_count
+            .store(self.stats.queue_wait.count(), Ordering::Relaxed);
+        slot.queue_wait_sum_ns
+            .store(self.stats.queue_wait.sum_ns(), Ordering::Relaxed);
     }
 
     pub fn mark_worker_ready(&self) {
@@ -134,6 +215,7 @@ impl ServerState {
 pub fn record_respawn(server_id: u64) -> Value {
     if let Some(state) = get_server(server_id) {
         state.stats.respawns.fetch_add(1, Ordering::Relaxed);
+        state.sync_shared_slot();
     }
     Ruby::get().unwrap().qnil().as_value()
 }
@@ -143,6 +225,103 @@ pub fn mark_draining(server_id: u64) -> Value {
         state.draining.store(true, Ordering::SeqCst);
     }
     Ruby::get().unwrap().qnil().as_value()
+}
+
+static CLUSTER_METRICS_REGISTRY: OnceLock<Mutex<HashMap<u64, Arc<SharedClusterMetrics>>>> =
+    OnceLock::new();
+static NEXT_CLUSTER_METRICS_ID: AtomicU64 = AtomicU64::new(1);
+
+fn cluster_registry() -> &'static Mutex<HashMap<u64, Arc<SharedClusterMetrics>>> {
+    CLUSTER_METRICS_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn get_cluster_metrics(id: u64) -> Option<Arc<SharedClusterMetrics>> {
+    cluster_registry().lock().get(&id).cloned()
+}
+
+pub fn cluster_metrics_create(ruby: &Ruby, num_children: usize) -> Result<u64, Error> {
+    if num_children == 0 {
+        return Err(Error::new(
+            ruby.exception_arg_error(),
+            "num_children must be >= 1",
+        ));
+    }
+    let cm = SharedClusterMetrics::new(num_children).map_err(|e| {
+        Error::new(
+            ruby.exception_runtime_error(),
+            format!("cluster metrics mmap failed: {e}"),
+        )
+    })?;
+    let id = NEXT_CLUSTER_METRICS_ID.fetch_add(1, Ordering::Relaxed);
+    cluster_registry().lock().insert(id, Arc::new(cm));
+    Ok(id)
+}
+
+pub fn cluster_metrics_bank_slot(id: u64, idx: usize) -> Value {
+    if let Some(cm) = get_cluster_metrics(id) {
+        cm.bank_and_reset_slot(idx);
+    }
+    Ruby::get().unwrap().qnil().as_value()
+}
+
+pub fn cluster_metrics_destroy(id: u64) -> Value {
+    cluster_registry().lock().remove(&id);
+    Ruby::get().unwrap().qnil().as_value()
+}
+
+pub fn cluster_metrics_snapshot(ruby: &Ruby, id: u64) -> Result<RHash, Error> {
+    let h = ruby.hash_new();
+    let Some(cm) = get_cluster_metrics(id) else {
+        return Ok(h);
+    };
+    let snap = cm.snapshot();
+    h.aset(ruby.to_symbol("requests_total"), snap.requests_total)?;
+    h.aset(ruby.to_symbol("requests_rejected"), snap.requests_rejected)?;
+    h.aset(
+        ruby.to_symbol("requests_timed_out"),
+        snap.requests_timed_out,
+    )?;
+    h.aset(ruby.to_symbol("responses_aborted"), snap.responses_aborted)?;
+    h.aset(
+        ruby.to_symbol("in_flight_requests"),
+        snap.in_flight_requests,
+    )?;
+    h.aset(
+        ruby.to_symbol("active_connections"),
+        snap.active_connections,
+    )?;
+    h.aset(ruby.to_symbol("queue_depth"), snap.queue_depth)?;
+    h.aset(ruby.to_symbol("ready_workers"), snap.ready_workers)?;
+    h.aset(ruby.to_symbol("worker_respawns"), snap.worker_respawns)?;
+    h.aset(
+        ruby.to_symbol("max_worker_busy_ms"),
+        snap.max_worker_busy_ms,
+    )?;
+    h.aset(ruby.to_symbol("queue_wait_count"), snap.queue_wait.count)?;
+    h.aset(
+        ruby.to_symbol("queue_wait_seconds_sum"),
+        snap.queue_wait.sum_seconds,
+    )?;
+
+    let children = ruby.ary_new_capa(snap.children.len());
+    for c in snap.children {
+        let ch = ruby.hash_new();
+        ch.aset(ruby.to_symbol("index"), c.index)?;
+        ch.aset(ruby.to_symbol("pid"), c.pid)?;
+        ch.aset(ruby.to_symbol("requests_total"), c.requests_total)?;
+        ch.aset(ruby.to_symbol("requests_rejected"), c.requests_rejected)?;
+        ch.aset(ruby.to_symbol("requests_timed_out"), c.requests_timed_out)?;
+        ch.aset(ruby.to_symbol("responses_aborted"), c.responses_aborted)?;
+        ch.aset(ruby.to_symbol("in_flight_requests"), c.in_flight_requests)?;
+        ch.aset(ruby.to_symbol("active_connections"), c.active_connections)?;
+        ch.aset(ruby.to_symbol("queue_depth"), c.queue_depth)?;
+        ch.aset(ruby.to_symbol("ready_workers"), c.ready_workers)?;
+        ch.aset(ruby.to_symbol("worker_respawns"), c.worker_respawns)?;
+        ch.aset(ruby.to_symbol("max_worker_busy_ms"), c.max_worker_busy_ms)?;
+        children.push(ch)?;
+    }
+    h.aset(ruby.to_symbol("children"), children)?;
+    Ok(h)
 }
 
 static REGISTRY: OnceLock<Mutex<HashMap<u64, Arc<ServerState>>>> = OnceLock::new();
@@ -290,6 +469,20 @@ fn parse_i32_opt(ruby: &Ruby, h: RHash, name: &str) -> Result<Option<i32>, Error
         ));
     }
     Ok(Some(n))
+}
+
+fn parse_u64_opt(ruby: &Ruby, h: RHash, name: &str) -> Result<Option<u64>, Error> {
+    let Some(val) = hash_opt(ruby, h, name) else {
+        return Ok(None);
+    };
+    let n = i64::try_convert(val)?;
+    if n < 0 {
+        return Err(Error::new(
+            ruby.exception_arg_error(),
+            format!("{name} must be >= 0"),
+        ));
+    }
+    Ok(Some(n as u64))
 }
 
 fn parse_bool_opt(_ruby: &Ruby, h: RHash, name: &str) -> Result<bool, Error> {
@@ -449,8 +642,16 @@ pub fn server_start(
     }
 
     let limits = parse_server_limits(ruby, options)?;
-    let (unix_path, tls_cert, tls_key, listener_fd, shared_listener) = if options.is_nil() {
-        (None, None, None, None, false)
+    let (
+        unix_path,
+        tls_cert,
+        tls_key,
+        listener_fd,
+        shared_listener,
+        cluster_metrics_id,
+        child_index,
+    ) = if options.is_nil() {
+        (None, None, None, None, false, None, None)
     } else {
         let h = RHash::from_value(options)
             .ok_or_else(|| Error::new(ruby.exception_type_error(), "options must be a Hash"))?;
@@ -460,7 +661,17 @@ pub fn server_start(
             parse_string_opt(ruby, h, "tls_key")?,
             parse_i32_opt(ruby, h, "listener_fd")?,
             parse_bool_opt(ruby, h, "shared_listener")?,
+            parse_u64_opt(ruby, h, "cluster_metrics_id")?,
+            hash_opt(ruby, h, "child_index")
+                .map(|_| parse_usize_opt(ruby, h, "child_index"))
+                .transpose()?,
         )
+    };
+    let shared_slot = match (cluster_metrics_id, child_index) {
+        (Some(cm_id), Some(idx)) => get_cluster_metrics(cm_id)
+            .filter(|cm| idx < cm.num_children())
+            .map(|cm| (cm, idx)),
+        _ => None,
     };
     let tls_config = match (tls_cert, tls_key) {
         (Some(cert), Some(key)) => Some(
@@ -681,6 +892,7 @@ pub fn server_start(
     let state = Arc::new(ServerState {
         started_at: Instant::now(),
         draining: AtomicBool::new(false),
+        shared_slot,
         cors,
         limits,
         stats: ServerStats::default(),
@@ -699,6 +911,7 @@ pub fn server_start(
         acceptor_waker,
         threads: Mutex::new(Vec::with_capacity(num_shards + 1)),
     });
+    state.sync_shared_slot();
 
     for (shard_id, poll) in shard_polls.into_iter().enumerate() {
         let handle = Arc::clone(&state.io_shards[shard_id]);
@@ -933,10 +1146,18 @@ pub fn server_stats(ruby: &Ruby, server_id: u64) -> Result<RHash, Error> {
         ruby.to_symbol("respawns"),
         state.stats.respawns.load(Ordering::Relaxed),
     )?;
+    h.aset(
+        ruby.to_symbol("responses_aborted"),
+        state.stats.responses_aborted.load(Ordering::Relaxed),
+    )?;
     let qw = state.stats.queue_wait.snapshot();
     h.aset(ruby.to_symbol("queue_wait_count"), qw.count)?;
     h.aset(ruby.to_symbol("queue_wait_seconds_sum"), qw.sum_seconds)?;
     let now_ns = state.elapsed_ns();
+    h.aset(
+        ruby.to_symbol("max_worker_busy_ms"),
+        (state.max_worker_busy_us(now_ns) as f64) / 1_000.0,
+    )?;
     let worker_status = ruby.ary_new_capa(state.worker_slots.len());
     for (idx, slot) in state.worker_slots.iter().enumerate() {
         let wh = ruby.hash_new();
