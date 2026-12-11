@@ -24,6 +24,7 @@ module Ferrox
       cors
       max_connections
       header_timeout
+      body_timeout
       keepalive_timeout
       request_timeout
       shutdown_timeout
@@ -61,6 +62,7 @@ module Ferrox
               --max-connections N          Maximum concurrent connections (default: 1024)
               --queue-depth N              Maximum accept queue depth (default: 1024)
               --header-timeout SEC         Request header timeout in seconds (default: 5.0)
+              --body-timeout SEC           Request body inactivity timeout in seconds (default: 30.0)
               --keepalive-timeout SEC      Keep-alive idle timeout in seconds (default: 30.0)
               --request-timeout SEC        Request execution timeout in seconds (default: 30.0)
               --shutdown-timeout SEC       Graceful shutdown drain timeout in seconds (default: request_timeout)
@@ -106,6 +108,7 @@ module Ferrox
       --max-connections
       --queue-depth
       --header-timeout
+      --body-timeout
       --keepalive-timeout
       --request-timeout
       --shutdown-timeout
@@ -293,6 +296,8 @@ module Ferrox
         options[:queue_depth] = Ferrox::Configuration.validate_positive_int("queue_depth", Integer(val, 10))
       when "--header-timeout"
         options[:header_timeout] = Ferrox::Configuration.validate_non_negative_float("header_timeout", Float(val))
+      when "--body-timeout"
+        options[:body_timeout] = Ferrox::Configuration.validate_non_negative_float("body_timeout", Float(val))
       when "--keepalive-timeout"
         options[:keepalive_timeout] = Ferrox::Configuration.validate_non_negative_float("keepalive_timeout", Float(val))
       when "--request-timeout"

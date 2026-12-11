@@ -6,7 +6,8 @@ use ferrox_core::h2::{
     h2_request_to_parsed, H2Conn, H2Event, CLIENT_PREFACE, ERR_INTERNAL_ERROR, ERR_NO_ERROR,
 };
 use ferrox_core::http::{
-    parse_http_frame, write_error_response, FrameParseResult, ParseError, MAX_REQUEST_BYTES,
+    find_header_end, parse_http_frame, write_error_response, FrameParseResult, ParseError,
+    MAX_REQUEST_BYTES,
 };
 use mio::{Events, Interest, Poll, Token, Waker};
 use parking_lot::{Condvar, Mutex};
@@ -137,6 +138,7 @@ struct Conn {
     state_since: Instant,
     served_requests: u64,
     keep_alive: bool,
+    reading_body: bool,
     pending_read: bool,
     stream_done: bool,
     stream_closed: Option<Arc<AtomicBool>>,
@@ -165,6 +167,7 @@ impl Conn {
             state_since: now,
             served_requests: 0,
             keep_alive: true,
+            reading_body: false,
             pending_read: false,
             stream_done: false,
             stream_closed: None,
@@ -203,6 +206,7 @@ fn compute_sweep_interval(server: &ServerState) -> Option<Duration> {
     let mut min_ms = u64::MAX;
     for &ms in &[
         server.limits.header_timeout_ms,
+        server.limits.body_timeout_ms,
         server.limits.keepalive_timeout_ms,
         server.limits.request_timeout_ms,
     ] {
@@ -772,6 +776,7 @@ impl ShardRunner {
             return;
         }
         let header_ms = self.server.limits.header_timeout_ms;
+        let body_ms = self.server.limits.body_timeout_ms;
         let keepalive_ms = self.server.limits.keepalive_timeout_ms;
         let request_ms = self.server.limits.request_timeout_ms;
         self.to_close.clear();
@@ -785,11 +790,16 @@ impl ShardRunner {
             let elapsed_ms = now.saturating_duration_since(conn.state_since).as_millis() as u64;
             match conn.state {
                 ConnState::Reading => {
-                    let is_idle_keepalive =
-                        conn.served_requests > 0 && conn.read_pos >= conn.read_buf.len();
+                    let is_idle_keepalive = !conn.reading_body
+                        && conn.served_requests > 0
+                        && conn.read_pos >= conn.read_buf.len();
                     if is_idle_keepalive {
                         if keepalive_ms > 0 && elapsed_ms >= keepalive_ms {
                             self.to_close.push(conn_id);
+                        }
+                    } else if conn.reading_body {
+                        if body_ms > 0 && elapsed_ms >= body_ms {
+                            self.to_timeout_408.push(conn_id);
                         }
                     } else if header_ms > 0 && elapsed_ms >= header_ms {
                         self.to_timeout_408.push(conn_id);
@@ -885,6 +895,7 @@ impl ShardRunner {
                             .in_flight_requests
                             .fetch_sub(1, Ordering::Relaxed);
                         conn.state = ConnState::Reading;
+                        conn.reading_body = false;
                         conn.stream_done = false;
                         conn.stream_closed = None;
                         if !conn.keep_alive || self.server.shards_shutdown.load(Ordering::Relaxed) {
@@ -970,6 +981,7 @@ impl ShardRunner {
                 let recycled = conn.write_buf.take();
                 conn.write_pos = 0;
                 conn.state = ConnState::Reading;
+                conn.reading_body = false;
                 conn.state_since = Instant::now();
                 let _ = self.poll.registry().reregister(
                     &mut conn.stream,
@@ -1002,6 +1014,7 @@ impl ShardRunner {
                 let recycled = conn.write_buf.take();
                 conn.write_pos = 0;
                 conn.state = ConnState::Reading;
+                conn.reading_body = false;
                 conn.state_since = Instant::now();
                 if conn.read_pos < conn.read_buf.len() || conn.pending_read {
                     conn.pending_read = false;
@@ -1079,7 +1092,7 @@ impl ShardRunner {
                 }
             }
         }
-        if was_idle_keepalive && read_any {
+        if (was_idle_keepalive || conn.reading_body) && read_any {
             conn.state_since = Instant::now();
         }
         if conn.served_requests == 0 && conn.h2.is_none() && conn.stream.negotiated_h2() {
@@ -1137,6 +1150,11 @@ impl ShardRunner {
             let mut frame = match parse_http_frame(slice, MAX_REQUEST_BYTES) {
                 FrameParseResult::Complete(f) => f,
                 FrameParseResult::Partial => {
+                    let headers_complete = find_header_end(slice).is_some();
+                    if headers_complete && !conn.reading_body {
+                        conn.reading_body = true;
+                        conn.state_since = Instant::now();
+                    }
                     if conn.read_pos > 0 {
                         conn.read_buf.drain(..conn.read_pos);
                         conn.read_pos = 0;
@@ -1205,6 +1223,7 @@ impl ShardRunner {
                         Ok(true) => {
                             let recycled = conn.write_buf.take();
                             conn.write_pos = 0;
+                            conn.reading_body = false;
                             conn.state_since = Instant::now();
                             if let Some(b) = recycled {
                                 self.put_buf(b);
@@ -1288,6 +1307,7 @@ impl ShardRunner {
                 Ok(()) => {
                     if let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) {
                         conn.state = ConnState::InFlight;
+                        conn.reading_body = false;
                         conn.state_since = Instant::now();
                         conn.served_requests += 1;
                     }

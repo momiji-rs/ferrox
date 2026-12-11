@@ -332,6 +332,7 @@ module Ferrox
       cors: [],
       max_connections: 1024,
       header_timeout: 5.0,
+      body_timeout: 30.0,
       keepalive_timeout: 30.0,
       request_timeout: 30.0,
       shutdown_timeout: nil,
@@ -371,7 +372,7 @@ module Ferrox
                 :child_pids, :control_bind, :control_port, :preload_app, :directory, :phased_restarts,
                 :worker_timeout, :max_worker_rss, :watchdog_kills, :rss_rotations,
                 :inherited_listeners, :restart_command, :restart_file, :file_restarts,
-                :shutdown_timeout
+                :shutdown_timeout, :body_timeout
 
     def initialize(
       app = nil,
@@ -391,6 +392,7 @@ module Ferrox
       cors: UNSET,
       max_connections: UNSET,
       header_timeout: UNSET,
+      body_timeout: UNSET,
       keepalive_timeout: UNSET,
       request_timeout: UNSET,
       shutdown_timeout: UNSET,
@@ -488,7 +490,14 @@ module Ferrox
       end
 
       @max_connections = resolve.call(max_connections, :max_connections)
-      @header_timeout = resolve.call(header_timeout, :header_timeout)
+      @header_timeout = Ferrox::Configuration.validate_non_negative_float(
+        "header_timeout",
+        resolve.call(header_timeout, :header_timeout)
+      )
+      @body_timeout = Ferrox::Configuration.validate_non_negative_float(
+        "body_timeout",
+        resolve.call(body_timeout, :body_timeout)
+      )
       @keepalive_timeout = resolve.call(keepalive_timeout, :keepalive_timeout)
       @request_timeout = resolve.call(request_timeout, :request_timeout)
       raw_st = resolve.call(shutdown_timeout, :shutdown_timeout)
@@ -569,6 +578,7 @@ module Ferrox
       @native_options = {
         max_connections: @max_connections,
         header_timeout: @header_timeout,
+        body_timeout: @body_timeout,
         keepalive_timeout: @keepalive_timeout,
         request_timeout: @request_timeout,
         shutdown_timeout: @shutdown_timeout,

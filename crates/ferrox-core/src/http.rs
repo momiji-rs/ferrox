@@ -61,6 +61,15 @@ fn find_crlf(bytes: &[u8]) -> Option<usize> {
     None
 }
 
+/// Returns the byte offset immediately after the first `\r\n\r\n` header terminator.
+#[inline]
+pub fn find_header_end(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+}
+
 /// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body (including extensions and trailers).
 pub fn decode_chunked(input: &[u8], max_body_bytes: usize) -> ChunkedStatus {
     let mut pos = 0usize;

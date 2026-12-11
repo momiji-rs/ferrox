@@ -1,7 +1,8 @@
 use ferrox_core::dispatch::{HeaderKeyKind, MethodKind, ParsedHeaders, Span};
 use ferrox_core::http::{
-    classify_header, decode_chunked, parse_http_frame, write_error_response, write_merged_vary,
-    write_status_line, ChunkedStatus, FrameParseResult, ParseError, MAX_HEADERS, MAX_REQUEST_BYTES,
+    classify_header, decode_chunked, find_header_end, parse_http_frame, write_error_response,
+    write_merged_vary, write_status_line, ChunkedStatus, FrameParseResult, ParseError, MAX_HEADERS,
+    MAX_REQUEST_BYTES,
 };
 use proptest::prelude::*;
 
@@ -566,6 +567,19 @@ fn serialization_helpers() {
         write_error_response(err, &mut out);
         assert_eq!(out.as_slice(), expected);
     }
+}
+
+#[test]
+fn find_header_end_locates_first_crlf_crlf() {
+    assert_eq!(find_header_end(b""), None);
+    assert_eq!(find_header_end(b"POST / HTTP/1.1\r\nHost: a\r\n"), None);
+    let req = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbody\r\n\r\n";
+    let end = find_header_end(req).expect("header end");
+    assert_eq!(
+        &req[..end],
+        b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n"
+    );
+    assert_eq!(&req[end..], b"body\r\n\r\n");
 }
 
 proptest! {

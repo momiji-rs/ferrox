@@ -27,6 +27,7 @@ const SHARD_WAKER_TOKEN: Token = Token(usize::MAX);
 pub struct ServerLimits {
     pub max_connections: usize,
     pub header_timeout_ms: u64,
+    pub body_timeout_ms: u64,
     pub keepalive_timeout_ms: u64,
     pub request_timeout_ms: u64,
     pub shutdown_timeout_ms: u64,
@@ -1040,6 +1041,7 @@ fn parse_server_limits(ruby: &Ruby, options: Value) -> Result<ServerLimits, Erro
     Ok(ServerLimits {
         max_connections: parse_usize_opt(ruby, h, "max_connections")?,
         header_timeout_ms: parse_timeout_ms(ruby, h, "header_timeout")?,
+        body_timeout_ms: parse_timeout_ms(ruby, h, "body_timeout")?,
         keepalive_timeout_ms: parse_timeout_ms(ruby, h, "keepalive_timeout")?,
         request_timeout_ms,
         shutdown_timeout_ms,
