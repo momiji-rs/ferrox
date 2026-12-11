@@ -91,6 +91,19 @@ impl RawStream {
             RawStream::Unix(_) => {}
         }
     }
+
+    #[inline]
+    pub fn shutdown_write(&self) {
+        match self {
+            RawStream::Tcp(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Write);
+            }
+            #[cfg(unix)]
+            RawStream::Unix(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Write);
+            }
+        }
+    }
 }
 
 impl Read for RawStream {
@@ -227,6 +240,17 @@ impl ConnStream {
         match self {
             ConnStream::Plain(_) => Ok(true),
             ConnStream::Tls { io, tls } => Self::flush_tls_pair(io, tls),
+        }
+    }
+
+    pub fn shutdown_write(&mut self) {
+        match self {
+            ConnStream::Plain(io) => io.shutdown_write(),
+            ConnStream::Tls { io, tls } => {
+                tls.send_close_notify();
+                let _ = Self::flush_tls_pair(io, tls);
+                io.shutdown_write();
+            }
         }
     }
 

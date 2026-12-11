@@ -1,4 +1,5 @@
 pub mod async_log;
+pub mod body;
 pub mod cache;
 pub mod cluster_metrics;
 pub mod cors;

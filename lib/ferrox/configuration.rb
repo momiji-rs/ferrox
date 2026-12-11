@@ -130,6 +130,18 @@ module Ferrox
       bytes
     end
 
+    def self.validate_optional_byte_size(name, value)
+      return nil if value.nil?
+      return nil if value.is_a?(Integer) && value.zero?
+
+      if value.is_a?(String)
+        s = value.strip.downcase
+        return nil if s == "0" || s == "unlimited" || s == "none"
+      end
+
+      validate_byte_size(name, value)
+    end
+
     def initialize(&block)
       @options = {}
       @cors_rules = []
@@ -313,6 +325,12 @@ module Ferrox
       return @options[:max_worker_rss] if val.equal?(UNSET)
 
       @options[:max_worker_rss] = val.nil? ? nil : self.class.validate_byte_size("max_worker_rss", val)
+    end
+
+    def max_body_size(val = UNSET)
+      return @options[:max_body_size] if val.equal?(UNSET)
+
+      @options[:max_body_size] = self.class.validate_optional_byte_size("max_body_size", val)
     end
 
     def queue_depth(val = UNSET)

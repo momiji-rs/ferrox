@@ -459,8 +459,17 @@ class HttpProtocolTest < Minitest::Test
   end
 
   def test_security_oversized_body_returns_413
-    # Header-declared > MAX_REQUEST_BYTES (1 MiB)
-    sock1 = connect_tcp
+    capped = Ferrox::Server.new(
+      @app,
+      host: "127.0.0.1",
+      port: 0,
+      workers: 1,
+      mode: :threaded,
+      max_body_size: ONE_MIB
+    ).start
+
+    # Header-declared > max_body_size (1 MiB)
+    sock1 = TCPSocket.new("127.0.0.1", capped.port)
     sock1.write("POST /echo_body HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: #{ONE_MIB + 1}\r\n\r\n")
     sock1.flush
 
@@ -472,15 +481,15 @@ class HttpProtocolTest < Minitest::Test
     assert_socket_closed(sock1, leftover1)
     sock1.close
 
-    # Streaming > MAX_REQUEST_BYTES payload
-    sock2 = connect_tcp
-    hdr = "POST /echo_body HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: #{ONE_MIB}\r\n\r\n"
+    # Streaming > max_body_size payload
+    sock2 = TCPSocket.new("127.0.0.1", capped.port)
+    hdr = "POST /echo_body HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: #{ONE_MIB + 64}\r\n\r\n"
     begin
       sock2.write(hdr)
-      sock2.write("A" * ONE_MIB)
+      sock2.write("A" * (ONE_MIB + 64))
       sock2.flush
     rescue Errno::EPIPE, Errno::ECONNRESET
-      # Expected if server closes right after 413
+      # Expected if peer closes after sending 413
     end
 
     code2, line2, headers2, body2, leftover2 = read_raw_response(sock2)
@@ -492,6 +501,7 @@ class HttpProtocolTest < Minitest::Test
   ensure
     sock1&.close
     sock2&.close
+    capped&.stop
   end
 
   def test_half_sent_request_disconnect_does_not_crash_server

@@ -51,7 +51,7 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     let module = ruby.define_module("Ferrox")?;
     let native = module.define_module("Native")?;
 
-    native.define_singleton_method("init_env_cache", function!(env_strings::init_env_cache, 5))?;
+    native.define_singleton_method("init_env_cache", function!(env_strings::init_env_cache, 6))?;
     native.define_singleton_method("bind_listener", function!(server::bind_listener, 3))?;
     native.define_singleton_method("close_fd", function!(server::close_fd, 1))?;
     native.define_singleton_method("dup_fd", function!(server::dup_fd, 1))?;

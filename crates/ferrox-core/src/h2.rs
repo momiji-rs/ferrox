@@ -1,8 +1,9 @@
+use crate::body::{BodyBuffer, FinishedBody};
 use crate::cors::CorsEngine;
 use crate::dispatch::{
     HeaderKeyKind, MethodKind, ParsedHeaders, ParsedRequest, Span, INLINE_HEADERS,
 };
-use crate::http::{classify_header, MAX_REQUEST_BYTES};
+use crate::http::{classify_header, MAX_HEADER_BYTES};
 use fluke_hpack::{Decoder, Encoder};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,7 +41,7 @@ const LOCAL_MAX_FRAME_SIZE: usize = 16_384;
 const MAX_CONCURRENT_STREAMS: u32 = 128;
 const WINDOW_REPLENISH_THRESHOLD: u32 = 32_768;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct H2Request {
     pub stream_id: u32,
     pub method: String,
@@ -49,6 +50,7 @@ pub struct H2Request {
     pub scheme: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    pub body_file: Option<(std::fs::File, u64)>,
 }
 
 #[derive(Debug)]
@@ -69,7 +71,7 @@ struct H2Stream {
     rejected: bool,
     in_flight: bool,
     pending_req: Option<H2Request>,
-    recv_body: Vec<u8>,
+    recv_body: BodyBuffer,
     recv_consumed: u32,
     send_window: i64,
     pending_send: VecDeque<u8>,
@@ -82,6 +84,7 @@ pub struct H2Conn {
     preface_received: bool,
     decoder: Decoder<'static>,
     encoder: Encoder<'static>,
+    max_body_size: usize,
     peer_max_frame_size: usize,
     peer_initial_window: u32,
     conn_send_window: i64,
@@ -102,10 +105,15 @@ impl Default for H2Conn {
 
 impl H2Conn {
     pub fn new() -> Self {
+        Self::with_max_body_size(0)
+    }
+
+    pub fn with_max_body_size(max_body_size: usize) -> Self {
         let mut conn = Self {
             preface_received: false,
             decoder: Decoder::new(),
             encoder: Encoder::new(),
+            max_body_size,
             peer_max_frame_size: LOCAL_MAX_FRAME_SIZE,
             peer_initial_window: DEFAULT_INITIAL_WINDOW as u32,
             conn_send_window: DEFAULT_INITIAL_WINDOW,
@@ -647,7 +655,7 @@ impl H2Conn {
         if stream_id != cont.stream_id {
             return Err(ERR_PROTOCOL_ERROR);
         }
-        if cont.block.len() + payload.len() > MAX_REQUEST_BYTES {
+        if cont.block.len() + payload.len() > MAX_HEADER_BYTES {
             return Err(ERR_FRAME_SIZE_ERROR);
         }
         cont.block.extend_from_slice(payload);
@@ -746,6 +754,7 @@ impl H2Conn {
             scheme,
             headers,
             body: Vec::new(),
+            body_file: None,
         };
 
         if end_stream {
@@ -756,7 +765,7 @@ impl H2Conn {
                     rejected: false,
                     in_flight: false,
                     pending_req: None,
-                    recv_body: Vec::new(),
+                    recv_body: BodyBuffer::new(),
                     recv_consumed: 0,
                     send_window: self.peer_initial_window as i64,
                     pending_send: VecDeque::new(),
@@ -767,7 +776,8 @@ impl H2Conn {
             );
             events.push(H2Event::Request(req));
         } else {
-            let oversized = declared_content_length.is_some_and(|cl| cl > MAX_REQUEST_BYTES);
+            let oversized = self.max_body_size > 0
+                && declared_content_length.is_some_and(|cl| cl > self.max_body_size);
             let trimmed_expect = expect_header.as_deref().map(str::trim).unwrap_or("");
             let bad_expect =
                 !trimmed_expect.is_empty() && !trimmed_expect.eq_ignore_ascii_case("100-continue");
@@ -781,7 +791,7 @@ impl H2Conn {
                     rejected,
                     in_flight: false,
                     pending_req: if rejected { None } else { Some(req) },
-                    recv_body: Vec::new(),
+                    recv_body: BodyBuffer::new(),
                     recv_consumed: 0,
                     send_window: self.peer_initial_window as i64,
                     pending_send: VecDeque::new(),
@@ -846,11 +856,28 @@ impl H2Conn {
             self.gc_streams();
             return Ok(());
         }
-        if st.recv_body.len() + slice.len() > MAX_REQUEST_BYTES {
-            self.send_rst_stream(stream_id, ERR_FRAME_SIZE_ERROR);
+        let exceeding = self.max_body_size > 0
+            && st.recv_body.len().saturating_add(slice.len() as u64) > self.max_body_size as u64;
+        if exceeding {
+            st.rejected = true;
+            st.recv_body = BodyBuffer::new();
+            st.pending_req = None;
+            if end_stream {
+                st.recv_end_stream = true;
+            }
+            self.conn_recv_consumed = self.conn_recv_consumed.saturating_add(raw_len);
+            if self.conn_recv_consumed >= WINDOW_REPLENISH_THRESHOLD {
+                let inc = self.conn_recv_consumed;
+                self.conn_recv_consumed = 0;
+                self.push_frame(FRAME_WINDOW_UPDATE, 0, 0, &inc.to_be_bytes());
+            }
+            self.send_response(stream_id, 413, &[], b"", true, None);
             return Ok(());
         }
-        st.recv_body.extend_from_slice(slice);
+        if st.recv_body.write_all(slice).is_err() {
+            self.send_rst_stream(stream_id, ERR_INTERNAL_ERROR);
+            return Ok(());
+        }
 
         self.conn_recv_consumed = self.conn_recv_consumed.saturating_add(raw_len);
         let mut conn_update = 0u32;
@@ -868,8 +895,17 @@ impl H2Conn {
             }
         } else {
             st.recv_end_stream = true;
+            let body_buf = std::mem::take(&mut st.recv_body);
             if let Some(mut req) = st.pending_req.take() {
-                req.body = std::mem::take(&mut st.recv_body);
+                match body_buf.finish() {
+                    Ok(FinishedBody::Empty) => {}
+                    Ok(FinishedBody::Memory(v)) => req.body = v,
+                    Ok(FinishedBody::File { file, len }) => req.body_file = Some((file, len)),
+                    Err(_) => {
+                        self.send_rst_stream(stream_id, ERR_INTERNAL_ERROR);
+                        return Ok(());
+                    }
+                }
                 events.push(H2Event::Request(req));
             }
         }
@@ -1009,6 +1045,7 @@ pub fn h2_request_to_parsed(
         headers,
         body: Span::empty(),
         decoded_body,
+        body_file: req.body_file,
         http11: true,
         keep_alive: true,
         is_head,

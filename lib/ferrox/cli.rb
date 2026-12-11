@@ -28,6 +28,7 @@ module Ferrox
       keepalive_timeout
       request_timeout
       shutdown_timeout
+      max_body_size
       worker_timeout
       max_worker_rss
       queue_depth
@@ -66,6 +67,7 @@ module Ferrox
               --keepalive-timeout SEC      Keep-alive idle timeout in seconds (default: 30.0)
               --request-timeout SEC        Request execution timeout in seconds (default: 30.0)
               --shutdown-timeout SEC       Graceful shutdown drain timeout in seconds (default: request_timeout)
+              --max-body-size SIZE         Maximum request body size (e.g. 10MB; 0 or unlimited by default)
               --worker-timeout SEC         Kill and replace hung child worker processes after SEC seconds
               --max-worker-rss SIZE        Gracefully rotate child worker process above SIZE (e.g. 512MB)
               --[no-]log-requests          Log each request to stderr
@@ -112,6 +114,7 @@ module Ferrox
       --keepalive-timeout
       --request-timeout
       --shutdown-timeout
+      --max-body-size
       --worker-timeout
       --max-worker-rss
       --restart-file
@@ -304,6 +307,8 @@ module Ferrox
         options[:request_timeout] = Ferrox::Configuration.validate_non_negative_float("request_timeout", Float(val))
       when "--shutdown-timeout"
         options[:shutdown_timeout] = Ferrox::Configuration.validate_non_negative_float("shutdown_timeout", Float(val))
+      when "--max-body-size"
+        options[:max_body_size] = Ferrox::Configuration.validate_optional_byte_size("max_body_size", val)
       when "--worker-timeout"
         options[:worker_timeout] = Ferrox::Configuration.validate_positive_float("worker_timeout", Float(val))
       when "--max-worker-rss"

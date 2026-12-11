@@ -32,6 +32,7 @@ pub struct ServerLimits {
     pub request_timeout_ms: u64,
     pub shutdown_timeout_ms: u64,
     pub queue_depth: usize,
+    pub max_body_size: usize,
 }
 
 #[derive(Default)]
@@ -1046,6 +1047,7 @@ fn parse_server_limits(ruby: &Ruby, options: Value) -> Result<ServerLimits, Erro
         request_timeout_ms,
         shutdown_timeout_ms,
         queue_depth: parse_usize_opt(ruby, h, "queue_depth")?,
+        max_body_size: parse_usize_opt(ruby, h, "max_body_size")?,
     })
 }
 

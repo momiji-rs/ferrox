@@ -667,6 +667,7 @@ fn h2_request_to_parsed_populates_fields_and_cors() {
             ("x-custom".to_string(), "abc".to_string()),
         ],
         body: b"{\"item\":1}".to_vec(),
+        body_file: None,
     };
 
     let parsed = h2_request_to_parsed(req, 99, &cors, Vec::with_capacity(256));
@@ -721,6 +722,7 @@ fn h2_request_to_parsed_populates_fields_and_cors() {
         scheme: "https".to_string(),
         headers: many_headers,
         body: Vec::new(),
+        body_file: None,
     };
     let mut parsed_head = h2_request_to_parsed(head_req, 100, &cors, Vec::new());
     assert_eq!(parsed_head.method, MethodKind::Head);
@@ -741,6 +743,7 @@ fn h2_request_to_parsed_populates_fields_and_cors() {
         scheme: "https".to_string(),
         headers: Vec::new(),
         body: Vec::new(),
+        body_file: None,
     };
     let parsed_custom = h2_request_to_parsed(custom_req, 101, &cors, Vec::new());
     match parsed_custom.method {
@@ -844,7 +847,12 @@ fn early_hints_103_precedes_final_200_headers_and_data() {
 
 #[test]
 fn expect_100_continue_and_413_417_in_h2() {
-    let mut conn = establish_conn();
+    let mut conn = H2Conn::with_max_body_size(1024 * 1024);
+    let mut discard = Vec::new();
+    conn.take_outbound_into(&mut discard);
+    let mut pre = CLIENT_PREFACE.to_vec();
+    let mut ev0 = Vec::new();
+    conn.feed(&mut pre, &mut ev0).unwrap();
     let mut encoder = Encoder::new();
     let mut events = Vec::new();
     let mut buf = Vec::new();
@@ -925,4 +933,67 @@ fn expect_100_continue_and_413_417_in_h2() {
     assert_eq!(out_417.len(), 1);
     let h417 = dec.decode(&out_417[0].payload).unwrap();
     assert!(h417.contains(&(b":status".to_vec(), b"417".to_vec())));
+}
+
+#[test]
+fn h2_large_body_spills_to_tempfile_and_oversized_data_returns_413() {
+    use std::io::Read;
+
+    // Unlimited conn spills 150 KiB DATA into body_file
+    let mut conn = establish_conn();
+    let mut encoder = Encoder::new();
+    let mut events = Vec::new();
+    let mut buf = Vec::new();
+
+    let hdrs = encode_hpack(
+        &mut encoder,
+        &[(":method", "POST"), (":path", "/big"), (":scheme", "https")],
+    );
+    push_frame(&mut buf, FRAME_HEADERS, FLAG_END_HEADERS, 1, &hdrs);
+    let payload_len = 150 * 1024usize;
+    let payload = vec![0x5a; payload_len];
+    for (idx, chunk) in payload.chunks(16_384).enumerate() {
+        let is_last = (idx + 1) * 16_384 >= payload_len;
+        let flags = if is_last { FLAG_END_STREAM } else { 0 };
+        push_frame(&mut buf, FRAME_DATA, flags, 1, chunk);
+    }
+    conn.feed(&mut buf, &mut events).unwrap();
+    assert_eq!(events.len(), 1);
+    match events.remove(0) {
+        H2Event::Request(req) => {
+            assert!(req.body.is_empty());
+            let (mut f, len) = req.body_file.expect("expected body_file spill");
+            assert_eq!(len, payload_len as u64);
+            let mut actual = Vec::new();
+            f.read_to_end(&mut actual).unwrap();
+            assert_eq!(actual.len(), payload_len);
+            assert!(actual.iter().all(|&b| b == 0x5a));
+        }
+        other => panic!("expected Request, got {other:?}"),
+    }
+
+    // Bounded conn without content-length rejects DATA over max_body_size with 413
+    let mut bounded = H2Conn::with_max_body_size(32_768);
+    let mut discard = Vec::new();
+    bounded.take_outbound_into(&mut discard);
+    let mut pre = CLIENT_PREFACE.to_vec();
+    bounded.feed(&mut pre, &mut events).unwrap();
+    let hdr_small = encode_hpack(
+        &mut encoder,
+        &[(":method", "POST"), (":path", "/cap"), (":scheme", "https")],
+    );
+    push_frame(&mut buf, FRAME_HEADERS, FLAG_END_HEADERS, 1, &hdr_small);
+    push_frame(&mut buf, FRAME_DATA, 0, 1, &vec![b'a'; 16_384]);
+    push_frame(&mut buf, FRAME_DATA, 0, 1, &vec![b'b'; 16_384]);
+    push_frame(&mut buf, FRAME_DATA, FLAG_END_STREAM, 1, b"overflow");
+    bounded.feed(&mut buf, &mut events).unwrap();
+    assert!(events.is_empty());
+    let out = take_frames(&mut bounded);
+    let mut dec = Decoder::new();
+    let hdr_frame = out
+        .iter()
+        .find(|f| f.stream_id == 1 && f.ftype == FRAME_HEADERS)
+        .expect("expected 413 HEADERS");
+    let decoded = dec.decode(&hdr_frame.payload).unwrap();
+    assert!(decoded.contains(&(b":status".to_vec(), b"413".to_vec())));
 }

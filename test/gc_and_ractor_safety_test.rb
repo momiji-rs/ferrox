@@ -28,7 +28,8 @@ class GcAndRactorSafetyTest < Minitest::Test
       "0",
       Ferrox::EmptyInput::INSTANCE,
       Ferrox::ErrorsStream::INSTANCE,
-      Ferrox::StringInput
+      Ferrox::StringInput,
+      Ferrox::FileInput
     )
 
     worker = Ferrox::Native::Worker.new(sid, 0, false)

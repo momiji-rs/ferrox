@@ -287,7 +287,7 @@ impl NativeWorker {
             pending_cors: req.pending_cors.take(),
         };
 
-        let env_res = build_rack_env(ruby, &req, self.server.tls_config.is_some());
+        let env_res = build_rack_env(ruby, &mut req, self.server.tls_config.is_some());
         let token = {
             let mut inner = self.inner.lock();
             inner.put_buf(&self.server, req.raw_buf);
@@ -1380,7 +1380,7 @@ fn merge_env_header(
     env.aset(key, new_val)
 }
 
-fn build_rack_env(ruby: &Ruby, req: &ParsedRequest, is_tls: bool) -> Result<RHash, Error> {
+fn build_rack_env(ruby: &Ruby, req: &mut ParsedRequest, is_tls: bool) -> Result<RHash, Error> {
     let es = env_strings::get();
     let raw = &req.raw_buf;
     let header_slice = req.headers.as_slice();
@@ -1457,7 +1457,33 @@ fn build_rack_env(ruby: &Ruby, req: &ParsedRequest, is_tls: bool) -> Result<RHas
         )?;
     }
 
-    if let Some(ref decoded) = req.decoded_body {
+    if let Some((file, len)) = req.body_file.take() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::IntoRawFd;
+            let raw_fd = file.into_raw_fd();
+            let file_input_cls = ruby.get_inner(es.c_file_input);
+            match file_input_cls.funcall::<_, _, Value>("new", (raw_fd, len)) {
+                Ok(input_io) => env.aset(ruby.get_inner(es.k_rack_input), input_io)?,
+                Err(e) => {
+                    unsafe {
+                        libc::close(raw_fd);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let mut buf = Vec::with_capacity(len as usize);
+            let mut f = file;
+            let _ = std::io::Read::read_to_end(&mut f, &mut buf);
+            let stringio_cls = ruby.get_inner(es.c_stringio);
+            let body_rstr = ruby.str_from_slice(&buf);
+            let input_io = stringio_cls.funcall::<_, _, Value>("new", (body_rstr,))?;
+            env.aset(ruby.get_inner(es.k_rack_input), input_io)?;
+        }
+    } else if let Some(ref decoded) = req.decoded_body {
         if decoded.is_empty() {
             env.aset(
                 ruby.get_inner(es.k_rack_input),

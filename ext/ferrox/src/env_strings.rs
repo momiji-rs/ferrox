@@ -67,6 +67,7 @@ pub struct EnvStrings {
     pub v_empty_input: Opaque<Value>,
     pub v_errors_stream: Opaque<Value>,
     pub c_stringio: Opaque<Value>,
+    pub c_file_input: Opaque<Value>,
 }
 
 static ENV_STRINGS: OnceLock<EnvStrings> = OnceLock::new();
@@ -85,10 +86,12 @@ pub fn init_env_cache(
     empty_input: Value,
     errors_stream: Value,
     stringio_class: Value,
+    file_input_class: Value,
 ) -> Result<(), Error> {
     ruby.gc_register_mark_object(empty_input);
     ruby.gc_register_mark_object(errors_stream);
     ruby.gc_register_mark_object(stringio_class);
+    ruby.gc_register_mark_object(file_input_class);
 
     let _ = ENV_STRINGS.get_or_init(|| EnvStrings {
         k_request_method: pin_frozen(ruby, "REQUEST_METHOD"),
@@ -156,6 +159,7 @@ pub fn init_env_cache(
         v_empty_input: Opaque::from(empty_input),
         v_errors_stream: Opaque::from(errors_stream),
         c_stringio: Opaque::from(stringio_class),
+        c_file_input: Opaque::from(file_input_class),
     });
 
     Ok(())

@@ -122,6 +122,7 @@ pub struct ParsedRequest {
     pub headers: ParsedHeaders,
     pub body: Span,
     pub decoded_body: Option<Vec<u8>>,
+    pub body_file: Option<(std::fs::File, u64)>,
     pub http11: bool,
     pub keep_alive: bool,
     pub is_head: bool,

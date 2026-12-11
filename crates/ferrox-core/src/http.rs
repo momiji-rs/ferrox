@@ -1,6 +1,7 @@
 use crate::dispatch::{HeaderKeyKind, MethodKind, ParsedHeaders, Span, INLINE_HEADERS};
 
 pub const MAX_HEADERS: usize = 64;
+pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +184,402 @@ fn parse_content_length_value(val: &[u8]) -> Option<usize> {
         return None;
     }
     std::str::from_utf8(trimmed).ok()?.parse::<usize>().ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyFraming {
+    None,
+    ContentLength(usize),
+    Chunked,
+}
+
+pub struct ParsedHead {
+    pub header_len: usize,
+    pub framing: BodyFraming,
+    pub expect_continue: bool,
+    pub method: MethodKind,
+    pub path_info: Span,
+    pub query_string: Span,
+    pub headers: ParsedHeaders,
+    pub http11: bool,
+    pub keep_alive: bool,
+    pub is_head: bool,
+    pub is_preflight: bool,
+    pub preflight_origin: Option<Span>,
+    pub preflight_acrm: Option<Span>,
+    pub preflight_acrh: Option<Span>,
+    pub req_pna: bool,
+    pub origin_span: Option<Span>,
+}
+
+#[allow(clippy::large_enum_variant)]
+pub enum HeadParseResult {
+    Complete(ParsedHead),
+    Partial,
+    Error(ParseError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkDecoderState {
+    SizeLine,
+    Data { remaining: usize },
+    DataCrlf0,
+    DataCrlf1,
+    TrailerLine,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkedFeedResult {
+    NeedMore { consumed: usize },
+    Complete { consumed: usize },
+    Invalid,
+    TooLarge,
+    IoError,
+}
+
+#[derive(Debug)]
+pub struct ChunkedDecoder {
+    state: ChunkDecoderState,
+    line_buf: Vec<u8>,
+    max_body_bytes: usize,
+    body_bytes: usize,
+}
+
+impl ChunkedDecoder {
+    const MAX_LINE_BYTES: usize = 8192;
+
+    pub fn new(max_body_bytes: usize) -> Self {
+        Self {
+            state: ChunkDecoderState::SizeLine,
+            line_buf: Vec::new(),
+            max_body_bytes,
+            body_bytes: 0,
+        }
+    }
+
+    pub fn feed<F>(&mut self, input: &[u8], mut on_data: F) -> ChunkedFeedResult
+    where
+        F: FnMut(&[u8]) -> std::io::Result<()>,
+    {
+        let mut pos = 0usize;
+        loop {
+            match self.state {
+                ChunkDecoderState::SizeLine => {
+                    let rest = &input[pos..];
+                    let Some(lf_idx) = rest.iter().position(|&b| b == b'\n') else {
+                        if self.line_buf.len() + rest.len() > Self::MAX_LINE_BYTES {
+                            return ChunkedFeedResult::Invalid;
+                        }
+                        self.line_buf.extend_from_slice(rest);
+                        return ChunkedFeedResult::NeedMore {
+                            consumed: input.len(),
+                        };
+                    };
+                    if self.line_buf.len() + lf_idx > Self::MAX_LINE_BYTES {
+                        return ChunkedFeedResult::Invalid;
+                    }
+                    self.line_buf.extend_from_slice(&rest[..lf_idx]);
+                    pos += lf_idx + 1;
+                    if self.line_buf.pop() != Some(b'\r') || self.line_buf.contains(&b'\r') {
+                        return ChunkedFeedResult::Invalid;
+                    }
+                    let size_part = match self.line_buf.iter().position(|&b| b == b';') {
+                        Some(semi) => &self.line_buf[..semi],
+                        None => &self.line_buf[..],
+                    };
+                    let size_trimmed = trim_ows(size_part);
+                    if size_trimmed.is_empty() {
+                        return ChunkedFeedResult::Invalid;
+                    }
+                    let Ok(size_str) = std::str::from_utf8(size_trimmed) else {
+                        return ChunkedFeedResult::Invalid;
+                    };
+                    let Ok(chunk_size) = usize::from_str_radix(size_str, 16) else {
+                        return ChunkedFeedResult::Invalid;
+                    };
+                    self.line_buf.clear();
+                    if chunk_size == 0 {
+                        self.state = ChunkDecoderState::TrailerLine;
+                    } else {
+                        let Some(new_len) = self.body_bytes.checked_add(chunk_size) else {
+                            return ChunkedFeedResult::TooLarge;
+                        };
+                        if self.max_body_bytes > 0 && new_len > self.max_body_bytes {
+                            return ChunkedFeedResult::TooLarge;
+                        }
+                        self.body_bytes = new_len;
+                        self.state = ChunkDecoderState::Data {
+                            remaining: chunk_size,
+                        };
+                    }
+                }
+                ChunkDecoderState::Data { remaining } => {
+                    if pos >= input.len() {
+                        return ChunkedFeedResult::NeedMore { consumed: pos };
+                    }
+                    let take = (input.len() - pos).min(remaining);
+                    if on_data(&input[pos..pos + take]).is_err() {
+                        return ChunkedFeedResult::IoError;
+                    }
+                    pos += take;
+                    if take == remaining {
+                        self.state = ChunkDecoderState::DataCrlf0;
+                    } else {
+                        self.state = ChunkDecoderState::Data {
+                            remaining: remaining - take,
+                        };
+                    }
+                }
+                ChunkDecoderState::DataCrlf0 => {
+                    if pos >= input.len() {
+                        return ChunkedFeedResult::NeedMore { consumed: pos };
+                    }
+                    if input[pos] != b'\r' {
+                        return ChunkedFeedResult::Invalid;
+                    }
+                    pos += 1;
+                    self.state = ChunkDecoderState::DataCrlf1;
+                }
+                ChunkDecoderState::DataCrlf1 => {
+                    if pos >= input.len() {
+                        return ChunkedFeedResult::NeedMore { consumed: pos };
+                    }
+                    if input[pos] != b'\n' {
+                        return ChunkedFeedResult::Invalid;
+                    }
+                    pos += 1;
+                    self.state = ChunkDecoderState::SizeLine;
+                }
+                ChunkDecoderState::TrailerLine => {
+                    let rest = &input[pos..];
+                    let Some(lf_idx) = rest.iter().position(|&b| b == b'\n') else {
+                        if self.line_buf.len() + rest.len() > Self::MAX_LINE_BYTES {
+                            return ChunkedFeedResult::Invalid;
+                        }
+                        self.line_buf.extend_from_slice(rest);
+                        return ChunkedFeedResult::NeedMore {
+                            consumed: input.len(),
+                        };
+                    };
+                    if self.line_buf.len() + lf_idx > Self::MAX_LINE_BYTES {
+                        return ChunkedFeedResult::Invalid;
+                    }
+                    self.line_buf.extend_from_slice(&rest[..lf_idx]);
+                    pos += lf_idx + 1;
+                    if self.line_buf.pop() != Some(b'\r') {
+                        return ChunkedFeedResult::Invalid;
+                    }
+                    if self.line_buf.is_empty() {
+                        self.state = ChunkDecoderState::Done;
+                        return ChunkedFeedResult::Complete { consumed: pos };
+                    }
+                    if !self.line_buf.contains(&b':') || self.line_buf.contains(&b'\r') {
+                        return ChunkedFeedResult::Invalid;
+                    }
+                    self.line_buf.clear();
+                }
+                ChunkDecoderState::Done => {
+                    return ChunkedFeedResult::Complete { consumed: pos };
+                }
+            }
+        }
+    }
+}
+
+/// Parses HTTP/1.x request line and headers without bounding or copying the message body.
+/// `max_body_bytes == 0` disables the body size cap.
+pub fn parse_http_head(
+    slice: &[u8],
+    max_header_bytes: usize,
+    max_body_bytes: usize,
+) -> HeadParseResult {
+    let slice_ptr = slice.as_ptr() as usize;
+    let rel = |bytes: &[u8]| -> Span {
+        if bytes.is_empty() {
+            Span::empty()
+        } else {
+            Span {
+                start: (bytes.as_ptr() as usize - slice_ptr) as u32,
+                len: bytes.len() as u32,
+            }
+        }
+    };
+
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut req = httparse::Request::new(&mut headers);
+
+    let header_len = match req.parse(slice) {
+        Ok(httparse::Status::Complete(len)) => {
+            if len > max_header_bytes {
+                return HeadParseResult::Error(ParseError::TooManyHeaders);
+            }
+            len
+        }
+        Ok(httparse::Status::Partial) => {
+            if slice.len() > max_header_bytes {
+                return HeadParseResult::Error(ParseError::TooManyHeaders);
+            }
+            return HeadParseResult::Partial;
+        }
+        Err(httparse::Error::TooManyHeaders) => {
+            return HeadParseResult::Error(ParseError::TooManyHeaders);
+        }
+        Err(_) => {
+            return HeadParseResult::Error(ParseError::BadRequest);
+        }
+    };
+
+    let method_str = req.method.unwrap_or("GET");
+    let raw_target = req.path.unwrap_or("/");
+    let version = req.version.unwrap_or(1);
+
+    let mut content_length: Option<usize> = None;
+    let mut saw_transfer_encoding = false;
+    let mut is_chunked = false;
+    let mut keep_alive = version == 1;
+    let mut origin_span: Option<Span> = None;
+    let mut acrm_span: Option<Span> = None;
+    let mut acrh_span: Option<Span> = None;
+    let mut req_pna = false;
+    let mut expect_continue = false;
+    let mut bad_expect = false;
+
+    for h in req.headers.iter() {
+        if h.name.eq_ignore_ascii_case("content-length") {
+            let Some(len) = parse_content_length_value(h.value) else {
+                return HeadParseResult::Error(ParseError::BadRequest);
+            };
+            if let Some(prev) = content_length {
+                if prev != len {
+                    return HeadParseResult::Error(ParseError::BadRequest);
+                }
+            }
+            content_length = Some(len);
+        } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            saw_transfer_encoding = true;
+            let trimmed = trim_ows(h.value);
+            if trimmed.eq_ignore_ascii_case(b"chunked") {
+                is_chunked = true;
+            } else {
+                return HeadParseResult::Error(ParseError::BadRequest);
+            }
+        } else if h.name.eq_ignore_ascii_case("connection") {
+            let trimmed = trim_ows(h.value);
+            if trimmed.eq_ignore_ascii_case(b"close") {
+                keep_alive = false;
+            } else if trimmed.eq_ignore_ascii_case(b"keep-alive") {
+                keep_alive = true;
+            }
+        } else if h.name.eq_ignore_ascii_case("origin") {
+            origin_span = Some(rel(h.value));
+        } else if h.name.eq_ignore_ascii_case("access-control-request-method") {
+            acrm_span = Some(rel(h.value));
+        } else if h
+            .name
+            .eq_ignore_ascii_case("access-control-request-headers")
+        {
+            acrh_span = Some(rel(h.value));
+        } else if h
+            .name
+            .eq_ignore_ascii_case("access-control-request-private-network")
+        {
+            req_pna = trim_ows(h.value) == b"true";
+        } else if h.name.eq_ignore_ascii_case("expect") && version == 1 {
+            let trimmed = trim_ows(h.value);
+            if trimmed.eq_ignore_ascii_case(b"100-continue") {
+                expect_continue = true;
+            } else if !trimmed.is_empty() {
+                bad_expect = true;
+            }
+        }
+    }
+
+    // RFC 9112: Reject requests carrying both Content-Length and Transfer-Encoding (smuggling defense)
+    if saw_transfer_encoding && content_length.is_some() {
+        return HeadParseResult::Error(ParseError::BadRequest);
+    }
+
+    if let Some(cl) = content_length {
+        if max_body_bytes > 0 && cl > max_body_bytes {
+            return HeadParseResult::Error(ParseError::ContentTooLarge);
+        }
+    }
+
+    if bad_expect {
+        return HeadParseResult::Error(ParseError::ExpectationFailed);
+    }
+
+    let framing = if is_chunked {
+        BodyFraming::Chunked
+    } else if let Some(cl) = content_length {
+        if cl > 0 {
+            BodyFraming::ContentLength(cl)
+        } else {
+            BodyFraming::None
+        }
+    } else {
+        BodyFraming::None
+    };
+
+    let (path_str, query_str) = match raw_target.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (raw_target, ""),
+    };
+
+    let method = match method_str {
+        "GET" => MethodKind::Get,
+        "POST" => MethodKind::Post,
+        "PUT" => MethodKind::Put,
+        "PATCH" => MethodKind::Patch,
+        "DELETE" => MethodKind::Delete,
+        "OPTIONS" => MethodKind::Options,
+        "HEAD" => MethodKind::Head,
+        "QUERY" => MethodKind::Query,
+        other => MethodKind::Other(rel(other.as_bytes())),
+    };
+
+    let parsed_headers = if req.headers.len() <= INLINE_HEADERS {
+        let mut buf = [(HeaderKeyKind::Host, Span::empty()); INLINE_HEADERS];
+        for (i, h) in req.headers.iter().enumerate() {
+            let kind = classify_header(h.name, rel(h.name.as_bytes()));
+            buf[i] = (kind, rel(h.value));
+        }
+        ParsedHeaders::Inline {
+            buf,
+            len: req.headers.len(),
+        }
+    } else {
+        let mut v = Vec::with_capacity(req.headers.len());
+        for h in req.headers.iter() {
+            let kind = classify_header(h.name, rel(h.name.as_bytes()));
+            v.push((kind, rel(h.value)));
+        }
+        ParsedHeaders::Heap(v)
+    };
+
+    let is_head = method_str == "HEAD";
+    let is_preflight =
+        method_str == "OPTIONS" && origin_span.is_some() && acrm_span.is_some_and(|s| s.len > 0);
+
+    HeadParseResult::Complete(ParsedHead {
+        header_len,
+        framing,
+        expect_continue,
+        method,
+        path_info: rel(path_str.as_bytes()),
+        query_string: rel(query_str.as_bytes()),
+        headers: parsed_headers,
+        http11: version == 1,
+        keep_alive,
+        is_head,
+        is_preflight,
+        preflight_origin: origin_span,
+        preflight_acrm: acrm_span,
+        preflight_acrh: acrh_span,
+        req_pna,
+        origin_span,
+    })
 }
 
 pub fn parse_http_frame(slice: &[u8], max_request_bytes: usize) -> FrameParseResult {

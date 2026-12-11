@@ -27,6 +27,7 @@ module Rackup
         [:keepalive_timeout, nil, :Float],
         [:request_timeout, nil, :Float],
         [:shutdown_timeout, nil, :Float],
+        [:max_body_size, nil, :optional_byte_size],
         [:pidfile, nil, :to_s],
         [:config_file, nil, :to_s],
         [:cors, nil, :identity],
@@ -69,6 +70,7 @@ module Rackup
           "keepalive_timeout=SEC" => "Keep-alive idle timeout in seconds (default: 30.0)",
           "request_timeout=SEC" => "Request execution timeout in seconds (default: 30.0)",
           "shutdown_timeout=SEC" => "Graceful shutdown drain timeout in seconds (default: request_timeout)",
+          "max_body_size=SIZE" => "Maximum request body size (e.g. 10MB; unlimited by default)",
           "pidfile=PATH" => "Path to PID file",
           "log_requests=BOOL" => "Log requests to stderr (default: false)",
           "config_file=PATH" => "Path to Ferrox configuration file",
@@ -104,6 +106,7 @@ module Rackup
         when :to_sym then val.to_sym
         when :Integer then Integer(val)
         when :Float then Float(val)
+        when :optional_byte_size then ::Ferrox::Configuration.validate_optional_byte_size("max_body_size", val)
         when :bool then parse_bool(val)
         when :identity then val
         end

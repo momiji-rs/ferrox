@@ -176,7 +176,7 @@ class ExpectContinueTest < Minitest::Test
   end
 
   def test_expect_100_continue_oversized_cl_returns_413_without_100
-    server = Ferrox::Server.new(self.class.echo_app, port: 0, workers: 1, mode: :threaded)
+    server = Ferrox::Server.new(self.class.echo_app, port: 0, workers: 1, mode: :threaded, max_body_size: 1_048_576)
     server.start
 
     sock = TCPSocket.new("127.0.0.1", server.port)
@@ -227,7 +227,7 @@ class ExpectContinueTest < Minitest::Test
   end
 
   def test_h2c_expect_100_continue_and_oversized_413
-    server = Ferrox::Server.new(self.class.echo_app, port: 0, workers: 1, mode: :ractor)
+    server = Ferrox::Server.new(self.class.echo_app, port: 0, workers: 1, mode: :ractor, max_body_size: 1_048_576)
     server.start
 
     sock = TCPSocket.new("127.0.0.1", server.port)

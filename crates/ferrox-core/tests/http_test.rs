@@ -1,10 +1,13 @@
+use ferrox_core::body::{BodyBuffer, FinishedBody, BODY_SPILL_THRESHOLD};
 use ferrox_core::dispatch::{HeaderKeyKind, MethodKind, ParsedHeaders, Span};
 use ferrox_core::http::{
     classify_header, decode_chunked, find_header_end, header_expects_continue, parse_http_frame,
-    write_error_response, write_merged_vary, write_status_line, ChunkedStatus, FrameParseResult,
-    ParseError, MAX_HEADERS, MAX_REQUEST_BYTES,
+    parse_http_head, write_error_response, write_merged_vary, write_status_line, BodyFraming,
+    ChunkedDecoder, ChunkedFeedResult, ChunkedStatus, FrameParseResult, HeadParseResult,
+    ParseError, MAX_HEADERS, MAX_HEADER_BYTES, MAX_REQUEST_BYTES,
 };
 use proptest::prelude::*;
+use std::io::Read;
 
 fn unwrap_complete(res: FrameParseResult) -> ferrox_core::http::ParsedFrame {
     match res {
@@ -618,6 +621,91 @@ fn expect_100_continue_and_417_handling() {
         out.as_slice(),
         b"HTTP/1.1 417 Expectation Failed\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
     );
+}
+
+#[test]
+fn parse_http_head_and_incremental_chunked_and_tempfile_spill() {
+    // Unlimited max_body_size (0) accepts Content-Length > 1 MiB
+    let req_2m =
+        b"POST /up HTTP/1.1\r\nHost: ex\r\nExpect: 100-continue\r\nContent-Length: 2097152\r\n\r\n";
+    let head = match parse_http_head(req_2m, MAX_HEADER_BYTES, 0) {
+        HeadParseResult::Complete(h) => h,
+        _ => panic!("expected Complete head"),
+    };
+    assert_eq!(head.header_len, req_2m.len());
+    assert_eq!(head.framing, BodyFraming::ContentLength(2_097_152));
+    assert!(head.expect_continue);
+
+    // Bounded max_body_size rejects 2 MiB with 413
+    assert!(matches!(
+        parse_http_head(req_2m, MAX_HEADER_BYTES, 1_048_576),
+        HeadParseResult::Error(ParseError::ContentTooLarge)
+    ));
+
+    // Headers > max_header_bytes return TooManyHeaders (431)
+    let big_hdr = format!(
+        "GET / HTTP/1.1\r\nHost: ex\r\nX-Big: {}\r\n",
+        "a".repeat(256)
+    );
+    assert!(matches!(
+        parse_http_head(big_hdr.as_bytes(), 128, 0),
+        HeadParseResult::Error(ParseError::TooManyHeaders)
+    ));
+
+    // ChunkedDecoder fed 1 byte at a time across extensions and trailers
+    let wire = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: yes\r\n\r\npipelined";
+    let mut dec = ChunkedDecoder::new(100);
+    let mut out = Vec::new();
+    let mut done_at = None;
+    for (i, b) in wire.iter().enumerate() {
+        match dec.feed(std::slice::from_ref(b), |d| {
+            out.extend_from_slice(d);
+            Ok(())
+        }) {
+            ChunkedFeedResult::NeedMore { .. } => {}
+            ChunkedFeedResult::Complete { consumed } => {
+                assert_eq!(consumed, 1);
+                done_at = Some(i + 1);
+                break;
+            }
+            other => panic!("unexpected result at byte {i}: {other:?}"),
+        }
+    }
+    assert_eq!(&out, b"hello world");
+    assert_eq!(&wire[done_at.unwrap()..], b"pipelined");
+
+    // ChunkedDecoder enforces max_body_bytes
+    let mut capped_dec = ChunkedDecoder::new(8);
+    assert_eq!(
+        capped_dec.feed(wire, |_| Ok(())),
+        ChunkedFeedResult::TooLarge
+    );
+
+    // BodyBuffer stays in memory below threshold and spills to unlinked tempfile above
+    let mut small = BodyBuffer::new();
+    small.write_all(&vec![b'a'; 1024]).unwrap();
+    match small.finish().unwrap() {
+        FinishedBody::Memory(v) => assert_eq!(v.len(), 1024),
+        other => panic!("expected Memory, got {other:?}"),
+    }
+
+    let mut large = BodyBuffer::new();
+    let half = BODY_SPILL_THRESHOLD;
+    large.write_all(&vec![b'x'; half]).unwrap();
+    assert!(matches!(large, BodyBuffer::Memory(_)));
+    large.write_all(&vec![b'y'; 4096]).unwrap();
+    assert!(matches!(large, BodyBuffer::File { .. }));
+    match large.finish().unwrap() {
+        FinishedBody::File { mut file, len } => {
+            assert_eq!(len, (half + 4096) as u64);
+            let mut read_back = Vec::new();
+            file.read_to_end(&mut read_back).unwrap();
+            assert_eq!(read_back.len(), half + 4096);
+            assert!(read_back[..half].iter().all(|&b| b == b'x'));
+            assert!(read_back[half..].iter().all(|&b| b == b'y'));
+        }
+        other => panic!("expected File, got {other:?}"),
+    }
 }
 
 proptest! {

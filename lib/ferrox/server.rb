@@ -161,6 +161,79 @@ module Ferrox
     end
   end
 
+  class FileInput
+    def initialize(fd, size)
+      @size = size
+      @io = IO.for_fd(fd, "rb", encoding: Encoding::BINARY, autoclose: true)
+    rescue StandardError
+      Native.close_fd(fd) if fd && fd >= 0
+      raise
+    end
+
+    def gets
+      @io.gets
+    end
+
+    def read(length = nil, outbuf = nil)
+      if length.nil?
+        data = @io.read(nil, outbuf)
+        data&.force_encoding(Encoding::BINARY)
+        return data
+      end
+
+      len = Integer(length)
+      raise ArgumentError, "negative length #{len} given" if len.negative?
+
+      if len.zero?
+        if outbuf
+          outbuf.clear
+          outbuf.force_encoding(Encoding::BINARY)
+          return outbuf
+        end
+        return (+"").b
+      end
+
+      data = @io.read(len, outbuf)
+      data&.force_encoding(Encoding::BINARY)
+      data
+    end
+
+    def each
+      return enum_for(:each) unless block_given?
+
+      while (line = gets)
+        yield line
+      end
+      self
+    end
+
+    def rewind
+      @io.rewind
+      0
+    end
+
+    def size = @size
+    def pos = @io.pos
+    def eof? = @io.eof?
+
+    def binmode
+      @io.binmode
+      self
+    end
+
+    def binmode? = true
+    def set_encoding(*) = self
+    def external_encoding = Encoding::BINARY
+
+    def close
+      @io.close unless @io.closed?
+      nil
+    end
+
+    def closed? = @io.closed?
+    def to_io = @io
+  end
+
   class ErrorsStream
     def puts(*args) = $stderr.puts(*args)
     def write(str) = $stderr.write(str)
@@ -336,6 +409,7 @@ module Ferrox
       keepalive_timeout: 30.0,
       request_timeout: 30.0,
       shutdown_timeout: nil,
+      max_body_size: nil,
       worker_timeout: nil,
       max_worker_rss: nil,
       queue_depth: 1024,
@@ -372,7 +446,7 @@ module Ferrox
                 :child_pids, :control_bind, :control_port, :preload_app, :directory, :phased_restarts,
                 :worker_timeout, :max_worker_rss, :watchdog_kills, :rss_rotations,
                 :inherited_listeners, :restart_command, :restart_file, :file_restarts,
-                :shutdown_timeout, :body_timeout
+                :shutdown_timeout, :body_timeout, :max_body_size
 
     def initialize(
       app = nil,
@@ -396,6 +470,7 @@ module Ferrox
       keepalive_timeout: UNSET,
       request_timeout: UNSET,
       shutdown_timeout: UNSET,
+      max_body_size: UNSET,
       worker_timeout: UNSET,
       max_worker_rss: UNSET,
       queue_depth: UNSET,
@@ -506,6 +581,8 @@ module Ferrox
       else
         Ferrox::Configuration.validate_non_negative_float("shutdown_timeout", raw_st)
       end
+      raw_mbs = resolve.call(max_body_size, :max_body_size)
+      @max_body_size = Ferrox::Configuration.validate_optional_byte_size("max_body_size", raw_mbs)
       raw_wt = resolve.call(worker_timeout, :worker_timeout)
       @worker_timeout = raw_wt.nil? ? nil : Ferrox::Configuration.validate_positive_float("worker_timeout", raw_wt)
       raw_rss = resolve.call(max_worker_rss, :max_worker_rss)
@@ -582,6 +659,7 @@ module Ferrox
         keepalive_timeout: @keepalive_timeout,
         request_timeout: @request_timeout,
         shutdown_timeout: @shutdown_timeout,
+        max_body_size: @max_body_size,
         queue_depth: @queue_depth,
         unix: @unix,
         tls_cert: @tls_cert,
@@ -1273,6 +1351,7 @@ module Ferrox
 
     def self.dispatch_request(worker, cid, env, app, allow_full_hijack = true, early_hints = false)
       hijack = nil
+      req_input = env["rack.input"]
       if allow_full_hijack && env["SERVER_PROTOCOL"] != "HTTP/2"
         hijack = Hijack.new(worker, cid, env)
         env[RACK_HIJACK] = hijack
@@ -1322,6 +1401,8 @@ module Ferrox
       end
     rescue StandardError
       worker.respond(cid, 500, ERROR_HEADERS, ERROR_BODY) unless hijack&.hijacked?
+    ensure
+      req_input.close if req_input.is_a?(FileInput) && !hijack&.hijacked?
     end
 
     def self.safe_call_error(hooks, err, env)
@@ -1446,6 +1527,7 @@ module Ferrox
               active_env = env
               active_hijacked = false
               hijack = nil
+              req_input = env["rack.input"]
               stream_committed = false
               status = nil
               if allow_full_hijack && env["SERVER_PROTOCOL"] != "HTTP/2"
@@ -1556,6 +1638,8 @@ module Ferrox
                   safe_call_after_request(after_request_complete, env, err_st) if after_request_complete
                   res = worker.take_one_us(50_000, out_slot)
                 end
+              ensure
+                req_input.close if req_input.is_a?(FileInput) && !hijack&.hijacked?
               end
             else
               res = worker.take_one_us(50_000, out_slot)
@@ -1616,6 +1700,7 @@ module Ferrox
 
                 loop do
                   req_hijack = nil
+                  req_input = env["rack.input"]
                   if allow_full_hijack && env["SERVER_PROTOCOL"] != "HTTP/2"
                     fiber_hijack.reset!(cid, env)
                     env[RACK_HIJACK] = fiber_hijack
@@ -1709,6 +1794,8 @@ module Ferrox
                     end
                     crash_info = [fatal.class.name, fatal.message]
                     raise fatal
+                  ensure
+                    req_input.close if req_input.is_a?(FileInput) && !req_hijack&.hijacked?
                   end
 
                   if scheduler.has_pending? || after_request_complete || deferred_err
@@ -2028,7 +2115,8 @@ module Ferrox
         @port.to_s,
         EmptyInput::INSTANCE,
         ErrorsStream::INSTANCE,
-        StringInput
+        StringInput,
+        FileInput
       )
 
       Ferrox::Scheduler if @fiber_scheduler
