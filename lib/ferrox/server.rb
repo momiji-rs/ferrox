@@ -300,11 +300,13 @@ module Ferrox
       host: "127.0.0.1",
       port: 9292,
       processes: 1,
+      max_processes: nil,
       preload_app: true,
       app_loader: nil,
       rackup_file: nil,
       directory: nil,
       workers: 8,
+      max_workers: nil,
       mode: :ractor,
       fiber_scheduler: true,
       cors: [],
@@ -336,19 +338,22 @@ module Ferrox
       after_phased_restart: nil
     }.freeze
 
-    attr_reader :host, :port, :ports, :processes, :workers, :mode, :pidfile, :unix, :tls_cert, :tls_key,
-                :child_pids, :control_bind, :control_port, :preload_app, :directory, :phased_restarts
+    attr_reader :host, :port, :ports, :processes, :max_processes, :workers, :max_workers, :mode,
+                :pidfile, :unix, :tls_cert, :tls_key, :child_pids, :control_bind, :control_port,
+                :preload_app, :directory, :phased_restarts
 
     def initialize(
       app = nil,
       host: UNSET,
       port: UNSET,
       processes: UNSET,
+      max_processes: UNSET,
       preload_app: UNSET,
       app_loader: UNSET,
       rackup_file: UNSET,
       directory: UNSET,
       workers: UNSET,
+      max_workers: UNSET,
       mode: UNSET,
       fiber_scheduler: UNSET,
       cors: UNSET,
@@ -390,6 +395,17 @@ module Ferrox
 
       @processes = Integer(resolve.call(processes, :processes))
       raise ArgumentError, "processes must be positive (got #{@processes})" if @processes <= 0
+
+      @multiprocess = @processes > 1
+      raw_max_processes = resolve.call(max_processes, :max_processes)
+      @max_processes = if raw_max_processes.nil?
+        [@processes, 64].max
+      else
+        val = Integer(raw_max_processes)
+        raise ArgumentError, "max_processes (#{val}) must be >= processes (#{@processes})" if val < @processes
+
+        val
+      end
 
       @preload_app = !!resolve.call(preload_app, :preload_app)
       @app_loader = resolve.call(app_loader, :app_loader)
@@ -500,6 +516,18 @@ module Ferrox
       cors = resolve.call(cors, :cors)
       @ports = []
       @workers = Integer(workers)
+      raise ArgumentError, "workers must be positive (got #{@workers})" if @workers <= 0
+
+      raw_max_workers = resolve.call(max_workers, :max_workers)
+      @max_workers = if raw_max_workers.nil?
+        [@workers, 64].max
+      else
+        val = Integer(raw_max_workers)
+        raise ArgumentError, "max_workers (#{val}) must be >= workers (#{@workers})" if val < @workers
+
+        val
+      end
+      @native_options[:max_workers] = @max_workers
       @fiber_scheduler = !!fiber_scheduler
       @cors_rules = normalize_cors_rules(cors)
       @server_id = nil
@@ -518,6 +546,10 @@ module Ferrox
       @exit_channel = nil
       @worker_supervisor_thread = nil
       @supervisor_thread = nil
+      @scale_poller_thread = nil
+      @scale_mutex = Mutex.new
+      @scale_wakeup_r = nil
+      @scale_wakeup_w = nil
       @stopping = false
       @respawns = 0
       @phased_restarts = 0
@@ -537,7 +569,8 @@ module Ferrox
       @started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       @stopping = false
       @respawns = 0
-      if @processes > 1
+      init_scale_wakeup_pipe!
+      if @multiprocess
         start_multiprocess
       else
         start_single_process(listener_fd: nil, shared_listener: false)
@@ -550,15 +583,115 @@ module Ferrox
             @port
           )
         end
+        start_single_scale_poller
         write_pidfile!
         invoke_main_hook(@after_boot, self)
         self
       end
     end
 
+    def scale_workers(new_n)
+      raise ArgumentError, "scale_workers is only supported in single-process mode" if @multiprocess
+
+      target = Integer(new_n)
+      if target < 1 || target > @max_workers
+        raise ArgumentError, "workers must be between 1 and #{@max_workers} (got #{target})"
+      end
+
+      @scale_mutex.synchronize do
+        return @workers if @stopping
+
+        if @server_id.nil?
+          @workers = target
+          return @workers
+        end
+
+        apply_worker_scale_locked(target)
+      end
+    end
+
+    def add_worker
+      raise ArgumentError, "scale_workers is only supported in single-process mode" if @multiprocess
+
+      @scale_mutex.synchronize do
+        return @workers if @stopping
+
+        target = @workers + 1
+        raise ArgumentError, "workers must be between 1 and #{@max_workers} (got #{target})" if target > @max_workers
+
+        if @server_id.nil?
+          @workers = target
+          return @workers
+        end
+
+        apply_worker_scale_locked(target)
+      end
+    end
+
+    def remove_worker
+      raise ArgumentError, "scale_workers is only supported in single-process mode" if @multiprocess
+
+      @scale_mutex.synchronize do
+        return @workers if @stopping
+
+        target = @workers - 1
+        raise ArgumentError, "workers must be between 1 and #{@max_workers} (got #{target})" if target < 1
+
+        if @server_id.nil?
+          @workers = target
+          return @workers
+        end
+
+        apply_worker_scale_locked(target)
+      end
+    end
+
+    def scale_processes(new_n, grace_timeout: 5.0)
+      raise ArgumentError, "scale_processes requires multiprocess mode (processes > 1)" unless @multiprocess
+
+      target = Integer(new_n)
+      if target < 1 || target > @max_processes
+        raise ArgumentError, "processes must be between 1 and #{@max_processes} (got #{target})"
+      end
+
+      @phased_restart_mutex.synchronize do
+        return false if @stopping || @master_listener_fd.nil?
+
+        apply_process_scale_locked(target, grace_timeout: grace_timeout)
+      end
+    end
+
+    def add_process(grace_timeout: 5.0)
+      raise ArgumentError, "scale_processes requires multiprocess mode (processes > 1)" unless @multiprocess
+
+      @phased_restart_mutex.synchronize do
+        return false if @stopping || @master_listener_fd.nil?
+
+        target = @processes + 1
+        if target > @max_processes
+          raise ArgumentError, "processes must be between 1 and #{@max_processes} (got #{target})"
+        end
+
+        apply_process_scale_locked(target, grace_timeout: grace_timeout)
+      end
+    end
+
+    def remove_process(grace_timeout: 5.0)
+      raise ArgumentError, "scale_processes requires multiprocess mode (processes > 1)" unless @multiprocess
+
+      @phased_restart_mutex.synchronize do
+        return false if @stopping || @master_listener_fd.nil?
+
+        target = @processes - 1
+        raise ArgumentError, "processes must be between 1 and #{@max_processes} (got #{target})" if target < 1
+
+        apply_process_scale_locked(target, grace_timeout: grace_timeout)
+      end
+    end
+
     def stats
       uptime = @started_at ? (Process.clock_gettime(Process::CLOCK_MONOTONIC) - @started_at).round(3) : 0.0
-      if @processes > 1 && @child_pids
+      if @multiprocess && @child_pids
         live_pids = @workers_mutex.synchronize { @child_pids.compact }
         base = {
           processes: @processes,
@@ -619,7 +752,7 @@ module Ferrox
     end
 
     def stop
-      if @processes > 1 && @child_pids
+      if @multiprocess && @child_pids
         pids = nil
         listener_fd = nil
         extra_binds = nil
@@ -650,6 +783,7 @@ module Ferrox
           remove_pidfile!
         end
 
+        wake_scale_poller!
         invoke_main_hook(@before_shutdown, self) if do_shutdown_hook
         if ctrl_id
           live = @workers_mutex.synchronize { @child_pids.compact }
@@ -657,6 +791,7 @@ module Ferrox
         end
         sup_thread&.join
         pr_thread&.join
+        close_scale_wakeup_pipe!
         pids = @workers_mutex.synchronize do
           draining = @draining_pids ? @draining_pids.keys : []
           @draining_pids&.clear
@@ -675,6 +810,7 @@ module Ferrox
       ctrl_id = nil
       exit_ch = nil
       sup_thread = nil
+      scale_thread = nil
       @stop_mutex.synchronize do
         return unless @server_id
 
@@ -690,10 +826,15 @@ module Ferrox
         @exit_channel = nil
         sup_thread = @worker_supervisor_thread
         @worker_supervisor_thread = nil
+        scale_thread = @scale_poller_thread
+        @scale_poller_thread = nil
         remove_pidfile!
       end
 
+      wake_scale_poller!
       invoke_main_hook(@before_shutdown, self)
+      scale_thread&.join
+      close_scale_wakeup_pipe!
       if exit_ch
         begin
           if exit_ch.is_a?(Ractor::Port)
@@ -733,7 +874,7 @@ module Ferrox
     end
 
     def phased_restart(grace_timeout: 5.0)
-      if @processes <= 1
+      unless @multiprocess
         raise ArgumentError, "phased_restart requires multiprocess mode (processes > 1)"
       end
 
@@ -1540,9 +1681,12 @@ module Ferrox
           break if msg.nil? || msg == :stop || @stopping
 
           wid, reason, err_class, err_msg = msg
+          retired = @workers_mutex.synchronize { wid >= @workers }
+          next if @stopping || retired
+
           cause = err_class ? "#{err_class}: #{err_msg}" : reason
           invoke_main_hook(@on_worker_exit, wid, cause)
-          next if @stopping
+          next if @stopping || @workers_mutex.synchronize { wid >= @workers }
 
           @respawns += 1
           Native.record_respawn(@server_id) if @server_id
@@ -1610,6 +1754,7 @@ module Ferrox
         @control_port = nil
         @cluster_metrics_id = nil
         @processes = 1
+        @multiprocess = false
         @child_pids = nil
         @draining_pids = nil
         @master_listener_fd = nil
@@ -1679,8 +1824,14 @@ module Ferrox
     def start_multiprocess_supervisor
       @supervisor_thread = Thread.new do
         until @stopping
-          sleep 0.05
+          if @scale_wakeup_r
+            IO.select([@scale_wakeup_r], nil, nil, 0.05) rescue nil
+          else
+            sleep 0.05
+          end
           break if @stopping
+
+          process_pending_scale_events!
 
           if @phased_restart_requested || (@control_id && Native.control_take_phased_restart(@control_id))
             @phased_restart_requested = false
@@ -1712,7 +1863,7 @@ module Ferrox
             next if draining_handled
 
             idx = @workers_mutex.synchronize { @child_pids&.index(exited_pid) }
-            next unless idx && !@stopping
+            next unless idx && !@stopping && idx < @processes
 
             invoke_main_hook(@on_worker_exit, idx, status)
             next if @stopping
@@ -1772,7 +1923,7 @@ module Ferrox
         extra_ports << eport
       end
       @ports = [@port, *extra_ports]
-      @cluster_metrics_id = Native.cluster_metrics_create(@processes)
+      @cluster_metrics_id = Native.cluster_metrics_create_with_capacity(@processes, @max_processes)
       if @control_bind && !@control_bind.empty?
         @control_id, @control_port = Native.control_start_master(
           @control_bind,
@@ -1780,6 +1931,7 @@ module Ferrox
           @mode.to_s,
           @port,
           @processes,
+          @max_processes,
           @workers,
           @cluster_metrics_id
         )
@@ -1868,10 +2020,12 @@ module Ferrox
         end
       end
       Signal.trap("USR2", "IGNORE") if Signal.list.key?("USR2")
+      Signal.trap("TTIN", "IGNORE") if Signal.list.key?("TTIN")
+      Signal.trap("TTOU", "IGNORE") if Signal.list.key?("TTOU")
     end
 
     def trap_signals
-      if @processes > 1
+      if @multiprocess
         %w[INT TERM].each do |sig|
           Signal.trap(sig) do
             @stop_thread = Thread.new { stop }
@@ -1892,10 +2046,203 @@ module Ferrox
             @phased_restart_requested = true
           end
         end
+        trap_scale_signals!
         return
       end
 
       trap_child_signals
+      trap_scale_signals!
+    end
+
+    def trap_scale_signals!
+      if Signal.list.key?("TTIN")
+        Signal.trap("TTIN") do
+          @scale_wakeup_w&.write_nonblock("+")
+        rescue IOError, Errno::EAGAIN, Errno::EWOULDBLOCK
+          nil
+        end
+      end
+      if Signal.list.key?("TTOU")
+        Signal.trap("TTOU") do
+          @scale_wakeup_w&.write_nonblock("-")
+        rescue IOError, Errno::EAGAIN, Errno::EWOULDBLOCK
+          nil
+        end
+      end
+    end
+
+    def init_scale_wakeup_pipe!
+      return if @scale_wakeup_r && @scale_wakeup_w
+
+      @scale_wakeup_r, @scale_wakeup_w = IO.pipe
+    end
+
+    def wake_scale_poller!
+      @scale_wakeup_w&.write_nonblock("q")
+    rescue IOError, Errno::EAGAIN, Errno::EWOULDBLOCK
+      nil
+    end
+
+    def close_scale_wakeup_pipe!
+      @scale_wakeup_r&.close rescue nil
+      @scale_wakeup_w&.close rescue nil
+      @scale_wakeup_r = nil
+      @scale_wakeup_w = nil
+    end
+
+    def drain_scale_signal_delta
+      delta = 0
+      return delta unless @scale_wakeup_r
+
+      loop do
+        chunk = @scale_wakeup_r.read_nonblock(64)
+        chunk.each_byte do |b|
+          delta += 1 if b == 43 # '+'
+          delta -= 1 if b == 45 # '-'
+        end
+      end
+    rescue IO::WaitReadable, EOFError, IOError
+      delta
+    end
+
+    def start_single_scale_poller
+      return unless @scale_wakeup_r
+
+      @scale_poller_thread = Thread.new do
+        until @stopping
+          timeout = @control_id ? 0.05 : nil
+          IO.select([@scale_wakeup_r], nil, nil, timeout) rescue nil
+          break if @stopping
+
+          process_pending_scale_events!
+        end
+      end
+    end
+
+    def process_pending_scale_events!
+      return if @stopping
+
+      delta = drain_scale_signal_delta
+      if @control_id && (ctrl_target = Native.control_take_scale_target(@control_id))
+        if @multiprocess
+          scale_processes(ctrl_target)
+        else
+          scale_workers(ctrl_target)
+        end
+      end
+      return if delta.zero?
+
+      if @multiprocess
+        cur = @processes
+        target = (cur + delta).clamp(1, @max_processes)
+        scale_processes(target) if target != cur
+      else
+        cur = @scale_mutex.synchronize { @workers }
+        target = (cur + delta).clamp(1, @max_workers)
+        scale_workers(target) if target != cur
+      end
+    rescue StandardError => e
+      warn("[ferrox] scale failed: #{e.class}: #{e.message}")
+    end
+
+    def apply_worker_scale_locked(target)
+      cur = @workers
+      return cur if target == cur
+
+      if target > cur
+        Native.server_set_target_workers(@server_id, target)
+        @workers_mutex.synchronize do
+          @workers = target
+          list = @mode == :ractor ? @ractors : @threads
+          list.fill(nil, list.length...target) if list.length < target
+        end
+        (cur...target).each do |wid|
+          Native.server_unretire_worker(@server_id, wid)
+          spawn_worker_slot(wid)
+        end
+        Native.wait_workers_ready(@server_id)
+      else
+        Native.server_set_target_workers(@server_id, target)
+        to_join = []
+        @workers_mutex.synchronize do
+          @workers = target
+          list = @mode == :ractor ? @ractors : @threads
+          (target...cur).each do |wid|
+            h = list[wid]
+            to_join << h if h
+            list[wid] = nil
+          end
+        end
+        (target...cur).each { |wid| Native.server_retire_worker(@server_id, wid) }
+        to_join.each do |h|
+          h.join
+        rescue StandardError
+          nil
+        end
+      end
+      target
+    end
+
+    def apply_process_scale_locked(target, grace_timeout:)
+      cur = @processes
+      return cur if target == cur
+
+      if target > cur
+        @workers_mutex.synchronize do
+          @child_pids.fill(nil, @child_pids.length...target) if @child_pids.length < target
+        end
+        (cur...target).each do |idx|
+          break if @stopping
+
+          pid = fork_child_process(
+            idx,
+            @master_listener_fd,
+            @control_id,
+            @cluster_metrics_id,
+            extra_binds: @master_extra_binds
+          )
+          @workers_mutex.synchronize do
+            @child_pids[idx] = pid
+            @child_backoff.record_boot(idx)
+          end
+        end
+        return @processes if @stopping
+
+        @workers_mutex.synchronize { @processes = target }
+        Native.cluster_metrics_set_active(@cluster_metrics_id, target) if @cluster_metrics_id
+        if @control_id
+          Native.control_update_master_processes(@control_id, target)
+          live = @workers_mutex.synchronize { @child_pids.compact }
+          Native.control_update_master(@control_id, true, false, @respawns, live)
+        end
+      else
+        removed = []
+        @workers_mutex.synchronize do
+          @processes = target
+          (target...cur).each do |idx|
+            pid = @child_pids[idx]
+            if pid
+              @draining_pids[pid] = { raw_slot: nil, done: false }
+              removed << [idx, pid]
+            end
+          end
+          @child_pids = @child_pids.slice(0, target) || []
+        end
+        if @control_id
+          Native.control_update_master_processes(@control_id, target)
+          live = @workers_mutex.synchronize { @child_pids.compact }
+          Native.control_update_master(@control_id, true, false, @respawns, live)
+        end
+        removed.each do |idx, pid|
+          drain_or_kill_pid(pid, grace_timeout) do
+            @workers_mutex.synchronize { @draining_pids[pid]&.[](:done) }
+          end
+          @workers_mutex.synchronize { @draining_pids.delete(pid) }
+          Native.cluster_metrics_bank_slot(@cluster_metrics_id, idx) if @cluster_metrics_id
+        end
+        Native.cluster_metrics_set_active(@cluster_metrics_id, target) if @cluster_metrics_id
+      end
+      target
     end
 
     def ensure_pidfile_available!

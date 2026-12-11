@@ -23,7 +23,8 @@ pub struct SharedChildSlot {
 
 #[repr(C, align(64))]
 struct SharedHeader {
-    num_children: usize,
+    max_children: usize,
+    active_children: AtomicUsize,
     retired_requests_total: AtomicU64,
     retired_requests_rejected: AtomicU64,
     retired_requests_timed_out: AtomicU64,
@@ -70,7 +71,7 @@ pub struct ClusterMetricsSnapshot {
 pub struct SharedClusterMetrics {
     ptr: NonNull<u8>,
     byte_len: usize,
-    num_children: usize,
+    max_children: usize,
     #[cfg(unix)]
     is_mmap: bool,
 }
@@ -97,11 +98,19 @@ impl Drop for SharedClusterMetrics {
 
 impl SharedClusterMetrics {
     pub fn new(num_children: usize) -> std::io::Result<Self> {
-        assert!(num_children > 0, "num_children must be positive");
+        Self::with_capacity(num_children, num_children)
+    }
+
+    pub fn with_capacity(initial_children: usize, max_children: usize) -> std::io::Result<Self> {
+        assert!(initial_children > 0, "initial_children must be positive");
+        assert!(
+            max_children >= initial_children,
+            "max_children must be >= initial_children"
+        );
         let header_size = std::mem::size_of::<SharedHeader>();
-        let active_bytes = Self::active_halves_bytes(num_children);
+        let active_bytes = Self::active_halves_bytes(max_children);
         let slot_size = std::mem::size_of::<SharedChildSlot>();
-        let total = header_size + active_bytes + slot_size * (num_children * 2);
+        let total = header_size + active_bytes + slot_size * (max_children * 2);
 
         #[cfg(unix)]
         let (ptr, is_mmap) = {
@@ -120,7 +129,9 @@ impl SharedClusterMetrics {
             }
             unsafe {
                 std::ptr::write_bytes(mapped.cast::<u8>(), 0, total);
-                (*mapped.cast::<SharedHeader>()).num_children = num_children;
+                let hdr = &mut *mapped.cast::<SharedHeader>();
+                hdr.max_children = max_children;
+                hdr.active_children = AtomicUsize::new(initial_children);
             }
             (
                 NonNull::new(mapped.cast::<u8>()).ok_or_else(std::io::Error::last_os_error)?,
@@ -136,7 +147,9 @@ impl SharedClusterMetrics {
             let ptr = NonNull::new(raw)
                 .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::OutOfMemory, "alloc"))?;
             unsafe {
-                (*ptr.as_ptr().cast::<SharedHeader>()).num_children = num_children;
+                let hdr = &mut *ptr.as_ptr().cast::<SharedHeader>();
+                hdr.max_children = max_children;
+                hdr.active_children = AtomicUsize::new(initial_children);
             }
             (ptr, false)
         };
@@ -144,25 +157,43 @@ impl SharedClusterMetrics {
         Ok(Self {
             ptr,
             byte_len: total,
-            num_children,
+            max_children,
             #[cfg(unix)]
             is_mmap,
         })
     }
 
     #[inline]
-    fn active_halves_bytes(num_children: usize) -> usize {
-        (num_children * std::mem::size_of::<AtomicUsize>() + 63) & !63
+    fn active_halves_bytes(max_children: usize) -> usize {
+        (max_children * std::mem::size_of::<AtomicUsize>() + 63) & !63
+    }
+
+    #[inline]
+    pub fn max_children(&self) -> usize {
+        self.max_children
+    }
+
+    #[inline]
+    pub fn active_children(&self) -> usize {
+        self.header().active_children.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_active_children(&self, n: usize) {
+        let clamped = n.clamp(1, self.max_children);
+        self.header()
+            .active_children
+            .store(clamped, Ordering::Release);
     }
 
     #[inline]
     pub fn num_children(&self) -> usize {
-        self.num_children
+        self.active_children()
     }
 
     #[inline]
     pub fn total_raw_slots(&self) -> usize {
-        self.num_children * 2
+        self.max_children * 2
     }
 
     #[inline]
@@ -172,7 +203,7 @@ impl SharedClusterMetrics {
 
     #[inline]
     fn active_half_atomic(&self, idx: usize) -> Option<&AtomicUsize> {
-        if idx >= self.num_children {
+        if idx >= self.max_children {
             return None;
         }
         unsafe {
@@ -208,7 +239,7 @@ impl SharedClusterMetrics {
         }
         unsafe {
             let base = self.ptr.as_ptr().add(
-                std::mem::size_of::<SharedHeader>() + Self::active_halves_bytes(self.num_children),
+                std::mem::size_of::<SharedHeader>() + Self::active_halves_bytes(self.max_children),
             );
             let slot_ptr = base.cast::<SharedChildSlot>().add(raw_idx);
             Some(&*slot_ptr)
@@ -217,6 +248,9 @@ impl SharedClusterMetrics {
 
     #[inline]
     pub fn slot(&self, idx: usize) -> Option<&SharedChildSlot> {
+        if idx >= self.active_children() {
+            return None;
+        }
         self.active_raw_slot(idx).and_then(|raw| self.raw_slot(raw))
     }
 
@@ -327,8 +361,9 @@ impl SharedClusterMetrics {
             qw_sum_ns = qw_sum_ns.saturating_add(slot.queue_wait_sum_ns.load(Ordering::Relaxed));
         }
 
-        let mut children = Vec::with_capacity(self.num_children);
-        for idx in 0..self.num_children {
+        let active_n = self.active_children();
+        let mut children = Vec::with_capacity(active_n);
+        for idx in 0..active_n {
             let slot = self.slot(idx).unwrap();
             let pid = slot.pid.load(Ordering::Acquire);
             let reqs = slot.requests_total.load(Ordering::Relaxed);

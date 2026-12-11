@@ -110,7 +110,7 @@ impl NativeWorker {
                 format!("Unknown server_id {server_id}"),
             )
         })?;
-        if worker_id >= server.num_workers {
+        if worker_id >= server.max_workers {
             return Err(Error::new(
                 ruby.exception_arg_error(),
                 format!("Invalid worker_id {worker_id}"),
@@ -224,7 +224,7 @@ impl NativeWorker {
     }
 
     fn do_take_one_us(&self, ruby: &Ruby, timeout_us: i64, out_slot: RArray) -> Result<i32, Error> {
-        if self.threaded && self.server.num_workers > 1 {
+        if self.threaded && self.server.target_workers.load(Ordering::Relaxed) > 1 {
             let elapsed = self.inner.lock().gvl_since.elapsed();
             if elapsed >= Duration::from_millis(1) {
                 thread_schedule();
@@ -232,10 +232,16 @@ impl NativeWorker {
             }
         }
 
+        if self.server.dispatcher.is_retired(self.worker_id) {
+            return Ok(-1);
+        }
+
         let mut req_opt = self.server.dispatcher.try_take();
 
         if req_opt.is_none() {
-            if self.server.shutdown.load(Ordering::Acquire) {
+            if self.server.shutdown.load(Ordering::Acquire)
+                || self.server.dispatcher.is_retired(self.worker_id)
+            {
                 return Ok(-1);
             }
             if timeout_us != 0 {
@@ -256,7 +262,9 @@ impl NativeWorker {
         }
 
         let Some(mut req) = req_opt else {
-            return if self.server.shutdown.load(Ordering::Acquire) {
+            return if self.server.shutdown.load(Ordering::Acquire)
+                || self.server.dispatcher.is_retired(self.worker_id)
+            {
                 Ok(-1)
             } else {
                 Ok(0)

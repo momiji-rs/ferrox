@@ -68,10 +68,30 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     native.define_singleton_method("server_stop", function!(server::server_stop, 1))?;
     native.define_singleton_method("record_respawn", function!(server::record_respawn, 1))?;
     native.define_singleton_method("mark_draining", function!(server::mark_draining, 1))?;
+    native.define_singleton_method(
+        "server_set_target_workers",
+        function!(server::server_set_target_workers, 2),
+    )?;
+    native.define_singleton_method(
+        "server_retire_worker",
+        function!(server::server_retire_worker, 2),
+    )?;
+    native.define_singleton_method(
+        "server_unretire_worker",
+        function!(server::server_unretire_worker, 2),
+    )?;
 
     native.define_singleton_method(
         "cluster_metrics_create",
         function!(server::cluster_metrics_create, 1),
+    )?;
+    native.define_singleton_method(
+        "cluster_metrics_create_with_capacity",
+        function!(server::cluster_metrics_create_with_capacity, 2),
+    )?;
+    native.define_singleton_method(
+        "cluster_metrics_set_active",
+        function!(server::cluster_metrics_set_active, 2),
     )?;
     native.define_singleton_method(
         "cluster_metrics_bank_slot",
@@ -104,11 +124,19 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     )?;
     native.define_singleton_method(
         "control_start_master",
-        function!(control::control_start_master, 7),
+        function!(control::control_start_master, 8),
     )?;
     native.define_singleton_method(
         "control_update_master",
         function!(control::control_update_master, 5),
+    )?;
+    native.define_singleton_method(
+        "control_update_master_processes",
+        function!(control::control_update_master_processes, 2),
+    )?;
+    native.define_singleton_method(
+        "control_take_scale_target",
+        function!(control::control_take_scale_target, 1),
     )?;
     native.define_singleton_method(
         "control_set_draining",

@@ -296,3 +296,56 @@ fn dispatcher_mpmc_stress_no_drops_no_duplicates() {
     assert_eq!(consumed_count.load(Ordering::Acquire), TOTAL);
     assert!(disp.try_take().is_none());
 }
+
+#[test]
+fn retire_worker_wakes_targeted_worker_while_siblings_keep_draining() {
+    let disp = Arc::new(Dispatcher::new(3));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let served_by_zero = Arc::new(AtomicUsize::new(0));
+
+    let d1 = Arc::clone(&disp);
+    let sd1 = Arc::clone(&shutdown);
+    let w1 = thread::spawn(move || {
+        while !sd1.load(Ordering::Acquire) {
+            if d1.is_retired(1) {
+                break;
+            }
+            if d1
+                .wait_take(1, Some(Duration::from_millis(50)), &sd1)
+                .is_none()
+                && d1.is_retired(1)
+            {
+                break;
+            }
+        }
+    });
+
+    let d0 = Arc::clone(&disp);
+    let sd0 = Arc::clone(&shutdown);
+    let s0 = Arc::clone(&served_by_zero);
+    let w0 = thread::spawn(move || {
+        while !sd0.load(Ordering::Acquire) {
+            if let Some(_req) = d0.wait_take(0, Some(Duration::from_millis(20)), &sd0) {
+                s0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+
+    thread::sleep(Duration::from_millis(20));
+    disp.retire_worker(1);
+    w1.join().unwrap();
+    assert!(disp.is_retired(1));
+    assert!(!disp.is_retired(0));
+
+    disp.dispatch(dummy_req(42));
+    disp.dispatch(dummy_req(43));
+    thread::sleep(Duration::from_millis(30));
+
+    assert_eq!(served_by_zero.load(Ordering::Relaxed), 2);
+
+    disp.unretire_worker(1);
+    assert!(!disp.is_retired(1));
+    shutdown.store(true, Ordering::Release);
+    disp.wake_all();
+    w0.join().unwrap();
+}

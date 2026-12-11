@@ -167,7 +167,8 @@ pub struct MasterControlState {
     pub started_at: Instant,
     pub mode: String,
     pub port: u16,
-    pub processes: usize,
+    pub processes: AtomicUsize,
+    pub max_processes: usize,
     pub workers_per_process: usize,
     pub ready: AtomicBool,
     pub draining: AtomicBool,
@@ -196,6 +197,7 @@ struct ControlState {
     #[cfg(unix)]
     listener_fd: RawFd,
     shutdown: AtomicBool,
+    scale_target: AtomicUsize,
     waker: Mutex<Option<Waker>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -399,6 +401,7 @@ fn spawn_control_server(
         #[cfg(unix)]
         listener_fd,
         shutdown: AtomicBool::new(false),
+        scale_target: AtomicUsize::new(0),
         waker: Mutex::new(Some(waker)),
         thread: Mutex::new(None),
     });
@@ -452,6 +455,7 @@ pub fn control_start_master(
     mode: String,
     port: u16,
     processes: usize,
+    max_processes: usize,
     workers_per_process: usize,
     cluster_metrics_id: Option<u64>,
 ) -> Result<RArray, Error> {
@@ -460,7 +464,8 @@ pub fn control_start_master(
         started_at: Instant::now(),
         mode,
         port,
-        processes,
+        processes: AtomicUsize::new(processes),
+        max_processes: max_processes.max(processes),
         workers_per_process,
         ready: AtomicBool::new(false),
         draining: AtomicBool::new(false),
@@ -542,6 +547,25 @@ pub fn control_record_phased_restart(control_id: u64) -> Value {
         }
     }
     Ruby::get().unwrap().qnil().as_value()
+}
+
+pub fn control_update_master_processes(control_id: u64, processes: usize) -> Value {
+    if let Some(state) = control_registry().lock().get(&control_id).cloned() {
+        if let ControlTarget::Master(ref master) = state.target {
+            master.processes.store(processes, Ordering::Release);
+        }
+    }
+    Ruby::get().unwrap().qnil().as_value()
+}
+
+pub fn control_take_scale_target(control_id: u64) -> Option<usize> {
+    let state = control_registry().lock().get(&control_id).cloned()?;
+    let n = state.scale_target.swap(0, Ordering::AcqRel);
+    if n > 0 {
+        Some(n)
+    } else {
+        None
+    }
 }
 
 pub fn control_stop(control_id: u64) -> Value {
@@ -831,6 +855,28 @@ fn build_response_for_request(req_bytes: &[u8], state: &ControlState) -> Vec<u8>
         }
     }
 
+    if path == "/scale" {
+        if method != "POST" {
+            return build_http_response(
+                405,
+                "Method Not Allowed",
+                "application/json",
+                "{\"error\":\"method not allowed\"}\n",
+                method == "HEAD",
+            );
+        }
+        if !authorized(state.token.as_deref(), bearer_token) {
+            return build_http_response(
+                401,
+                "Unauthorized",
+                "application/json",
+                "{\"error\":\"unauthorized\"}\n",
+                false,
+            );
+        }
+        return handle_scale_request(raw_target, state);
+    }
+
     if path == "/phased-restart" {
         if method != "POST" {
             return build_http_response(
@@ -970,7 +1016,9 @@ fn readiness_status(target: &ControlTarget) -> Readiness {
         ControlTarget::Single { server, .. } => {
             if server.draining.load(Ordering::Acquire) || server.shutdown.load(Ordering::Acquire) {
                 Readiness::Draining
-            } else if server.ready_workers.load(Ordering::Acquire) >= server.num_workers {
+            } else if server.ready_workers.load(Ordering::Acquire)
+                >= server.target_workers.load(Ordering::Acquire)
+            {
                 Readiness::Ready
             } else {
                 Readiness::Booting
@@ -1030,13 +1078,17 @@ fn render_stats_json(target: &ControlTarget) -> String {
             json_escape_str(version, &mut out);
             out.push_str(",\"mode\":");
             json_escape_str(mode, &mut out);
+            let target_workers = server
+                .target_workers
+                .load(Ordering::Acquire)
+                .min(server.worker_slots.len());
             let _ = write!(
                 out,
                 ",\"port\":{},\"uptime\":{:.3},\"rss_bytes\":{},\"workers\":{},\"ready_workers\":{},\"requests_total\":{},\"requests_rejected\":{},\"requests_timed_out\":{},\"responses_aborted\":{},\"in_flight_requests\":{},\"queue_depth\":{},\"active_connections\":{},\"respawns\":{},\"max_worker_busy_ms\":{:.3},\"queue_wait_count\":{},\"queue_wait_seconds_sum\":{:.9},\"worker_status\":[",
                 port,
                 uptime,
                 rss_bytes,
-                server.num_workers,
+                target_workers,
                 server.ready_workers.load(Ordering::Relaxed),
                 server.stats.requests_total.load(Ordering::Relaxed),
                 server.stats.requests_rejected.load(Ordering::Relaxed),
@@ -1050,7 +1102,7 @@ fn render_stats_json(target: &ControlTarget) -> String {
                 qw.count,
                 qw.sum_seconds,
             );
-            for (idx, slot) in server.worker_slots.iter().enumerate() {
+            for (idx, slot) in server.worker_slots[..target_workers].iter().enumerate() {
                 if idx > 0 {
                     out.push(',');
                 }
@@ -1080,15 +1132,16 @@ fn render_stats_json(target: &ControlTarget) -> String {
             json_escape_str(version, &mut out);
             out.push_str(",\"mode\":");
             json_escape_str(&master.mode, &mut out);
+            let cur_processes = master.processes.load(Ordering::Acquire);
             let _ = write!(
                 out,
                 ",\"port\":{},\"uptime\":{:.3},\"rss_bytes\":{},\"processes\":{},\"workers\":{},\"total_workers\":{},\"alive_children\":{},\"respawns\":{},\"phased_restarts\":{},\"phased_restarting\":{}",
                 master.port,
                 uptime,
                 rss_bytes,
-                master.processes,
+                cur_processes,
                 master.workers_per_process,
-                master.processes * master.workers_per_process,
+                cur_processes * master.workers_per_process,
                 master.alive_children.load(Ordering::Relaxed),
                 master.respawns.load(Ordering::Relaxed),
                 master.phased_restarts.load(Ordering::Relaxed),
@@ -1282,7 +1335,11 @@ fn render_prometheus_metrics(target: &ControlTarget) -> String {
                 "Configured Ruby worker count.",
                 "gauge",
             );
-            let _ = writeln!(out, "ferrox_workers {}", server.num_workers);
+            let target_workers = server
+                .target_workers
+                .load(Ordering::Acquire)
+                .min(server.worker_slots.len());
+            let _ = writeln!(out, "ferrox_workers {}", target_workers);
             write_prom_metric_header(
                 &mut out,
                 "ferrox_ready_workers",
@@ -1338,7 +1395,7 @@ fn render_prometheus_metrics(target: &ControlTarget) -> String {
                 "Total requests completed per worker slot.",
                 "counter",
             );
-            for (idx, slot) in server.worker_slots.iter().enumerate() {
+            for (idx, slot) in server.worker_slots[..target_workers].iter().enumerate() {
                 let _ = writeln!(
                     out,
                     "ferrox_worker_requests_total{{worker=\"{idx}\"}} {}",
@@ -1351,7 +1408,7 @@ fn render_prometheus_metrics(target: &ControlTarget) -> String {
                 "In-flight requests per worker slot.",
                 "gauge",
             );
-            for (idx, slot) in server.worker_slots.iter().enumerate() {
+            for (idx, slot) in server.worker_slots[..target_workers].iter().enumerate() {
                 let _ = writeln!(
                     out,
                     "ferrox_worker_in_flight{{worker=\"{idx}\"}} {}",
@@ -1364,7 +1421,7 @@ fn render_prometheus_metrics(target: &ControlTarget) -> String {
                 "Elapsed busy milliseconds for the active request in each worker slot.",
                 "gauge",
             );
-            for (idx, slot) in server.worker_slots.iter().enumerate() {
+            for (idx, slot) in server.worker_slots[..target_workers].iter().enumerate() {
                 let in_flight = slot.in_flight.load(Ordering::Relaxed);
                 let since = slot.busy_since_ns.load(Ordering::Relaxed);
                 let busy_ms = if in_flight == 0 || since == 0 {
@@ -1387,13 +1444,14 @@ fn render_prometheus_metrics(target: &ControlTarget) -> String {
                 "gauge",
             );
             let _ = writeln!(out, "ferrox_uptime_seconds {uptime:.3}");
+            let cur_processes = master.processes.load(Ordering::Acquire);
             write_prom_metric_header(
                 &mut out,
                 "ferrox_processes",
                 "Configured child worker process count.",
                 "gauge",
             );
-            let _ = writeln!(out, "ferrox_processes {}", master.processes);
+            let _ = writeln!(out, "ferrox_processes {}", cur_processes);
             write_prom_metric_header(
                 &mut out,
                 "ferrox_alive_children",
@@ -1414,7 +1472,7 @@ fn render_prometheus_metrics(target: &ControlTarget) -> String {
             let _ = writeln!(
                 out,
                 "ferrox_workers {}",
-                master.processes * master.workers_per_process
+                cur_processes * master.workers_per_process
             );
             write_prom_metric_header(
                 &mut out,
@@ -1621,6 +1679,119 @@ fn render_prometheus_metrics(target: &ControlTarget) -> String {
         }
     }
     out
+}
+
+fn parse_query_param<'a>(raw_target: &'a str, key: &str) -> Option<&'a str> {
+    let (_, query) = raw_target.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn handle_scale_request(raw_target: &str, state: &ControlState) -> Vec<u8> {
+    match &state.target {
+        ControlTarget::Single { server, .. } => {
+            if server.draining.load(Ordering::Acquire) || server.shutdown.load(Ordering::Acquire) {
+                return build_http_response(
+                    503,
+                    "Service Unavailable",
+                    "application/json",
+                    "{\"error\":\"server is draining\"}\n",
+                    false,
+                );
+            }
+            if parse_query_param(raw_target, "processes").is_some() {
+                return build_http_response(
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    "{\"error\":\"process scaling requires multiprocess mode (processes > 1)\"}\n",
+                    false,
+                );
+            }
+            let Some(val_str) = parse_query_param(raw_target, "workers") else {
+                return build_http_response(
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    "{\"error\":\"missing workers query parameter\"}\n",
+                    false,
+                );
+            };
+            let Ok(n) = val_str.parse::<usize>() else {
+                return build_http_response(
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    "{\"error\":\"invalid workers parameter\"}\n",
+                    false,
+                );
+            };
+            if n == 0 || n > server.max_workers {
+                let msg = format!(
+                    "{{\"error\":\"workers must be in 1..={}\"}}\n",
+                    server.max_workers
+                );
+                return build_http_response(400, "Bad Request", "application/json", &msg, false);
+            }
+            state.scale_target.store(n, Ordering::Release);
+            let body = format!("{{\"status\":\"scaling\",\"workers\":{n}}}\n");
+            build_http_response(202, "Accepted", "application/json", &body, false)
+        }
+        ControlTarget::Master(master) => {
+            if master.draining.load(Ordering::Acquire) {
+                return build_http_response(
+                    503,
+                    "Service Unavailable",
+                    "application/json",
+                    "{\"error\":\"server is draining\"}\n",
+                    false,
+                );
+            }
+            if parse_query_param(raw_target, "workers").is_some() {
+                return build_http_response(
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    "{\"error\":\"worker scaling is only supported in single-process mode\"}\n",
+                    false,
+                );
+            }
+            let Some(val_str) = parse_query_param(raw_target, "processes") else {
+                return build_http_response(
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    "{\"error\":\"missing processes query parameter\"}\n",
+                    false,
+                );
+            };
+            let Ok(n) = val_str.parse::<usize>() else {
+                return build_http_response(
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    "{\"error\":\"invalid processes parameter\"}\n",
+                    false,
+                );
+            };
+            if n == 0 || n > master.max_processes {
+                let msg = format!(
+                    "{{\"error\":\"processes must be in 1..={}\"}}\n",
+                    master.max_processes
+                );
+                return build_http_response(400, "Bad Request", "application/json", &msg, false);
+            }
+            state.scale_target.store(n, Ordering::Release);
+            let body = format!("{{\"status\":\"scaling\",\"processes\":{n}}}\n");
+            build_http_response(202, "Accepted", "application/json", &body, false)
+        }
+    }
 }
 
 fn build_http_response(

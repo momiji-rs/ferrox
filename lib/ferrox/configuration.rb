@@ -143,6 +143,18 @@ module Ferrox
       @options[:processes] = self.class.validate_positive_int("processes", val)
     end
 
+    def max_workers(val = UNSET)
+      return @options[:max_workers] if val.equal?(UNSET)
+
+      @options[:max_workers] = val.nil? ? nil : self.class.validate_positive_int("max_workers", val)
+    end
+
+    def max_processes(val = UNSET)
+      return @options[:max_processes] if val.equal?(UNSET)
+
+      @options[:max_processes] = val.nil? ? nil : self.class.validate_positive_int("max_processes", val)
+    end
+
     def preload_app(val = UNSET)
       return @options[:preload_app] if val.equal?(UNSET)
 

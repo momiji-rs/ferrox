@@ -71,7 +71,8 @@ pub struct ServerState {
     pub io_shards: Vec<Arc<IoShardHandle>>,
     pub worker_slots: Vec<WorkerSlotStats>,
     pub ready_workers: AtomicUsize,
-    pub num_workers: usize,
+    pub target_workers: AtomicUsize,
+    pub max_workers: usize,
     ready_mu: Mutex<()>,
     ready_cv: Condvar,
     acceptor_waker: Mutex<Option<Waker>>,
@@ -92,7 +93,7 @@ impl ServerState {
             let gen = slot.gen.fetch_add(1, Ordering::AcqRel) + 1;
             if !slot.ready.swap(true, Ordering::AcqRel) {
                 let prev = self.ready_workers.fetch_add(1, Ordering::Release);
-                if prev + 1 >= self.num_workers {
+                if prev + 1 >= self.target_workers.load(Ordering::Acquire) {
                     let _guard = self.ready_mu.lock();
                     self.ready_cv.notify_all();
                 }
@@ -133,7 +134,11 @@ impl ServerState {
     #[inline]
     pub fn max_worker_busy_us(&self, now_ns: u64) -> u64 {
         let mut max_us = 0u64;
-        for slot in &self.worker_slots {
+        let active = self
+            .target_workers
+            .load(Ordering::Acquire)
+            .min(self.worker_slots.len());
+        for slot in &self.worker_slots[..active] {
             if slot.in_flight.load(Ordering::Relaxed) > 0 {
                 let since = slot.busy_since_ns.load(Ordering::Relaxed);
                 if since > 0 {
@@ -208,7 +213,7 @@ impl ServerState {
 
     pub fn mark_worker_ready(&self) {
         let prev = self.ready_workers.fetch_add(1, Ordering::Release);
-        if prev + 1 >= self.num_workers {
+        if prev + 1 >= self.target_workers.load(Ordering::Acquire) {
             let _guard = self.ready_mu.lock();
             self.ready_cv.notify_all();
         }
@@ -258,6 +263,47 @@ pub fn cluster_metrics_create(ruby: &Ruby, num_children: usize) -> Result<u64, E
     let id = NEXT_CLUSTER_METRICS_ID.fetch_add(1, Ordering::Relaxed);
     cluster_registry().lock().insert(id, Arc::new(cm));
     Ok(id)
+}
+
+pub fn cluster_metrics_create_with_capacity(
+    ruby: &Ruby,
+    initial_children: usize,
+    max_children: usize,
+) -> Result<u64, Error> {
+    if initial_children == 0 {
+        return Err(Error::new(
+            ruby.exception_arg_error(),
+            "initial_children must be >= 1",
+        ));
+    }
+    if max_children < initial_children {
+        return Err(Error::new(
+            ruby.exception_arg_error(),
+            "max_children must be >= initial_children",
+        ));
+    }
+    let cm = SharedClusterMetrics::with_capacity(initial_children, max_children).map_err(|e| {
+        Error::new(
+            ruby.exception_runtime_error(),
+            format!("cluster metrics mmap failed: {e}"),
+        )
+    })?;
+    let id = NEXT_CLUSTER_METRICS_ID.fetch_add(1, Ordering::Relaxed);
+    cluster_registry().lock().insert(id, Arc::new(cm));
+    Ok(id)
+}
+
+pub fn cluster_metrics_set_active(ruby: &Ruby, id: u64, n: usize) -> Result<Value, Error> {
+    if let Some(cm) = get_cluster_metrics(id) {
+        if n == 0 || n > cm.max_children() {
+            return Err(Error::new(
+                ruby.exception_arg_error(),
+                format!("active_children must be in 1..={}", cm.max_children()),
+            ));
+        }
+        cm.set_active_children(n);
+    }
+    Ok(ruby.qnil().as_value())
 }
 
 pub fn cluster_metrics_bank_slot(id: u64, idx: usize) -> Value {
@@ -828,8 +874,9 @@ pub fn server_start(
         child_index,
         metrics_slot,
         extra_binds_val,
+        max_workers_opt,
     ) = if options.is_nil() {
-        (None, None, None, None, false, None, None, None, None)
+        (None, None, None, None, false, None, None, None, None, 0)
     } else {
         let h = RHash::from_value(options)
             .ok_or_else(|| Error::new(ruby.exception_type_error(), "options must be a Hash"))?;
@@ -847,7 +894,19 @@ pub fn server_start(
                 .map(|_| parse_usize_opt(ruby, h, "metrics_slot"))
                 .transpose()?,
             hash_opt(ruby, h, "extra_binds"),
+            parse_usize_opt(ruby, h, "max_workers")?,
         )
+    };
+    let max_workers = if max_workers_opt == 0 {
+        workers.max(64)
+    } else {
+        if max_workers_opt < workers {
+            return Err(Error::new(
+                ruby.exception_arg_error(),
+                format!("max_workers ({max_workers_opt}) must be >= workers ({workers})"),
+            ));
+        }
+        max_workers_opt
     };
     let shared_slot = match (cluster_metrics_id, metrics_slot, child_index) {
         (Some(cm_id), Some(raw_idx), _) => get_cluster_metrics(cm_id)
@@ -956,8 +1015,8 @@ pub fn server_start(
         shard_polls.push(poll);
     }
 
-    let mut worker_slots = Vec::with_capacity(workers);
-    for _ in 0..workers {
+    let mut worker_slots = Vec::with_capacity(max_workers);
+    for _ in 0..max_workers {
         worker_slots.push(WorkerSlotStats::default());
     }
 
@@ -976,11 +1035,12 @@ pub fn server_start(
         acceptor_stop: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
         buffer_pool: BufferPool::default(),
-        dispatcher: Dispatcher::with_max_depth(workers, limits.queue_depth),
+        dispatcher: Dispatcher::with_max_depth(max_workers, limits.queue_depth),
         io_shards,
         worker_slots,
         ready_workers: AtomicUsize::new(0),
-        num_workers: workers,
+        target_workers: AtomicUsize::new(workers),
+        max_workers,
         ready_mu: Mutex::new(()),
         ready_cv: Condvar::new(),
         acceptor_waker,
@@ -1175,27 +1235,65 @@ pub fn workers_ready(server_id: u64) -> bool {
     let Some(state) = get_server(server_id) else {
         return false;
     };
-    state.ready_workers.load(Ordering::Acquire) >= state.num_workers
+    state.ready_workers.load(Ordering::Acquire) >= state.target_workers.load(Ordering::Acquire)
 }
 
 pub fn wait_workers_ready(server_id: u64) -> bool {
     let Some(state) = get_server(server_id) else {
         return false;
     };
-    if state.ready_workers.load(Ordering::Acquire) >= state.num_workers
+    let target = state.target_workers.load(Ordering::Acquire);
+    if state.ready_workers.load(Ordering::Acquire) >= target
         || state.shutdown.load(Ordering::Acquire)
     {
-        return state.ready_workers.load(Ordering::Acquire) >= state.num_workers;
+        return state.ready_workers.load(Ordering::Acquire) >= target;
     }
     crate::gvl::without_gvl(|| {
         let mut guard = state.ready_mu.lock();
-        while state.ready_workers.load(Ordering::Acquire) < state.num_workers
+        while state.ready_workers.load(Ordering::Acquire)
+            < state.target_workers.load(Ordering::Acquire)
             && !state.shutdown.load(Ordering::Acquire)
         {
             state.ready_cv.wait(&mut guard);
         }
     });
-    state.ready_workers.load(Ordering::Acquire) >= state.num_workers
+    state.ready_workers.load(Ordering::Acquire) >= state.target_workers.load(Ordering::Acquire)
+}
+
+pub fn server_set_target_workers(
+    ruby: &Ruby,
+    server_id: u64,
+    target: usize,
+) -> Result<Value, Error> {
+    let Some(state) = get_server(server_id) else {
+        return Ok(ruby.qnil().as_value());
+    };
+    if target == 0 || target > state.max_workers {
+        return Err(Error::new(
+            ruby.exception_arg_error(),
+            format!("target workers must be in 1..={}", state.max_workers),
+        ));
+    }
+    state.target_workers.store(target, Ordering::Release);
+    if state.ready_workers.load(Ordering::Acquire) >= target {
+        let _guard = state.ready_mu.lock();
+        state.ready_cv.notify_all();
+    }
+    Ok(ruby.qnil().as_value())
+}
+
+pub fn server_retire_worker(server_id: u64, worker_id: usize) -> Value {
+    if let Some(state) = get_server(server_id) {
+        state.dispatcher.retire_worker(worker_id);
+    }
+    Ruby::get().unwrap().qnil().as_value()
+}
+
+pub fn server_unretire_worker(server_id: u64, worker_id: usize) -> Value {
+    if let Some(state) = get_server(server_id) {
+        state.dispatcher.unretire_worker(worker_id);
+    }
+    Ruby::get().unwrap().qnil().as_value()
 }
 
 pub fn server_stats(ruby: &Ruby, server_id: u64) -> Result<RHash, Error> {
@@ -1226,7 +1324,12 @@ pub fn server_stats(ruby: &Ruby, server_id: u64) -> Result<RHash, Error> {
     )?;
     h.aset(ruby.to_symbol("queue_depth"), state.dispatcher.queue_len())?;
     h.aset(ruby.to_symbol("active_connections"), active_connections)?;
-    h.aset(ruby.to_symbol("workers"), state.num_workers)?;
+    let target_workers = state
+        .target_workers
+        .load(Ordering::Acquire)
+        .min(state.worker_slots.len());
+    h.aset(ruby.to_symbol("workers"), target_workers)?;
+    h.aset(ruby.to_symbol("max_workers"), state.max_workers)?;
     h.aset(
         ruby.to_symbol("ready_workers"),
         state.ready_workers.load(Ordering::Relaxed),
@@ -1247,8 +1350,8 @@ pub fn server_stats(ruby: &Ruby, server_id: u64) -> Result<RHash, Error> {
         ruby.to_symbol("max_worker_busy_ms"),
         (state.max_worker_busy_us(now_ns) as f64) / 1_000.0,
     )?;
-    let worker_status = ruby.ary_new_capa(state.worker_slots.len());
-    for (idx, slot) in state.worker_slots.iter().enumerate() {
+    let worker_status = ruby.ary_new_capa(target_workers);
+    for (idx, slot) in state.worker_slots[..target_workers].iter().enumerate() {
         let wh = ruby.hash_new();
         let since = slot.busy_since_ns.load(Ordering::Relaxed);
         let in_flight = slot.in_flight.load(Ordering::Relaxed);

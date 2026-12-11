@@ -203,6 +203,7 @@ pub fn unpack_req_id(req_id: u64) -> (usize, u16, usize) {
 pub struct WorkerSlot {
     pub cv: Condvar,
     pub interrupt: AtomicBool,
+    pub retire: AtomicBool,
 }
 
 impl WorkerSlot {
@@ -210,6 +211,7 @@ impl WorkerSlot {
         Self {
             cv: Condvar::new(),
             interrupt: AtomicBool::new(false),
+            retire: AtomicBool::new(false),
         }
     }
 }
@@ -290,6 +292,27 @@ impl Dispatcher {
         self.state.lock().queue.pop_front()
     }
 
+    pub fn retire_worker(&self, worker_id: usize) {
+        if let Some(slot) = self.slots.get(worker_id) {
+            slot.retire.store(true, Ordering::SeqCst);
+            let _g = self.state.lock();
+            slot.cv.notify_one();
+        }
+    }
+
+    pub fn unretire_worker(&self, worker_id: usize) {
+        if let Some(slot) = self.slots.get(worker_id) {
+            slot.retire.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[inline]
+    pub fn is_retired(&self, worker_id: usize) -> bool {
+        self.slots
+            .get(worker_id)
+            .is_some_and(|s| s.retire.load(Ordering::Acquire))
+    }
+
     pub fn wait_take(
         &self,
         worker_id: usize,
@@ -299,6 +322,14 @@ impl Dispatcher {
         let slot = &self.slots[worker_id];
         let mut st = self.state.lock();
 
+        if slot.retire.load(Ordering::Acquire) {
+            if !st.queue.is_empty() {
+                if let Some(next_wid) = st.idle_stack.pop() {
+                    self.slots[next_wid].cv.notify_one();
+                }
+            }
+            return None;
+        }
         if let Some(req) = st.queue.pop_front() {
             return Some(req);
         }
@@ -319,6 +350,14 @@ impl Dispatcher {
             st.idle_stack.swap_remove(pos);
         }
         slot.interrupt.store(false, Ordering::Release);
+        if slot.retire.load(Ordering::Acquire) {
+            if !st.queue.is_empty() {
+                if let Some(next_wid) = st.idle_stack.pop() {
+                    self.slots[next_wid].cv.notify_one();
+                }
+            }
+            return None;
+        }
         st.queue.pop_front()
     }
 

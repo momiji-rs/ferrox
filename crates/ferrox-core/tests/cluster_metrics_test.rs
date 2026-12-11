@@ -172,3 +172,42 @@ fn shadow_slot_overlap_preserves_monotonicity_across_phased_swap() {
     assert_eq!(old_slot.pid.load(Ordering::Acquire), 0);
     assert_eq!(old_slot.requests_total.load(Ordering::Acquire), 0);
 }
+
+#[test]
+fn dynamic_capacity_scales_up_and_down_monotonically() {
+    let cm = SharedClusterMetrics::with_capacity(1, 4).unwrap();
+    assert_eq!(cm.active_children(), 1);
+    assert_eq!(cm.max_children(), 4);
+    assert!(cm.slot(1).is_none());
+
+    cm.slot(0)
+        .unwrap()
+        .requests_total
+        .store(25, Ordering::Release);
+
+    // Scale up 1 -> 3
+    cm.set_active_children(3);
+    assert_eq!(cm.active_children(), 3);
+    cm.slot(1)
+        .unwrap()
+        .requests_total
+        .store(30, Ordering::Release);
+    cm.slot(2)
+        .unwrap()
+        .requests_total
+        .store(45, Ordering::Release);
+    let up_snap = cm.snapshot();
+    assert_eq!(up_snap.children.len(), 3);
+    assert_eq!(up_snap.requests_total, 100);
+
+    // Scale down 3 -> 1, banking retired slots 1 and 2
+    let r1 = cm.active_raw_slot(1).unwrap();
+    let r2 = cm.active_raw_slot(2).unwrap();
+    cm.set_active_children(1);
+    cm.bank_and_reset_raw_slot(r1);
+    cm.bank_and_reset_raw_slot(r2);
+
+    let down_snap = cm.snapshot();
+    assert_eq!(down_snap.children.len(), 1);
+    assert_eq!(down_snap.requests_total, 100);
+}
