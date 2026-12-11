@@ -232,7 +232,15 @@ header_timeout 5.0
 keepalive_timeout 30.0
 request_timeout 30.0
 pidfile "tmp/pids/ferrox.pid"
+control_bind "127.0.0.1:9293"   # or "unix:///tmp/ferrox-ctl.sock"; serves /live /ready /stats /metrics
+control_token ENV["FERROX_CONTROL_TOKEN"]
 log_requests false
+# on_error ->(err, env) { ErrorTracker.capture(err, env) }
+# after_boot { |server| }
+# after_worker_boot { |worker_id| }
+# after_request_complete { |env, status| }
+# before_shutdown { |server| }
+# on_worker_exit { |worker_idx, cause| }
 # before_fork { ActiveRecord::Base.connection_handler.clear_all_connections!(:all) }
 # after_fork { |_worker_idx| }
 ```
@@ -250,7 +258,12 @@ app = Ractor.shareable_proc do |_env|
 end
 ```
 
-Send `SIGUSR1` to inspect live metrics (`total`, `rejected`, `timed_out`, `in_flight`, `queue`, `conns`), or inspect `server.stats` in Ruby.
+Send `SIGUSR1` to inspect live metrics (`total`, `rejected`, `timed_out`, `in_flight`, `queue`, `conns`, `respawns`), inspect `server.stats` in Ruby, or enable the native Rust **Control Plane** (`control_bind` / `--control-bind` and optional Bearer `control_token` / `--control-token`):
+- **`/live`** & **`/ready`**: unauthenticated liveness and readiness probes (`503 {"status":"draining"}` immediately upon graceful shutdown, independent of the Ruby GVL).
+- **`/stats`**: JSON server & per-worker saturation snapshot (`worker_status`, `respawns`, `queue_wait_count`, `busy_ms`).
+- **`/metrics`**: Prometheus exposition format including `ferrox_request_queue_seconds` latency histogram and `ferrox_worker_*` metrics.
+
+Failed workers and crashed child processes automatically trigger `on_worker_exit` and respawn with exponential crash backoff (`0.1s`–`5.0s`), aborting abandoned in-flight responses cleanly.
 
 ### Showcase Examples & Edge Rails `Ferrox::CacheStore`
 
@@ -290,9 +303,9 @@ RB_SYS_CARGO_PROFILE=release bundle exec rake compile
 COVERAGE=1 bundle exec ruby --yjit -Ilib:test -rtest_helper -e 'Dir["test/*_test.rb"].sort.each { |f| require File.expand_path(f) }'
 ```
 
-Verified baseline coverage:
-- **`ferrox-core` (Rust)**: **90.07% line coverage** (1,760 / 1,954), **96.77% function coverage** (120 / 124), **90.50% region coverage** across 67 tests (including `proptest` property tests).
-- **`lib/ferrox` (Ruby)**: **93.7% line coverage** (867 / 925) across 109 test runs and 2,063 assertions (`Rack::Lint`, HTTP/2 `h2` & `h2c` ALPN, streaming chunked responses, zero-copy `to_path` `sendfile`, full/partial `rack.hijack` & WebSockets, Unix domain sockets, native `rustls` TLS, production hardening/timeouts, CLI/Configuration/Rackup, raw TCP pipelining, HTTP smuggling defense, Fiber Scheduler, CacheStore, graceful shutdown, and native gem packaging).
+Verified counts:
+- **Rust (`ferrox-core` + `ext/ferrox`)**: **71 integration tests** across 10 suites (`cargo test`) + zero-warning `cargo clippy --all-targets -- -D warnings`.
+- **Ruby (`lib/ferrox`)**: **126 runs, 2,432–2,433 assertions** (**88.7%** Ruby line coverage measured via `Coverage`) covering `Rack::Lint`, HTTP/2 `h2` & `h2c` ALPN, streaming chunked responses, zero-copy `to_path` `sendfile`, full/partial `rack.hijack` & WebSockets, Unix domain sockets, native `rustls` TLS, production hardening/timeouts, native control plane (`/live`, `/ready`, `/stats`, `/metrics`), crash-backoff respawn & lifecycle hooks, hybrid multi-process clustering, CLI/Configuration/Rackup, HTTP smuggling defense, Fiber Scheduler, CacheStore, graceful shutdown, and native gem packaging.
 
 ---
 
