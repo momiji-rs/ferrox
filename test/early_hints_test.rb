@@ -104,7 +104,7 @@ class EarlyHintsTest < Minitest::Test
           assert_includes raw1, "HTTP/1.1 200 OK\r\n"
 
           # Request 2 on exact same keep-alive connection: receives 103 + 200 and closes cleanly
-          sock.write("GET /close HTTP/1.1\r\nHost: localhost\r\n\r\n")
+          sock.write("GET /close HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
           raw2 = sock.read
           assert_includes raw2, "HTTP/1.1 103 Early Hints\r\n"
           assert_includes raw2, "HTTP/1.1 200 OK\r\n"
