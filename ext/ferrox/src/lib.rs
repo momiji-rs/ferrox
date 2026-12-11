@@ -2,6 +2,7 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod cache;
+mod control;
 mod env_strings;
 mod gvl;
 mod io_shard;
@@ -29,6 +30,30 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     )?;
     native.define_singleton_method("server_stats", function!(server::server_stats, 1))?;
     native.define_singleton_method("server_stop", function!(server::server_stop, 1))?;
+    native.define_singleton_method("record_respawn", function!(server::record_respawn, 1))?;
+    native.define_singleton_method("mark_draining", function!(server::mark_draining, 1))?;
+
+    native.define_singleton_method(
+        "control_start_for_server",
+        function!(control::control_start_for_server, 5),
+    )?;
+    native.define_singleton_method(
+        "control_start_master",
+        function!(control::control_start_master, 6),
+    )?;
+    native.define_singleton_method(
+        "control_update_master",
+        function!(control::control_update_master, 5),
+    )?;
+    native.define_singleton_method(
+        "control_set_draining",
+        function!(control::control_set_draining, 1),
+    )?;
+    native.define_singleton_method("control_stop", function!(control::control_stop, 1))?;
+    native.define_singleton_method(
+        "control_detach_in_child",
+        function!(control::control_detach_in_child, 1),
+    )?;
 
     native.define_singleton_method("cache_create", function!(cache::cache_create, 1))?;
     native.define_singleton_method("cache_read", function!(cache::cache_read, 2))?;
@@ -65,6 +90,7 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
         method!(worker::NativeWorker::respond_file, 4),
     )?;
     worker_class.define_method("hijack", method!(worker::NativeWorker::hijack, 1))?;
+    worker_class.define_method("close", method!(worker::NativeWorker::close, 0))?;
     worker_class.define_method("wake", method!(worker::NativeWorker::wake, 0))?;
     worker_class.define_method(
         "fiber_parked",

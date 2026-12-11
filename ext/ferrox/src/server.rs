@@ -17,6 +17,7 @@ use std::os::unix::io::{FromRawFd, IntoRawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 const ACCEPT_LISTENER_TOKEN: Token = Token(0);
 const ACCEPT_WAKER_TOKEN: Token = Token(1);
@@ -32,14 +33,27 @@ pub struct ServerLimits {
 }
 
 #[derive(Default)]
+pub struct WorkerSlotStats {
+    pub gen: AtomicU64,
+    pub ready: AtomicBool,
+    pub served: AtomicU64,
+    pub in_flight: AtomicUsize,
+    pub busy_since_ns: AtomicU64,
+}
+
+#[derive(Default)]
 pub struct ServerStats {
     pub requests_total: AtomicU64,
     pub requests_rejected: AtomicU64,
     pub requests_timed_out: AtomicU64,
     pub in_flight_requests: AtomicUsize,
+    pub respawns: AtomicU64,
+    pub queue_wait: ferrox_core::metrics::QueueWaitHistogram,
 }
 
 pub struct ServerState {
+    pub started_at: Instant,
+    pub draining: AtomicBool,
     pub cors: CorsEngine,
     pub limits: ServerLimits,
     pub stats: ServerStats,
@@ -50,6 +64,7 @@ pub struct ServerState {
     pub buffer_pool: BufferPool,
     pub dispatcher: Dispatcher,
     pub io_shards: Vec<Arc<IoShardHandle>>,
+    pub worker_slots: Vec<WorkerSlotStats>,
     pub ready_workers: AtomicUsize,
     pub num_workers: usize,
     ready_mu: Mutex<()>,
@@ -59,6 +74,54 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    #[inline]
+    pub fn elapsed_ns(&self) -> u64 {
+        self.started_at.elapsed().as_nanos().max(1) as u64
+    }
+
+    pub fn mark_worker_started(&self, worker_id: usize) -> u64 {
+        let slot_gen = if let Some(slot) = self.worker_slots.get(worker_id) {
+            slot.in_flight.store(0, Ordering::Release);
+            slot.busy_since_ns.store(0, Ordering::Release);
+            let gen = slot.gen.fetch_add(1, Ordering::AcqRel) + 1;
+            if !slot.ready.swap(true, Ordering::AcqRel) {
+                let prev = self.ready_workers.fetch_add(1, Ordering::Release);
+                if prev + 1 >= self.num_workers {
+                    let _guard = self.ready_mu.lock();
+                    self.ready_cv.notify_all();
+                }
+            }
+            gen
+        } else {
+            self.mark_worker_ready();
+            1
+        };
+        slot_gen
+    }
+
+    pub fn mark_worker_exited(&self, worker_id: usize, slot_gen: u64) {
+        if let Some(slot) = self.worker_slots.get(worker_id) {
+            if slot.gen.load(Ordering::Acquire) == slot_gen {
+                slot.in_flight.store(0, Ordering::Release);
+                slot.busy_since_ns.store(0, Ordering::Release);
+                if slot.ready.swap(false, Ordering::AcqRel) {
+                    let mut cur = self.ready_workers.load(Ordering::Acquire);
+                    while cur > 0 {
+                        match self.ready_workers.compare_exchange_weak(
+                            cur,
+                            cur - 1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => break,
+                            Err(actual) => cur = actual,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn mark_worker_ready(&self) {
         let prev = self.ready_workers.fetch_add(1, Ordering::Release);
         if prev + 1 >= self.num_workers {
@@ -66,6 +129,20 @@ impl ServerState {
             self.ready_cv.notify_all();
         }
     }
+}
+
+pub fn record_respawn(server_id: u64) -> Value {
+    if let Some(state) = get_server(server_id) {
+        state.stats.respawns.fetch_add(1, Ordering::Relaxed);
+    }
+    Ruby::get().unwrap().qnil().as_value()
+}
+
+pub fn mark_draining(server_id: u64) -> Value {
+    if let Some(state) = get_server(server_id) {
+        state.draining.store(true, Ordering::SeqCst);
+    }
+    Ruby::get().unwrap().qnil().as_value()
 }
 
 static REGISTRY: OnceLock<Mutex<HashMap<u64, Arc<ServerState>>>> = OnceLock::new();
@@ -596,7 +673,14 @@ pub fn server_start(
         shard_polls.push(poll);
     }
 
+    let mut worker_slots = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        worker_slots.push(WorkerSlotStats::default());
+    }
+
     let state = Arc::new(ServerState {
+        started_at: Instant::now(),
+        draining: AtomicBool::new(false),
         cors,
         limits,
         stats: ServerStats::default(),
@@ -607,6 +691,7 @@ pub fn server_start(
         buffer_pool: BufferPool::default(),
         dispatcher: Dispatcher::with_max_depth(workers, limits.queue_depth),
         io_shards,
+        worker_slots,
         ready_workers: AtomicUsize::new(0),
         num_workers: workers,
         ready_mu: Mutex::new(()),
@@ -844,11 +929,40 @@ pub fn server_stats(ruby: &Ruby, server_id: u64) -> Result<RHash, Error> {
         ruby.to_symbol("ready_workers"),
         state.ready_workers.load(Ordering::Relaxed),
     )?;
+    h.aset(
+        ruby.to_symbol("respawns"),
+        state.stats.respawns.load(Ordering::Relaxed),
+    )?;
+    let qw = state.stats.queue_wait.snapshot();
+    h.aset(ruby.to_symbol("queue_wait_count"), qw.count)?;
+    h.aset(ruby.to_symbol("queue_wait_seconds_sum"), qw.sum_seconds)?;
+    let now_ns = state.elapsed_ns();
+    let worker_status = ruby.ary_new_capa(state.worker_slots.len());
+    for (idx, slot) in state.worker_slots.iter().enumerate() {
+        let wh = ruby.hash_new();
+        let since = slot.busy_since_ns.load(Ordering::Relaxed);
+        let in_flight = slot.in_flight.load(Ordering::Relaxed);
+        let busy_ms = if in_flight == 0 || since == 0 {
+            0.0
+        } else {
+            (now_ns.saturating_sub(since) as f64) / 1_000_000.0
+        };
+        wh.aset(ruby.to_symbol("id"), idx)?;
+        wh.aset(
+            ruby.to_symbol("served"),
+            slot.served.load(Ordering::Relaxed),
+        )?;
+        wh.aset(ruby.to_symbol("in_flight"), in_flight)?;
+        wh.aset(ruby.to_symbol("busy_ms"), busy_ms)?;
+        worker_status.push(wh)?;
+    }
+    h.aset(ruby.to_symbol("worker_status"), worker_status)?;
     Ok(h)
 }
 
 pub fn server_stop(server_id: u64) -> Value {
     if let Some(state) = get_server(server_id) {
+        state.draining.store(true, Ordering::SeqCst);
         state.shutdown.store(true, Ordering::SeqCst);
         {
             let _guard = state.ready_mu.lock();

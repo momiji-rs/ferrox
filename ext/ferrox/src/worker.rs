@@ -33,6 +33,7 @@ struct RequestMeta {
 struct WorkerInner {
     gvl_since: Instant,
     next_token: u64,
+    closed: bool,
     in_flight_meta: Vec<(u64, RequestMeta)>,
     local_bufs: Vec<Vec<u8>>,
 }
@@ -63,8 +64,15 @@ impl WorkerInner {
 pub struct NativeWorker {
     server: Arc<ServerState>,
     worker_id: usize,
+    slot_gen: u64,
     threaded: bool,
     inner: RefCell<WorkerInner>,
+}
+
+impl Drop for NativeWorker {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 impl NativeWorker {
@@ -87,19 +95,98 @@ impl NativeWorker {
             ));
         }
 
-        server.mark_worker_ready();
+        let slot_gen = server.mark_worker_started(worker_id);
 
         Ok(Self {
             server,
             worker_id,
+            slot_gen,
             threaded,
             inner: RefCell::new(WorkerInner {
                 gvl_since: Instant::now(),
                 next_token: 1,
+                closed: false,
                 in_flight_meta: Vec::with_capacity(32),
                 local_bufs: Vec::with_capacity(MAX_WORKER_BUFS),
             }),
         })
+    }
+
+    #[inline]
+    fn mark_req_started(&self, enqueued_at_ns: u64) {
+        let now_ns = self.server.elapsed_ns();
+        if enqueued_at_ns > 0 {
+            self.server
+                .stats
+                .queue_wait
+                .observe_ns(now_ns.saturating_sub(enqueued_at_ns));
+        }
+        if let Some(slot) = self.server.worker_slots.get(self.worker_id) {
+            let prev = slot.in_flight.fetch_add(1, Ordering::Relaxed);
+            if prev == 0 {
+                slot.busy_since_ns.store(now_ns, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn mark_req_finished(&self) {
+        if let Some(slot) = self.server.worker_slots.get(self.worker_id) {
+            slot.served.fetch_add(1, Ordering::Relaxed);
+            let mut cur = slot.in_flight.load(Ordering::Relaxed);
+            loop {
+                let next = cur.saturating_sub(1);
+                match slot.in_flight.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        if next == 0 {
+                            slot.busy_since_ns.store(0, Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+
+    pub fn close(&self) {
+        let abandoned = {
+            let Ok(mut inner) = self.inner.try_borrow_mut() else {
+                self.server
+                    .mark_worker_exited(self.worker_id, self.slot_gen);
+                return;
+            };
+            if inner.closed {
+                return;
+            }
+            inner.closed = true;
+            std::mem::take(&mut inner.in_flight_meta)
+        };
+
+        for (_, meta) in abandoned {
+            let (shard_id, gen, conn_id) = unpack_req_id(meta.req_id);
+            if let Some(shard) = self.server.io_shards.get(shard_id) {
+                shard.push_response(ReadyResponse {
+                    conn_id,
+                    gen,
+                    keep_alive: false,
+                    is_final: true,
+                    abort: true,
+                    stream_closed: None,
+                    buf: Vec::new(),
+                    file: None,
+                    h2_stream_id: meta.h2_stream_id,
+                    h2_head: None,
+                });
+            }
+        }
+        self.server
+            .mark_worker_exited(self.worker_id, self.slot_gen);
     }
 
     pub fn wake(&self) {
@@ -151,6 +238,7 @@ impl NativeWorker {
         };
 
         let req_id = req.req_id;
+        let enqueued_at_ns = req.enqueued_at_ns;
         let meta = RequestMeta {
             req_id,
             h2_stream_id: req.h2_stream_id,
@@ -175,6 +263,7 @@ impl NativeWorker {
         };
 
         let env = env_res?;
+        self.mark_req_started(enqueued_at_ns);
         out_slot.store(0, ruby.integer_from_u64(token))?;
         out_slot.store(1, env)?;
         Ok(1)
@@ -201,6 +290,7 @@ impl NativeWorker {
             let buf = inner.take_buf(&self.server);
             (meta, buf)
         };
+        self.mark_req_finished();
         write_buf.clear();
 
         if meta.h2_stream_id != 0 {
@@ -568,6 +658,7 @@ impl NativeWorker {
             }
             (meta, buf)
         };
+        rb_self.mark_req_finished();
 
         let (shard_id, gen, conn_id) = unpack_req_id(meta.req_id);
         if let Some(shard) = rb_self.server.io_shards.get(shard_id) {
@@ -665,6 +756,7 @@ impl NativeWorker {
             let buf = inner.take_buf(&rb_self.server);
             (meta, buf)
         };
+        rb_self.mark_req_finished();
         write_buf.clear();
 
         let (saw_content_length, effective_keep_alive) =
@@ -729,6 +821,7 @@ impl NativeWorker {
             }
             inner.in_flight_meta.swap_remove(idx).1.req_id
         };
+        rb_self.mark_req_finished();
 
         let (shard_id, gen, conn_id) = unpack_req_id(wire_req_id);
         let Some(shard) = rb_self.server.io_shards.get(shard_id) else {

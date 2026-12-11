@@ -1251,6 +1251,7 @@ impl ShardRunner {
             let parsed_req = ParsedRequest {
                 req_id: pack_req_id(self.shard_id, conn.gen, conn_id),
                 h2_stream_id: 0,
+                enqueued_at_ns: self.server.elapsed_ns(),
                 raw_buf,
                 method: frame.method,
                 path_info: frame.path_info,
@@ -1359,7 +1360,9 @@ impl ShardRunner {
                     let sid = h2_req.stream_id;
                     let req_id = pack_req_id(self.shard_id, conn_gen, conn_id);
                     let raw_buf = self.take_buf();
-                    let parsed = h2_request_to_parsed(h2_req, req_id, &self.server.cors, raw_buf);
+                    let mut parsed =
+                        h2_request_to_parsed(h2_req, req_id, &self.server.cors, raw_buf);
+                    parsed.enqueued_at_ns = self.server.elapsed_ns();
                     match self.server.dispatcher.try_dispatch(parsed) {
                         Ok(()) => {
                             accepted_any = true;
