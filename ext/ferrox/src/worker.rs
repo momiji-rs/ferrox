@@ -331,13 +331,28 @@ impl NativeWorker {
         write_buf.clear();
 
         if meta.h2_stream_id != 0 {
-            let h2_headers = match collect_h2_headers(headers, &meta) {
+            let mut h2_headers = match collect_h2_headers(headers, &meta) {
                 Ok(h) => h,
                 Err(e) => {
                     self.inner.lock().put_buf(&self.server, write_buf);
                     return Err(e);
                 }
             };
+            if meta.is_head
+                && status != 204
+                && status != 304
+                && !h2_headers.iter().any(|(k, _)| k == "content-length")
+            {
+                if let Some(ary) = RArray::from_value(body) {
+                    let total_len: usize = unsafe { ary.as_slice() }
+                        .iter()
+                        .filter_map(|item| RString::from_value(*item).map(|s| s.len()))
+                        .sum();
+                    if total_len > 0 {
+                        h2_headers.push(("content-length".to_string(), total_len.to_string()));
+                    }
+                }
+            }
             if !(status == 204 || status == 304 || meta.is_head) {
                 if let Some(s) = RString::from_value(body) {
                     write_buf.extend_from_slice(unsafe { s.as_slice() });
@@ -398,9 +413,22 @@ impl NativeWorker {
         let (saw_content_length, _) =
             write_response_head(status, headers, &meta, false, &mut write_buf)?;
 
-        if status == 204 || status == 304 || meta.is_head {
-            if meta.is_head && !saw_content_length {
-                write_buf.extend_from_slice(b"content-length: 0\r\n");
+        if status == 204 || status == 304 {
+            write_buf.extend_from_slice(b"\r\n");
+        } else if meta.is_head {
+            if !saw_content_length {
+                if let Some(ary) = RArray::from_value(body) {
+                    let total_len: usize = unsafe { ary.as_slice() }
+                        .iter()
+                        .filter_map(|item| RString::from_value(*item).map(|s| s.len()))
+                        .sum();
+                    if total_len > 0 {
+                        write_buf.extend_from_slice(b"content-length: ");
+                        let mut buf = itoa::Buffer::new();
+                        write_buf.extend_from_slice(buf.format(total_len).as_bytes());
+                        write_buf.extend_from_slice(b"\r\n");
+                    }
+                }
             }
             write_buf.extend_from_slice(b"\r\n");
         } else if let Some(s) = RString::from_value(body) {

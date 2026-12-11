@@ -328,7 +328,7 @@ class HttpProtocolTest < Minitest::Test
     sock.flush
     code3, _line, headers3, _body3, buf = read_raw_response(sock, buf, expect_body: false)
     assert_equal 200, code3
-    assert_equal "0", headers3["content-length"]
+    assert_equal "26", headers3["content-length"]
     assert_equal "", buf, "HEAD response must emit zero body bytes after CRLFCRLF"
 
     # HEAD with explicit Content-Length preserved (still zero wire body bytes)

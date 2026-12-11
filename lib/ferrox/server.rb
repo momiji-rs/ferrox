@@ -1163,7 +1163,13 @@ module Ferrox
     end
 
     def self.prepare_response_body(status, body, is_head)
-      if is_head || status == 204 || status == 304
+      if status == 204 || status == 304
+        body.close if body.respond_to?(:close)
+        return EMPTY_STRING
+      end
+      if is_head
+        return body if body.instance_of?(Array)
+
         body.close if body.respond_to?(:close)
         return EMPTY_STRING
       end
@@ -1264,9 +1270,16 @@ module Ferrox
       end
 
       is_head = env["REQUEST_METHOD"] == "HEAD"
-      if is_head || status == 204 || status == 304
+      if status == 204 || status == 304
         body.close if body.respond_to?(:close)
         worker.respond(cid, status, headers, EMPTY_STRING)
+      elsif is_head
+        if body.instance_of?(Array)
+          worker.respond(cid, status, headers, body)
+        else
+          body.close if body.respond_to?(:close)
+          worker.respond(cid, status, headers, EMPTY_STRING)
+        end
       elsif body.instance_of?(Array)
         worker.respond(cid, status, headers, body)
       elsif body.respond_to?(:to_ary)
@@ -1436,7 +1449,7 @@ module Ferrox
                   active_cid = nil
                   safe_call_after_request(after_request_complete, env, status) if after_request_complete
                   res = worker.take_one_us(50_000, out_slot)
-                elsif env["REQUEST_METHOD"] == "HEAD" || status == 204 || status == 304
+                elsif status == 204 || status == 304
                   body.close if body.respond_to?(:close)
                   active_cid = nil
                   if after_request_complete
@@ -1445,6 +1458,21 @@ module Ferrox
                     res = worker.take_one_us(50_000, out_slot)
                   else
                     res = worker.respond_and_take_one(cid, status, headers, EMPTY_STRING, 50_000, out_slot)
+                  end
+                elsif env["REQUEST_METHOD"] == "HEAD"
+                  head_payload = if body.instance_of?(Array)
+                    body
+                  else
+                    body.close if body.respond_to?(:close)
+                    EMPTY_STRING
+                  end
+                  active_cid = nil
+                  if after_request_complete
+                    worker.respond(cid, status, headers, head_payload)
+                    safe_call_after_request(after_request_complete, env, status)
+                    res = worker.take_one_us(50_000, out_slot)
+                  else
+                    res = worker.respond_and_take_one(cid, status, headers, head_payload, 50_000, out_slot)
                   end
                 elsif body.instance_of?(Array)
                   active_cid = nil
@@ -1591,9 +1619,17 @@ module Ferrox
                       partial_hijack_response(worker, cid, status, headers, partial_cb, body)
                       safe_call_after_request(after_request_complete, env, status) if after_request_complete
                       break
-                    elsif env["REQUEST_METHOD"] == "HEAD" || status == 204 || status == 304
+                    elsif status == 204 || status == 304
                       body.close if body.respond_to?(:close)
                       sync_payload = EMPTY_STRING
+                      sent_status = status
+                    elsif env["REQUEST_METHOD"] == "HEAD"
+                      sync_payload = if body.instance_of?(Array)
+                        body
+                      else
+                        body.close if body.respond_to?(:close)
+                        EMPTY_STRING
+                      end
                       sent_status = status
                     elsif body.instance_of?(Array)
                       sync_payload = body
