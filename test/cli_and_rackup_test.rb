@@ -430,4 +430,38 @@ class CliAndRackupTest < Minitest::Test
     assert_kind_of Proc, h[:before_shutdown]
     assert_kind_of Proc, h[:on_worker_exit]
   end
+
+  def test_configuration_multi_hook_chaining_and_lowlevel_error_handler
+    ll_cb = ->(err, _env, _status) { [500, {}, [err.message]] }
+    cfg = Ferrox::Configuration.new do
+      lowlevel_error_handler ll_cb
+      before_fork { :bf1 }
+      before_fork { :bf2 }
+      after_worker_boot { :wb1 }
+      after_worker_boot { :wb2 }
+      before_worker_shutdown { :ws1 }
+      before_worker_shutdown { :ws2 }
+      after_stopped { :as1 }
+      after_stopped { :as2 }
+      on_error { :e1 }
+      on_error { :e2 }
+    end
+
+    assert_equal ll_cb, cfg.lowlevel_error_handler
+    assert_equal %i[bf1 bf2], cfg.before_fork.map(&:call)
+    assert_equal %i[wb1 wb2], cfg.after_worker_boot.map(&:call)
+    assert_equal %i[ws1 ws2], cfg.before_worker_shutdown.map(&:call)
+    assert_equal %i[as1 as2], cfg.after_stopped.map(&:call)
+    assert_equal %i[e1 e2], cfg.on_error.map(&:call)
+
+    h = cfg.to_h
+    assert_equal ll_cb, h[:lowlevel_error_handler]
+    assert_equal 2, h[:before_fork].size
+    assert_equal 2, h[:before_worker_shutdown].size
+    assert_equal 2, h[:after_stopped].size
+
+    # Mutating duped array returned by to_h must not mutate config state
+    h[:on_error] << -> { :extra }
+    assert_equal 2, cfg.on_error.size
+  end
 end

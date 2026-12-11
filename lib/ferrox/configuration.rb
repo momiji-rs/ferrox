@@ -127,16 +127,12 @@ module Ferrox
       @options[:processes] = self.class.validate_positive_int("processes", val)
     end
 
-    def before_fork(&block)
-      return @options[:before_fork] unless block_given?
-
-      @options[:before_fork] = block
+    def before_fork(cb = nil, &block)
+      register_hook(:before_fork, cb, block)
     end
 
-    def after_fork(&block)
-      return @options[:after_fork] unless block_given?
-
-      @options[:after_fork] = block
+    def after_fork(cb = nil, &block)
+      register_hook(:after_fork, cb, block)
     end
 
     def mode(val = UNSET)
@@ -199,46 +195,43 @@ module Ferrox
       @options[:control_token] = val&.to_s
     end
 
-    def on_error(cb = nil, &block)
+    def lowlevel_error_handler(cb = nil, &block)
       handler = block || cb
-      return @options[:on_error] unless handler
+      return @options[:lowlevel_error_handler] unless handler
 
-      @options[:on_error] = handler
+      @options[:lowlevel_error_handler] = handler
+    end
+
+    def on_error(cb = nil, &block)
+      register_hook(:on_error, cb, block)
     end
 
     def after_boot(cb = nil, &block)
-      handler = block || cb
-      return @options[:after_boot] unless handler
-
-      @options[:after_boot] = handler
+      register_hook(:after_boot, cb, block)
     end
 
     def after_worker_boot(cb = nil, &block)
-      handler = block || cb
-      return @options[:after_worker_boot] unless handler
+      register_hook(:after_worker_boot, cb, block)
+    end
 
-      @options[:after_worker_boot] = handler
+    def before_worker_shutdown(cb = nil, &block)
+      register_hook(:before_worker_shutdown, cb, block)
     end
 
     def after_request_complete(cb = nil, &block)
-      handler = block || cb
-      return @options[:after_request_complete] unless handler
-
-      @options[:after_request_complete] = handler
+      register_hook(:after_request_complete, cb, block)
     end
 
     def before_shutdown(cb = nil, &block)
-      handler = block || cb
-      return @options[:before_shutdown] unless handler
+      register_hook(:before_shutdown, cb, block)
+    end
 
-      @options[:before_shutdown] = handler
+    def after_stopped(cb = nil, &block)
+      register_hook(:after_stopped, cb, block)
     end
 
     def on_worker_exit(cb = nil, &block)
-      handler = block || cb
-      return @options[:on_worker_exit] unless handler
-
-      @options[:on_worker_exit] = handler
+      register_hook(:on_worker_exit, cb, block)
     end
 
     def unix(val = UNSET)
@@ -287,8 +280,29 @@ module Ferrox
 
     def to_h
       result = @options.dup
+      result.each do |k, v|
+        result[k] = v.dup if v.is_a?(Array)
+      end
       result[:cors] = @cors_rules.map(&:dup) if result.key?(:cors)
       result
+    end
+
+    private
+
+    def register_hook(key, cb, block)
+      handler = block || cb
+      return @options[key] unless handler
+
+      existing = @options[key]
+      @options[key] = case existing
+      when nil
+        handler
+      when Array
+        existing << handler
+      else
+        [existing, handler]
+      end
+      handler
     end
   end
 end
