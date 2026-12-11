@@ -44,4 +44,16 @@ Rake::TestTask.new(:test) do |t|
   t.test_files = FileList["test/*_test.rb"]
 end
 
+desc "Run mixed-protocol chaos & soak test harness (set DURATION, MODE, PROCESSES, WORKERS, FORK_WORKER, TLS)"
+task :soak do
+  args = [File.expand_path("script/soak.rb", __dir__)]
+  args << "--duration=#{ENV['DURATION']}" if ENV["DURATION"]
+  args << "--mode=#{ENV['MODE']}" if ENV["MODE"]
+  args << "--processes=#{ENV['PROCESSES']}" if ENV["PROCESSES"]
+  args << "--workers=#{ENV['WORKERS']}" if ENV["WORKERS"]
+  args << "--fork-worker" if %w[1 true yes].include?(ENV["FORK_WORKER"]&.downcase)
+  args << "--tls" if %w[1 true yes].include?(ENV["TLS"]&.downcase)
+  sh RbConfig.ruby, "--yjit", *args
+end
+
 task default: %i[compile test]
