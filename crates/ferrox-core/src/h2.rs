@@ -7,6 +7,7 @@ use crate::http::{classify_header, MAX_HEADER_BYTES};
 use fluke_hpack::{Decoder, Encoder};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::time::Instant;
 
 pub const CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
@@ -32,6 +33,7 @@ pub const ERR_PROTOCOL_ERROR: u32 = 0x1;
 pub const ERR_INTERNAL_ERROR: u32 = 0x2;
 pub const ERR_FLOW_CONTROL_ERROR: u32 = 0x3;
 pub const ERR_FRAME_SIZE_ERROR: u32 = 0x6;
+pub const ERR_CANCEL: u32 = 0x8;
 pub const ERR_COMPRESSION_ERROR: u32 = 0x9;
 
 const DEFAULT_INITIAL_WINDOW: i64 = 65_535;
@@ -60,16 +62,28 @@ pub enum H2Event {
     GoAway,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct H2TimeoutOutcome {
+    pub close_conn: bool,
+    pub header_timed_out: bool,
+    pub body_timeouts: usize,
+    pub request_timeouts: usize,
+}
+
 struct ContinuingHeaders {
     stream_id: u32,
     end_stream: bool,
     block: Vec<u8>,
+    started_at: Instant,
 }
 
 struct H2Stream {
     recv_end_stream: bool,
     rejected: bool,
     in_flight: bool,
+    response_started: bool,
+    timed_out: bool,
+    activity_since: Instant,
     pending_req: Option<H2Request>,
     recv_body: BodyBuffer,
     recv_consumed: u32,
@@ -82,6 +96,7 @@ struct H2Stream {
 
 pub struct H2Conn {
     preface_received: bool,
+    preface_since: Instant,
     decoder: Decoder<'static>,
     encoder: Encoder<'static>,
     max_body_size: usize,
@@ -112,6 +127,7 @@ impl H2Conn {
     pub fn with_max_body_size(max_body_size: usize) -> Self {
         let mut conn = Self {
             preface_received: false,
+            preface_since: Instant::now(),
             decoder: Decoder::new(),
             encoder: Encoder::new(),
             max_body_size,
@@ -185,9 +201,32 @@ impl H2Conn {
     }
 
     #[inline]
+    pub fn preface_received(&self) -> bool {
+        self.preface_received
+    }
+
+    #[inline]
+    pub fn has_continuing(&self) -> bool {
+        self.continuing.is_some()
+    }
+
+    #[inline]
+    pub fn has_pending_body(&self) -> bool {
+        self.streams
+            .values()
+            .any(|s| !s.recv_end_stream && !s.rejected && s.pending_req.is_some())
+    }
+
+    #[inline]
+    pub fn has_active_stream(&self, stream_id: u32) -> bool {
+        self.streams.get(&stream_id).is_some_and(|s| !s.timed_out)
+    }
+
+    #[inline]
     pub fn mark_stream_in_flight(&mut self, stream_id: u32) {
         if let Some(st) = self.streams.get_mut(&stream_id) {
             st.in_flight = true;
+            st.activity_since = Instant::now();
         }
     }
 
@@ -306,9 +345,23 @@ impl H2Conn {
         stream_ctrl: Option<Arc<StreamControl>>,
     ) {
         let Some(st) = self.streams.get_mut(&stream_id) else {
+            if let Some(ctrl) = stream_ctrl {
+                ctrl.mark_closed();
+            }
             return;
         };
+        let is_interim = (100..200).contains(&status);
+        if st.timed_out || (!is_interim && st.response_started) {
+            if let Some(ctrl) = stream_ctrl {
+                ctrl.mark_closed();
+            }
+            return;
+        }
         st.stream_ctrl = stream_ctrl;
+        if !is_interim {
+            st.response_started = true;
+        }
+        st.activity_since = Instant::now();
 
         let mut status_buf = itoa::Buffer::new();
         let status_str = status_buf.format(status);
@@ -370,6 +423,10 @@ impl H2Conn {
 
     pub fn send_data(&mut self, stream_id: u32, data: &[u8], end_stream: bool) {
         if let Some(st) = self.streams.get_mut(&stream_id) {
+            if st.timed_out || st.end_stream_sent {
+                return;
+            }
+            st.activity_since = Instant::now();
             if !data.is_empty() {
                 st.pending_send.extend(data);
             }
@@ -381,6 +438,120 @@ impl H2Conn {
         }
         self.flush_all_pending_data();
         self.gc_streams();
+    }
+
+    pub fn sweep_timeouts(
+        &mut self,
+        now: Instant,
+        header_ms: u64,
+        body_ms: u64,
+        request_ms: u64,
+    ) -> H2TimeoutOutcome {
+        let mut outcome = H2TimeoutOutcome::default();
+
+        if !self.preface_received {
+            if header_ms > 0
+                && now
+                    .saturating_duration_since(self.preface_since)
+                    .as_millis() as u64
+                    >= header_ms
+            {
+                outcome.close_conn = true;
+                outcome.header_timed_out = true;
+            }
+            return outcome;
+        }
+
+        if let Some(ref cont) = self.continuing {
+            if header_ms > 0
+                && now.saturating_duration_since(cont.started_at).as_millis() as u64 >= header_ms
+            {
+                self.send_goaway(ERR_PROTOCOL_ERROR);
+                outcome.close_conn = true;
+                outcome.header_timed_out = true;
+                return outcome;
+            }
+        }
+
+        if body_ms > 0 {
+            let expired_body: Vec<u32> = self
+                .streams
+                .iter()
+                .filter_map(|(&sid, st)| {
+                    let pending = !st.recv_end_stream && !st.rejected && st.pending_req.is_some();
+                    if pending
+                        && now.saturating_duration_since(st.activity_since).as_millis() as u64
+                            >= body_ms
+                    {
+                        Some(sid)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            for sid in expired_body {
+                if let Some(st) = self.streams.get_mut(&sid) {
+                    st.rejected = true;
+                    st.pending_req = None;
+                    st.recv_body = BodyBuffer::new();
+                    st.recv_end_stream = true;
+                }
+                self.send_response(
+                    sid,
+                    408,
+                    &[("content-type".to_string(), "text/plain".to_string())],
+                    b"Request Timeout",
+                    true,
+                    None,
+                );
+                if let Some(st) = self.streams.get_mut(&sid) {
+                    st.timed_out = true;
+                }
+                outcome.body_timeouts += 1;
+            }
+        }
+
+        if request_ms > 0 {
+            let expired_req: Vec<(u32, bool)> = self
+                .streams
+                .iter()
+                .filter_map(|(&sid, st)| {
+                    if st.in_flight
+                        && now.saturating_duration_since(st.activity_since).as_millis() as u64
+                            >= request_ms
+                    {
+                        Some((sid, st.response_started))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            for (sid, started) in expired_req {
+                if let Some(st) = self.streams.get_mut(&sid) {
+                    st.in_flight = false;
+                }
+                if started {
+                    self.send_rst_stream(sid, ERR_CANCEL);
+                } else {
+                    self.send_response(
+                        sid,
+                        504,
+                        &[("content-type".to_string(), "text/plain".to_string())],
+                        b"Gateway Timeout",
+                        true,
+                        None,
+                    );
+                }
+                if let Some(st) = self.streams.get_mut(&sid) {
+                    st.timed_out = true;
+                }
+                outcome.request_timeouts += 1;
+            }
+        }
+
+        outcome
     }
 
     fn flush_all_pending_data(&mut self) {
@@ -676,6 +847,7 @@ impl H2Conn {
                 stream_id,
                 end_stream,
                 block: slice.to_vec(),
+                started_at: Instant::now(),
             });
             Ok(())
         }
@@ -796,6 +968,7 @@ impl H2Conn {
             body_file: None,
         };
 
+        let now = Instant::now();
         if end_stream {
             self.streams.insert(
                 stream_id,
@@ -803,6 +976,9 @@ impl H2Conn {
                     recv_end_stream: true,
                     rejected: false,
                     in_flight: false,
+                    response_started: false,
+                    timed_out: false,
+                    activity_since: now,
                     pending_req: None,
                     recv_body: BodyBuffer::new(),
                     recv_consumed: 0,
@@ -829,6 +1005,9 @@ impl H2Conn {
                     recv_end_stream: false,
                     rejected,
                     in_flight: false,
+                    response_started: false,
+                    timed_out: false,
+                    activity_since: now,
                     pending_req: if rejected { None } else { Some(req) },
                     recv_body: BodyBuffer::new(),
                     recv_consumed: 0,
@@ -848,6 +1027,15 @@ impl H2Conn {
             }
         }
         Ok(())
+    }
+
+    fn replenish_conn_window(&mut self, raw_len: u32) {
+        self.conn_recv_consumed = self.conn_recv_consumed.saturating_add(raw_len);
+        if self.conn_recv_consumed >= WINDOW_REPLENISH_THRESHOLD {
+            let inc = self.conn_recv_consumed;
+            self.conn_recv_consumed = 0;
+            self.push_frame(FRAME_WINDOW_UPDATE, 0, 0, &inc.to_be_bytes());
+        }
     }
 
     fn handle_data(
@@ -876,9 +1064,15 @@ impl H2Conn {
 
         let end_stream = (flags & FLAG_END_STREAM) != 0;
         let Some(st) = self.streams.get_mut(&stream_id) else {
+            self.replenish_conn_window(raw_len);
             return Ok(());
         };
         if st.recv_end_stream {
+            if st.timed_out {
+                self.replenish_conn_window(raw_len);
+                self.gc_streams();
+                return Ok(());
+            }
             self.send_rst_stream(stream_id, ERR_PROTOCOL_ERROR);
             return Ok(());
         }
@@ -886,12 +1080,7 @@ impl H2Conn {
             if end_stream {
                 st.recv_end_stream = true;
             }
-            self.conn_recv_consumed = self.conn_recv_consumed.saturating_add(raw_len);
-            if self.conn_recv_consumed >= WINDOW_REPLENISH_THRESHOLD {
-                let inc = self.conn_recv_consumed;
-                self.conn_recv_consumed = 0;
-                self.push_frame(FRAME_WINDOW_UPDATE, 0, 0, &inc.to_be_bytes());
-            }
+            self.replenish_conn_window(raw_len);
             self.gc_streams();
             return Ok(());
         }
@@ -904,12 +1093,7 @@ impl H2Conn {
             if end_stream {
                 st.recv_end_stream = true;
             }
-            self.conn_recv_consumed = self.conn_recv_consumed.saturating_add(raw_len);
-            if self.conn_recv_consumed >= WINDOW_REPLENISH_THRESHOLD {
-                let inc = self.conn_recv_consumed;
-                self.conn_recv_consumed = 0;
-                self.push_frame(FRAME_WINDOW_UPDATE, 0, 0, &inc.to_be_bytes());
-            }
+            self.replenish_conn_window(raw_len);
             self.send_response(stream_id, 413, &[], b"", true, None);
             return Ok(());
         }
@@ -917,12 +1101,8 @@ impl H2Conn {
             self.send_rst_stream(stream_id, ERR_INTERNAL_ERROR);
             return Ok(());
         }
-
-        self.conn_recv_consumed = self.conn_recv_consumed.saturating_add(raw_len);
-        let mut conn_update = 0u32;
-        if self.conn_recv_consumed >= WINDOW_REPLENISH_THRESHOLD {
-            conn_update = self.conn_recv_consumed;
-            self.conn_recv_consumed = 0;
+        if !slice.is_empty() {
+            st.activity_since = Instant::now();
         }
 
         let mut stream_update = 0u32;
@@ -949,9 +1129,8 @@ impl H2Conn {
             }
         }
 
-        if conn_update > 0 {
-            self.push_frame(FRAME_WINDOW_UPDATE, 0, 0, &conn_update.to_be_bytes());
-        }
+        self.replenish_conn_window(raw_len);
+
         if stream_update > 0 {
             self.push_frame(
                 FRAME_WINDOW_UPDATE,

@@ -262,6 +262,7 @@ struct ShardRunner {
     to_close: Vec<usize>,
     to_timeout_408: Vec<usize>,
     to_timeout_504: Vec<usize>,
+    to_flush_h2: Vec<usize>,
     to_mark_readable: Vec<usize>,
     local_bufs: Vec<Vec<u8>>,
     scratch_resps: Vec<ReadyResponse>,
@@ -317,6 +318,7 @@ pub fn run_io_shard(
         to_close: Vec::with_capacity(32),
         to_timeout_408: Vec::with_capacity(32),
         to_timeout_504: Vec::with_capacity(32),
+        to_flush_h2: Vec::with_capacity(32),
         to_mark_readable: Vec::with_capacity(64),
         local_bufs: Vec::with_capacity(MAX_LOCAL_BUFS),
         scratch_resps: Vec::with_capacity(128),
@@ -621,7 +623,9 @@ impl ShardRunner {
                                         if let Some(ctrl) = stream_ctrl {
                                             ctrl.mark_closed();
                                         }
-                                        h2.send_rst_stream(sid, ERR_INTERNAL_ERROR);
+                                        if h2.has_active_stream(sid) {
+                                            h2.send_rst_stream(sid, ERR_INTERNAL_ERROR);
+                                        }
                                         h2.mark_stream_done(sid)
                                     } else if let Some(head) = h2_head {
                                         h2.send_response(
@@ -881,9 +885,10 @@ impl ShardRunner {
         self.to_close.clear();
         self.to_timeout_408.clear();
         self.to_timeout_504.clear();
+        self.to_flush_h2.clear();
 
-        for (conn_id, slot) in self.conns.iter().enumerate() {
-            let Some(conn) = slot.as_ref() else {
+        for (conn_id, slot) in self.conns.iter_mut().enumerate() {
+            let Some(conn) = slot.as_mut() else {
                 continue;
             };
             let elapsed_ms = now.saturating_duration_since(conn.state_since).as_millis() as u64;
@@ -925,9 +930,41 @@ impl ShardRunner {
                     }
                 }
                 ConnState::H2 => {
-                    let idle = conn.h2.as_ref().is_some_and(|h| h.in_flight_count() == 0);
-                    if idle && keepalive_ms > 0 && elapsed_ms >= keepalive_ms {
-                        self.to_close.push(conn_id);
+                    let Some(ref mut h2) = conn.h2 else {
+                        continue;
+                    };
+                    let outcome = h2.sweep_timeouts(now, header_ms, body_ms, request_ms);
+                    let timed_out_total = outcome.body_timeouts
+                        + outcome.request_timeouts
+                        + usize::from(outcome.header_timed_out);
+                    if timed_out_total > 0 {
+                        self.server
+                            .stats
+                            .requests_timed_out
+                            .fetch_add(timed_out_total as u64, Ordering::Relaxed);
+                    }
+                    if outcome.request_timeouts > 0 {
+                        self.server
+                            .stats
+                            .in_flight_requests
+                            .fetch_sub(outcome.request_timeouts, Ordering::Relaxed);
+                    }
+                    if outcome.close_conn {
+                        if h2.has_outbound() {
+                            self.to_flush_h2.push(conn_id);
+                        } else {
+                            self.to_close.push(conn_id);
+                        }
+                    } else if outcome.body_timeouts > 0 || outcome.request_timeouts > 0 {
+                        self.to_flush_h2.push(conn_id);
+                    } else {
+                        let idle = h2.in_flight_count() == 0
+                            && !h2.has_pending_body()
+                            && h2.preface_received()
+                            && !h2.has_continuing();
+                        if idle && keepalive_ms > 0 && elapsed_ms >= keepalive_ms {
+                            self.to_close.push(conn_id);
+                        }
                     }
                 }
                 ConnState::LingeringClose => {
@@ -941,6 +978,10 @@ impl ShardRunner {
 
         for i in 0..self.to_close.len() {
             self.close_conn(self.to_close[i]);
+        }
+        for i in 0..self.to_flush_h2.len() {
+            let cid = self.to_flush_h2[i];
+            self.flush_h2_conn(cid);
         }
         for i in 0..self.to_timeout_408.len() {
             let cid = self.to_timeout_408[i];

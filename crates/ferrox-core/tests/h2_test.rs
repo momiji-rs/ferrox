@@ -1030,3 +1030,235 @@ fn h2_streaming_outbound_credits_respect_window_and_cap() {
     ctrl.on_bytes_flushed(credits[0].1);
     assert_eq!(ctrl.queued_bytes(), 0);
 }
+
+// ============================================================================
+// 8. Per-stream H2 header, body, and request timeouts
+// ============================================================================
+
+#[test]
+fn h2_sweep_timeouts_enforces_preface_and_continuation_header_timeouts() {
+    use ferrox_core::h2::H2TimeoutOutcome;
+    use std::time::{Duration, Instant};
+
+    // Unfinished preface times out with header_timeout
+    let mut pre_conn = H2Conn::new();
+    let mut discard = Vec::new();
+    pre_conn.take_outbound_into(&mut discard);
+    let mut partial = b"PRI * HTTP/2.0\r\n".to_vec();
+    let mut ev = Vec::new();
+    pre_conn.feed(&mut partial, &mut ev).unwrap();
+
+    let t0 = Instant::now();
+    assert_eq!(
+        pre_conn.sweep_timeouts(t0 + Duration::from_millis(200), 500, 1000, 1000),
+        H2TimeoutOutcome::default()
+    );
+    let out = pre_conn.sweep_timeouts(t0 + Duration::from_millis(600), 500, 1000, 1000);
+    assert_eq!(
+        out,
+        H2TimeoutOutcome {
+            close_conn: true,
+            header_timed_out: true,
+            body_timeouts: 0,
+            request_timeouts: 0,
+        }
+    );
+
+    // Incomplete HEADERS (no END_HEADERS -> awaiting CONTINUATION) emits GOAWAY(PROTOCOL_ERROR)
+    let mut cont_conn = establish_conn();
+    let mut encoder = Encoder::new();
+    let hdrs = encode_hpack(
+        &mut encoder,
+        &[(":method", "GET"), (":path", "/slow"), (":scheme", "https")],
+    );
+    let mut buf = Vec::new();
+    push_frame(&mut buf, FRAME_HEADERS, FLAG_END_STREAM, 1, &hdrs);
+    cont_conn.feed(&mut buf, &mut ev).unwrap();
+    assert!(cont_conn.has_continuing());
+
+    let t1 = Instant::now();
+    let cont_out = cont_conn.sweep_timeouts(t1 + Duration::from_millis(600), 500, 1000, 1000);
+    assert_eq!(
+        cont_out,
+        H2TimeoutOutcome {
+            close_conn: true,
+            header_timed_out: true,
+            body_timeouts: 0,
+            request_timeouts: 0,
+        }
+    );
+    assert!(cont_conn.is_closed());
+    let frames = take_frames(&mut cont_conn);
+    assert!(frames.iter().any(|f| {
+        f.ftype == FRAME_GOAWAY
+            && f.payload.len() >= 8
+            && u32::from_be_bytes([f.payload[4], f.payload[5], f.payload[6], f.payload[7]])
+                == ERR_PROTOCOL_ERROR
+    }));
+}
+
+#[test]
+fn h2_sweep_timeouts_enforces_per_stream_body_timeout_and_resets_on_non_empty_data() {
+    use std::time::{Duration, Instant};
+
+    let mut conn = establish_conn();
+    let mut encoder = Encoder::new();
+    let mut events = Vec::new();
+    let mut buf = Vec::new();
+
+    // Stream 1: incomplete POST
+    let hdr1 = encode_hpack(
+        &mut encoder,
+        &[(":method", "POST"), (":path", "/s1"), (":scheme", "https")],
+    );
+    push_frame(&mut buf, FRAME_HEADERS, FLAG_END_HEADERS, 1, &hdr1);
+    conn.feed(&mut buf, &mut events).unwrap();
+    assert!(conn.has_pending_body());
+
+    // Stream 3: complete GET (idle in-flight not marked yet, or completed)
+    let hdr3 = encode_hpack(
+        &mut encoder,
+        &[(":method", "GET"), (":path", "/s3"), (":scheme", "https")],
+    );
+    push_frame(
+        &mut buf,
+        FRAME_HEADERS,
+        FLAG_END_HEADERS | FLAG_END_STREAM,
+        3,
+        &hdr3,
+    );
+    conn.feed(&mut buf, &mut events).unwrap();
+    assert_eq!(events.len(), 1);
+    events.clear();
+    conn.mark_stream_in_flight(3);
+
+    // 0-byte DATA frame must NOT reset body_timeout activity clock
+    std::thread::sleep(Duration::from_millis(30));
+    push_frame(&mut buf, FRAME_DATA, 0, 1, b"");
+    conn.feed(&mut buf, &mut events).unwrap();
+
+    // Sweeping with body_ms = 25ms right after 0-byte DATA still times out stream 1!
+    let now = Instant::now();
+    let out = conn.sweep_timeouts(now, 5_000, 25, 5_000);
+    assert_eq!(out.body_timeouts, 1);
+    assert_eq!(out.request_timeouts, 0);
+
+    let frames = take_frames(&mut conn);
+    let mut dec = Decoder::new();
+    let h408 = frames
+        .iter()
+        .find(|f| f.stream_id == 1 && f.ftype == FRAME_HEADERS)
+        .expect("expected 408 HEADERS on stream 1");
+    let decoded = dec.decode(&h408.payload).unwrap();
+    assert!(decoded.contains(&(b":status".to_vec(), b"408".to_vec())));
+
+    // Stray DATA on timed-out stream 1 replenishes connection window cleanly and sibling stream 3 responds
+    for i in 0..3 {
+        let flags = if i == 2 { FLAG_END_STREAM } else { 0 };
+        push_frame(&mut buf, FRAME_DATA, flags, 1, &vec![b'x'; 14_000]);
+    }
+    conn.feed(&mut buf, &mut events).unwrap();
+    assert!(events.is_empty());
+    let wu_frames = take_frames(&mut conn);
+    assert!(wu_frames
+        .iter()
+        .any(|f| f.stream_id == 0 && f.ftype == FRAME_WINDOW_UPDATE));
+
+    conn.send_response(3, 200, &[], b"ok3", true, None);
+    assert!(conn.mark_stream_done(3));
+    let s3_frames = take_frames(&mut conn);
+    assert!(s3_frames.iter().any(|f| f.stream_id == 3));
+
+    // Non-empty DATA resets activity_since: verify fresh stream does not time out at old clock
+    let hdr5 = encode_hpack(
+        &mut encoder,
+        &[(":method", "POST"), (":path", "/s5"), (":scheme", "https")],
+    );
+    push_frame(&mut buf, FRAME_HEADERS, FLAG_END_HEADERS, 5, &hdr5);
+    conn.feed(&mut buf, &mut events).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    push_frame(&mut buf, FRAME_DATA, 0, 5, b"hello");
+    conn.feed(&mut buf, &mut events).unwrap();
+    let out2 = conn.sweep_timeouts(Instant::now(), 5_000, 50, 5_000);
+    assert_eq!(out2.body_timeouts, 0);
+}
+
+#[test]
+fn h2_sweep_timeouts_enforces_per_stream_request_timeout_pre_and_mid_stream() {
+    use ferrox_core::h2::ERR_CANCEL;
+    use std::time::{Duration, Instant};
+
+    let mut conn = establish_conn();
+    let mut encoder = Encoder::new();
+    let mut events = Vec::new();
+    let mut buf = Vec::new();
+
+    for (sid, path) in [(1, "/slow-pre"), (3, "/slow-stream"), (5, "/fast")] {
+        let hdr = encode_hpack(
+            &mut encoder,
+            &[(":method", "GET"), (":path", path), (":scheme", "https")],
+        );
+        push_frame(
+            &mut buf,
+            FRAME_HEADERS,
+            FLAG_END_HEADERS | FLAG_END_STREAM,
+            sid,
+            &hdr,
+        );
+    }
+    conn.feed(&mut buf, &mut events).unwrap();
+    assert_eq!(events.len(), 3);
+    events.clear();
+
+    conn.mark_stream_in_flight(1);
+    conn.mark_stream_in_flight(3);
+    conn.mark_stream_in_flight(5);
+
+    // Stream 3 starts streaming headers + chunk 1
+    let ctrl3 = Arc::new(StreamControl::new());
+    conn.send_response(3, 200, &[], b"part1", false, Some(Arc::clone(&ctrl3)));
+    let _ = take_frames(&mut conn);
+
+    // Finish stream 5 cleanly before timeout
+    conn.send_response(5, 200, &[], b"done5", true, None);
+    assert!(conn.mark_stream_done(5));
+    let _ = take_frames(&mut conn);
+
+    // Timeout streams 1 (pre-header -> 504) and 3 (mid-stream -> RST_STREAM(CANCEL))
+    let out = conn.sweep_timeouts(
+        Instant::now() + Duration::from_millis(500),
+        5_000,
+        5_000,
+        200,
+    );
+    assert_eq!(out.request_timeouts, 2);
+    assert_eq!(conn.in_flight_count(), 0);
+    assert!(ctrl3.is_closed());
+
+    let frames = take_frames(&mut conn);
+    let mut dec = Decoder::new();
+    let h504 = frames
+        .iter()
+        .find(|f| f.stream_id == 1 && f.ftype == FRAME_HEADERS)
+        .expect("expected 504 on stream 1");
+    assert!(dec
+        .decode(&h504.payload)
+        .unwrap()
+        .contains(&(b":status".to_vec(), b"504".to_vec())));
+
+    assert!(frames.iter().any(|f| {
+        f.stream_id == 3
+            && f.ftype == FRAME_RST_STREAM
+            && u32::from_be_bytes([f.payload[0], f.payload[1], f.payload[2], f.payload[3]])
+                == ERR_CANCEL
+    }));
+
+    // Late Ruby responses on timed-out streams 1 & 3 are dropped cleanly without panics or extra frames
+    let late_ctrl = Arc::new(StreamControl::new());
+    conn.send_response(1, 200, &[], b"late1", true, Some(Arc::clone(&late_ctrl)));
+    assert!(late_ctrl.is_closed());
+    conn.send_data(3, b"late3", true);
+    assert!(!conn.has_outbound());
+    assert!(!conn.mark_stream_done(1));
+    assert!(!conn.mark_stream_done(3));
+}
