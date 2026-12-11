@@ -334,6 +334,7 @@ module Ferrox
       header_timeout: 5.0,
       keepalive_timeout: 30.0,
       request_timeout: 30.0,
+      shutdown_timeout: nil,
       worker_timeout: nil,
       max_worker_rss: nil,
       queue_depth: 1024,
@@ -369,7 +370,8 @@ module Ferrox
                 :fiber_scheduler, :pidfile, :unix, :tls_cert, :tls_key, :tls_ca, :tls_verify_client,
                 :child_pids, :control_bind, :control_port, :preload_app, :directory, :phased_restarts,
                 :worker_timeout, :max_worker_rss, :watchdog_kills, :rss_rotations,
-                :inherited_listeners, :restart_command, :restart_file, :file_restarts
+                :inherited_listeners, :restart_command, :restart_file, :file_restarts,
+                :shutdown_timeout
 
     def initialize(
       app = nil,
@@ -391,6 +393,7 @@ module Ferrox
       header_timeout: UNSET,
       keepalive_timeout: UNSET,
       request_timeout: UNSET,
+      shutdown_timeout: UNSET,
       worker_timeout: UNSET,
       max_worker_rss: UNSET,
       queue_depth: UNSET,
@@ -488,6 +491,12 @@ module Ferrox
       @header_timeout = resolve.call(header_timeout, :header_timeout)
       @keepalive_timeout = resolve.call(keepalive_timeout, :keepalive_timeout)
       @request_timeout = resolve.call(request_timeout, :request_timeout)
+      raw_st = resolve.call(shutdown_timeout, :shutdown_timeout)
+      @shutdown_timeout = if raw_st.nil?
+        @request_timeout.positive? ? @request_timeout : 30.0
+      else
+        Ferrox::Configuration.validate_non_negative_float("shutdown_timeout", raw_st)
+      end
       raw_wt = resolve.call(worker_timeout, :worker_timeout)
       @worker_timeout = raw_wt.nil? ? nil : Ferrox::Configuration.validate_positive_float("worker_timeout", raw_wt)
       raw_rss = resolve.call(max_worker_rss, :max_worker_rss)
@@ -562,6 +571,7 @@ module Ferrox
         header_timeout: @header_timeout,
         keepalive_timeout: @keepalive_timeout,
         request_timeout: @request_timeout,
+        shutdown_timeout: @shutdown_timeout,
         queue_depth: @queue_depth,
         unix: @unix,
         tls_cert: @tls_cert,
@@ -735,7 +745,7 @@ module Ferrox
       end
     end
 
-    def scale_processes(new_n, grace_timeout: 5.0)
+    def scale_processes(new_n, grace_timeout: nil)
       raise ArgumentError, "scale_processes requires multiprocess mode (processes > 1)" unless @multiprocess
 
       target = Integer(new_n)
@@ -743,16 +753,18 @@ module Ferrox
         raise ArgumentError, "processes must be between 1 and #{@max_processes} (got #{target})"
       end
 
+      effective_grace = grace_timeout.nil? ? (@shutdown_timeout + 2.0) : Float(grace_timeout)
       @phased_restart_mutex.synchronize do
         return false if @stopping || @master_listener_fd.nil?
 
-        apply_process_scale_locked(target, grace_timeout: grace_timeout)
+        apply_process_scale_locked(target, grace_timeout: effective_grace)
       end
     end
 
-    def add_process(grace_timeout: 5.0)
+    def add_process(grace_timeout: nil)
       raise ArgumentError, "scale_processes requires multiprocess mode (processes > 1)" unless @multiprocess
 
+      effective_grace = grace_timeout.nil? ? (@shutdown_timeout + 2.0) : Float(grace_timeout)
       @phased_restart_mutex.synchronize do
         return false if @stopping || @master_listener_fd.nil?
 
@@ -761,20 +773,21 @@ module Ferrox
           raise ArgumentError, "processes must be between 1 and #{@max_processes} (got #{target})"
         end
 
-        apply_process_scale_locked(target, grace_timeout: grace_timeout)
+        apply_process_scale_locked(target, grace_timeout: effective_grace)
       end
     end
 
-    def remove_process(grace_timeout: 5.0)
+    def remove_process(grace_timeout: nil)
       raise ArgumentError, "scale_processes requires multiprocess mode (processes > 1)" unless @multiprocess
 
+      effective_grace = grace_timeout.nil? ? (@shutdown_timeout + 2.0) : Float(grace_timeout)
       @phased_restart_mutex.synchronize do
         return false if @stopping || @master_listener_fd.nil?
 
         target = @processes - 1
         raise ArgumentError, "processes must be between 1 and #{@max_processes} (got #{target})" if target < 1
 
-        apply_process_scale_locked(target, grace_timeout: grace_timeout)
+        apply_process_scale_locked(target, grace_timeout: effective_grace)
       end
     end
 
@@ -969,11 +982,12 @@ module Ferrox
       remove_pidfile!
     end
 
-    def phased_restart(grace_timeout: 5.0)
+    def phased_restart(grace_timeout: nil)
       unless @multiprocess
         raise ArgumentError, "phased_restart requires multiprocess mode (processes > 1)"
       end
 
+      effective_grace = grace_timeout.nil? ? (@shutdown_timeout + 2.0) : Float(grace_timeout)
       completed = false
       after_hook = nil
       @phased_restart_mutex.synchronize do
@@ -1017,7 +1031,7 @@ module Ferrox
             end
 
             if old_pid
-              drain_or_kill_pid(old_pid, grace_timeout) do
+              drain_or_kill_pid(old_pid, effective_grace) do
                 @workers_mutex.synchronize { @draining_pids[old_pid]&.[](:done) }
               end
               @workers_mutex.synchronize { @draining_pids.delete(old_pid) }
@@ -2379,7 +2393,8 @@ module Ferrox
       end
     end
 
-    def rss_rotate_child(idx, expected_pid, grace_timeout: 5.0)
+    def rss_rotate_child(idx, expected_pid, grace_timeout: nil)
+      effective_grace = grace_timeout.nil? ? (@shutdown_timeout + 2.0) : Float(grace_timeout)
       @phased_restart_mutex.synchronize do
         return if @stopping || @master_listener_fd.nil?
 
@@ -2415,7 +2430,7 @@ module Ferrox
           Native.control_update_master(@control_id, true, false, @respawns, live)
         end
 
-        drain_or_kill_pid(expected_pid, grace_timeout) do
+        drain_or_kill_pid(expected_pid, effective_grace) do
           @workers_mutex.synchronize { @draining_pids[expected_pid]&.[](:done) }
         end
         @workers_mutex.synchronize { @draining_pids.delete(expected_pid) }
@@ -2433,7 +2448,7 @@ module Ferrox
         nil
       end
 
-      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @shutdown_timeout + 2.0
       alive = pids.dup
       until alive.empty? || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
         alive.reject! do |pid|

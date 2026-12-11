@@ -283,7 +283,10 @@ impl ShardRunner {
             let shutdown = self.server.shards_shutdown.load(Ordering::Acquire);
             if shutdown {
                 if self.shutdown_deadline.is_none() {
-                    self.shutdown_deadline = Some(Instant::now() + Duration::from_secs(2));
+                    self.shutdown_deadline = Some(
+                        Instant::now()
+                            + Duration::from_millis(self.server.limits.shutdown_timeout_ms),
+                    );
                 }
                 self.accept_new_conns();
                 self.drain_ready();

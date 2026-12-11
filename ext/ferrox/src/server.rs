@@ -29,6 +29,7 @@ pub struct ServerLimits {
     pub header_timeout_ms: u64,
     pub keepalive_timeout_ms: u64,
     pub request_timeout_ms: u64,
+    pub shutdown_timeout_ms: u64,
     pub queue_depth: usize,
 }
 
@@ -1021,15 +1022,27 @@ pub fn inspect_listener_fd(ruby: &Ruby, _fd: i32) -> Result<RHash, Error> {
 
 fn parse_server_limits(ruby: &Ruby, options: Value) -> Result<ServerLimits, Error> {
     if options.is_nil() {
-        return Ok(ServerLimits::default());
+        return Ok(ServerLimits {
+            shutdown_timeout_ms: 30_000,
+            ..ServerLimits::default()
+        });
     }
     let h = RHash::from_value(options)
         .ok_or_else(|| Error::new(ruby.exception_type_error(), "options must be a Hash"))?;
+    let request_timeout_ms = parse_timeout_ms(ruby, h, "request_timeout")?;
+    let shutdown_timeout_ms = if hash_opt(ruby, h, "shutdown_timeout").is_some() {
+        parse_timeout_ms(ruby, h, "shutdown_timeout")?
+    } else if request_timeout_ms > 0 {
+        request_timeout_ms
+    } else {
+        30_000
+    };
     Ok(ServerLimits {
         max_connections: parse_usize_opt(ruby, h, "max_connections")?,
         header_timeout_ms: parse_timeout_ms(ruby, h, "header_timeout")?,
         keepalive_timeout_ms: parse_timeout_ms(ruby, h, "keepalive_timeout")?,
-        request_timeout_ms: parse_timeout_ms(ruby, h, "request_timeout")?,
+        request_timeout_ms,
+        shutdown_timeout_ms,
         queue_depth: parse_usize_opt(ruby, h, "queue_depth")?,
     })
 }

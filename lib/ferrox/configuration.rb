@@ -291,6 +291,12 @@ module Ferrox
       @options[:request_timeout] = self.class.validate_non_negative_float("request_timeout", val)
     end
 
+    def shutdown_timeout(val = UNSET)
+      return @options[:shutdown_timeout] if val.equal?(UNSET)
+
+      @options[:shutdown_timeout] = val.nil? ? nil : self.class.validate_non_negative_float("shutdown_timeout", val)
+    end
+
     def worker_timeout(val = UNSET)
       return @options[:worker_timeout] if val.equal?(UNSET)
 
