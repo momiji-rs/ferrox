@@ -44,5 +44,14 @@ jobs:
         env:
           COVERAGE: "1"
         run: bundle exec rake test
-      - name: Verify gem packaging
+      - name: Verify source gem packaging
         run: gem build ferrox.gemspec && rm -f ferrox-*.gem
+      - name: Build and smoke-test host precompiled native gem
+        env:
+          RB_SYS_CARGO_PROFILE: release
+        run: |
+          bundle exec rake native gem
+          NATIVE_GEM=$(ruby -e 'puts Dir["pkg/*.gem"].find { |f| !File.basename(f).match?(/\Aferrox-\d+\.\d+\.\d+\.gem\z/) }')
+          test -n "$NATIVE_GEM"
+          bundle exec ruby script/verify_native_gem.rb --install-smoke "$NATIVE_GEM"
+          rm -rf pkg

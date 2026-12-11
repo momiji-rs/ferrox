@@ -7,7 +7,7 @@ Gem::Specification.new do |spec|
   spec.email = ["deduce@gmail.com"]
   spec.homepage = "https://github.com/momiji-rs/ferrox"
   spec.summary = "Thread-per-core Ractor-native Rack 3 server backed by Rust mio and a per-Ractor Fiber Scheduler"
-  spec.description = "Ferrox is a Ruby 4.0+ Ractor-native Rack 3 web server powered by Rust (mio + httparse + rustls + mimalloc), featuring a built-in per-Ractor Fiber Scheduler, incremental chunked response streaming, Unix domain sockets, native TLS termination, bounded queue/timeout hardening, CLI/Configuration DSL, Rackup handler, and a zero-Ruby pre-Rack CORS engine."
+  spec.description = "Ferrox is a Ruby 4.0+ Ractor-native Rack 3 HTTP/1.1 & HTTP/2 (h2/h2c ALPN) web server powered by Rust (mio + httparse + fluke-hpack + rustls + mimalloc), featuring a built-in per-Ractor Fiber Scheduler, incremental chunked response streaming, zero-copy sendfile, full/partial rack.hijack & WebSockets, Unix domain sockets, native TLS termination, bounded queue/timeout hardening, CLI/Configuration DSL, Rackup handler, and a zero-Ruby pre-Rack CORS engine."
   spec.license = "MIT"
   spec.required_ruby_version = ">= 4.0"
 

@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Precompiled native gem packaging for Ruby 4.0+ across `x86_64-linux`, `aarch64-linux`, `x86_64-linux-musl`, `aarch64-linux-musl`, `arm64-darwin`, and `x86_64-darwin` via `RbSys::ExtensionTask` + `oxidize-rb/actions/cross-gem@v1` (`.github/workflows/release.yml`), versioned fat-binary loader fallback in `lib/ferrox.rb`, release debuginfo stripping in `Cargo.toml`, `script/verify_native_gem.rb` isolated install & HTTP smoke verifier, `test/packaging_test.rb`, and CI host native gem smoke testing.
 - HTTP/2 (`h2` over TLS ALPN `["h2", "http/1.1"]` and `h2c` cleartext prior-knowledge) support via pure-Rust RFC 9113 sans-I/O state machine (`crates/ferrox-core/src/h2.rs`) and `fluke-hpack` header compression, including concurrent multiplexed request streams, `WINDOW_UPDATE` flow control, streaming bodies, `to_path` response fallback, `SETTINGS` / `PING` / `RST_STREAM` / `GOAWAY` handling, `in_flight_requests` tracking, and `Rack::Lint` compliance across `:ractor` and `:threaded` modes.
 - Fix a race condition in `test/sendfile_and_hijack_test.rb` where hijacked echo assertions could inspect buffered socket data before the echoed bytes arrived.
 - Zero-copy `to_path` static file serving via kernel `sendfile(2)` on macOS/Linux TCP sockets (`Ferrox::Native::Worker#respond_file`, `ReadyResponse::file`) with non-blocking chunked fallback over TLS and Unix domain sockets, plus `206` / `Content-Range` fallback and `body.close` lifecycle handling.

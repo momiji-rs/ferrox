@@ -1,12 +1,32 @@
 # frozen_string_literal: true
 
 require "rake/testtask"
+require "rubygems/package_task"
 require "rb_sys/extensiontask"
+
+PLATFORMS = %w[
+  x86_64-linux
+  aarch64-linux
+  x86_64-linux-musl
+  aarch64-linux-musl
+  arm64-darwin
+  x86_64-darwin
+].freeze
 
 gemspec = Gem::Specification.load("ferrox.gemspec")
 
+Gem::PackageTask.new(gemspec) do |pkg|
+  pkg.need_zip = false
+  pkg.need_tar = false
+end
+
 RbSys::ExtensionTask.new("ferrox", gemspec) do |ext|
   ext.lib_dir = "lib/ferrox"
+  ext.cross_compile = true
+  ext.cross_platform = PLATFORMS
+  ext.cross_compiling do |spec|
+    spec.files.reject! { |f| f.start_with?("ext/", "crates/") }
+  end
 end
 
 Rake::TestTask.new(:test) do |t|

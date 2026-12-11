@@ -1,0 +1,154 @@
+name: Release Native Gems
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish built gems to GitHub Release and RubyGems"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build-source-gem:
+    name: Build source gem (ruby)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+      - name: Build source gem
+        run: |
+          mkdir -p pkg
+          gem build ferrox.gemspec
+          mv ferrox-*.gem pkg/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gem-ruby
+          path: pkg/ferrox-*.gem
+
+  build-native-gems:
+    name: Build native gem (${{ matrix.platform }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - x86_64-linux
+          - aarch64-linux
+          - x86_64-linux-musl
+          - aarch64-linux-musl
+          - arm64-darwin
+          - x86_64-darwin
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+      - name: Cross-compile native gem
+        id: cross
+        uses: oxidize-rb/actions/cross-gem@v1
+        with:
+          platform: ${{ matrix.platform }}
+          ruby-versions: "4.0"
+          cache-version: v1
+      - name: Verify built native gem contents
+        run: ruby script/verify_native_gem.rb "${{ steps.cross.outputs.gem-path }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gem-${{ matrix.platform }}
+          path: pkg/ferrox-*-${{ matrix.platform }}.gem
+
+  smoke-test-native-gems:
+    name: Smoke-test ${{ matrix.name }}
+    needs: build-native-gems
+    runs-on: ${{ matrix.runs-on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64-linux (ubuntu-latest)
+            runs-on: ubuntu-latest
+            platform: x86_64-linux
+            alpine: false
+          - name: x86_64-linux-musl (ruby:4.0-alpine)
+            runs-on: ubuntu-latest
+            platform: x86_64-linux-musl
+            alpine: true
+          - name: arm64-darwin (macos-latest)
+            runs-on: macos-latest
+            platform: arm64-darwin
+            alpine: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        if: ${{ !matrix.alpine }}
+        with:
+          ruby-version: "4.0"
+      - uses: actions/download-artifact@v8
+        with:
+          name: gem-${{ matrix.platform }}
+          path: pkg
+      - name: Install runtime dependency and smoke-test host native gem
+        if: ${{ !matrix.alpine }}
+        run: |
+          gem install rack --no-document
+          NATIVE_GEM=$(find pkg -maxdepth 1 -name "ferrox-*-${{ matrix.platform }}.gem" | head -n 1)
+          test -n "$NATIVE_GEM"
+          ruby script/verify_native_gem.rb --install-smoke "$NATIVE_GEM"
+      - name: Smoke-test musl native gem in ruby:4.0-alpine
+        if: ${{ matrix.alpine }}
+        run: |
+          NATIVE_GEM=$(find pkg -maxdepth 1 -name "ferrox-*-${{ matrix.platform }}.gem" | head -n 1)
+          test -n "$NATIVE_GEM"
+          docker run --rm -v "$PWD:/work" -w /work ruby:4.0-alpine \
+            sh -ec 'gem install rack --no-document && ruby script/verify_native_gem.rb --install-smoke "$1"' sh "$NATIVE_GEM"
+
+  publish:
+    name: Publish gems
+    needs: [build-source-gem, smoke-test-native-gems]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: gem-*
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256 checksums
+        run: |
+          (cd dist && sha256sum *.gem > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+      - name: Upload gems to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/*.gem dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/*.gem dist/SHA256SUMS.txt --generate-notes
+          fi
+      - name: Push gems to RubyGems
+        env:
+          GEM_HOST_API_KEY: ${{ secrets.RUBYGEMS_API_KEY }}
+        run: |
+          if [ -n "${GEM_HOST_API_KEY:-}" ]; then
+            for f in dist/*.gem; do
+              gem push "$f"
+            done
+          else
+            echo "RUBYGEMS_API_KEY secret not set; skipping gem push"
+          fi

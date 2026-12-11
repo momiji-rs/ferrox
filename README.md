@@ -9,7 +9,7 @@ Ractor-native Rack 3 HTTP/1.1 & HTTP/2 server for Ruby 4.0+ backed by Rust (`mio
 [![Rust](https://img.shields.io/badge/rust-stable-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Rack 3](https://img.shields.io/badge/rack-3.0%2B%20Lint%20passing-brightgreen)](test/rack_lint_test.rb)
 [![Rust Coverage](https://img.shields.io/badge/rust%20cov-90.1%25-brightgreen)](#testing--coverage)
-[![Ruby Coverage](https://img.shields.io/badge/ruby%20cov-91.6%25-brightgreen)](#testing--coverage)
+[![Ruby Coverage](https://img.shields.io/badge/ruby%20cov-91.3%25-brightgreen)](#testing--coverage)
 [![License: MIT](https://img.shields.io/github/license/momiji-rs/ferrox?color=blue)](LICENSE.txt)
 
 ---
@@ -102,8 +102,8 @@ Measured on Apple Silicon (12-core macOS), Ruby `4.0.10 +YJIT`, `wrk -t8 -c64 -d
 ## Requirements & Installation
 
 - **Ruby `>= 4.0`** (recommended with `--yjit`)
-- **Rust toolchain** (`cargo` / `rustc` stable)
 - **Rack `>= 3.0`**
+- **Precompiled native gems** (no Rust toolchain required): published for `x86_64-linux`, `aarch64-linux`, `x86_64-linux-musl` (Alpine), `aarch64-linux-musl`, `arm64-darwin`, and `x86_64-darwin`. Installing from the source fallback gem (`ruby` platform) requires the **Rust stable toolchain** (`cargo` / `rustc`).
 
 Add `ferrox` to your `Gemfile`:
 
@@ -115,6 +115,12 @@ Or install directly:
 
 ```sh
 gem install ferrox
+```
+
+When developing locally and running the comparison benchmarks in `bench/vs_kino.rb`, install the optional benchmark servers with:
+
+```sh
+bundle install --with benchmark
 ```
 
 ---
@@ -252,16 +258,13 @@ COVERAGE=1 bundle exec ruby --yjit -Ilib:test -rtest_helper -e 'Dir["test/*_test
 
 Verified baseline coverage:
 - **`ferrox-core` (Rust)**: **90.07% line coverage** (1,760 / 1,954), **96.77% function coverage** (120 / 124), **90.50% region coverage** across 67 tests (including `proptest` property tests).
-- **`lib/ferrox` (Ruby)**: **91.6% line coverage** (722 / 788) across 100 test runs and 1,936 assertions (`Rack::Lint`, HTTP/2 `h2` & `h2c` ALPN, streaming chunked responses, zero-copy `to_path` `sendfile`, full/partial `rack.hijack` & WebSockets, Unix domain sockets, native `rustls` TLS, production hardening/timeouts, CLI/Configuration/Rackup, raw TCP pipelining, HTTP smuggling defense, Fiber Scheduler, CacheStore, and graceful shutdown).
+- **`lib/ferrox` (Ruby)**: **91.3% line coverage** (721 / 790) across 103 test runs and 1,956 assertions (`Rack::Lint`, HTTP/2 `h2` & `h2c` ALPN, streaming chunked responses, zero-copy `to_path` `sendfile`, full/partial `rack.hijack` & WebSockets, Unix domain sockets, native `rustls` TLS, production hardening/timeouts, CLI/Configuration/Rackup, raw TCP pipelining, HTTP smuggling defense, Fiber Scheduler, CacheStore, graceful shutdown, and native gem packaging).
 
 ---
 
 ## Project Status & Roadmap
 
-> Ferrox (`0.1.0` + `main` HTTP/2) is ready for early production adopters with full Rack 3 streaming, HTTP/2 (`h2` + `h2c` + ALPN), zero-copy `sendfile`, full/partial `rack.hijack` & WebSockets, native `rustls` TLS, Unix domain sockets, bounded queue/timeout hardening, CLI/Rackup integration, and CI coverage across Linux & macOS.
-
-Planned upcoming milestones:
-- Precompiled native gem packages
+> Ferrox (`0.1.0` + `main` HTTP/2 & native packaging) includes full Rack 3 HTTP/1.1 & HTTP/2 (`h2` + `h2c` + ALPN), streaming responses, zero-copy `sendfile`, full/partial `rack.hijack` & WebSockets, native `rustls` TLS, Unix domain sockets, bounded queue/timeout hardening, CLI/Rackup integration, CI across Linux & macOS, and precompiled native gem packaging (`release.yml`) across 6 Linux (glibc/musl) and macOS architectures.
 
 ---
 

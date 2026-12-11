@@ -1,6 +1,11 @@
 # frozen_string_literal: true
 
-require "ferrox/ferrox"
+begin
+  RUBY_VERSION =~ /(\d+\.\d+)/
+  require "ferrox/#{Regexp.last_match(1)}/ferrox"
+rescue LoadError
+  require "ferrox/ferrox"
+end
 require_relative "ferrox/scheduler"
 require_relative "ferrox/cache"
 require_relative "ferrox/cache_store"

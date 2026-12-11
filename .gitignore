@@ -5,6 +5,8 @@
 /lib/ferrox/*.bundle
 /lib/ferrox/*.so
 /lib/ferrox/*.dll
+/lib/ferrox/*/*.bundle
+/lib/ferrox/*/*.so
 /Gemfile.lock
 /examples/rails-hello/Gemfile.lock
 /examples/rails-hello/storage/*.sqlite3
