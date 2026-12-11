@@ -1,9 +1,173 @@
 use crate::cors::PendingCors;
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+pub const STREAM_HIGH_WATER: usize = 512 * 1024;
+pub const STREAM_LOW_WATER: usize = 256 * 1024;
+pub const STREAM_CHUNK_SIZE: usize = 256 * 1024;
+
+struct StreamWaitState {
+    wake_fd: i32,
+    interrupted: bool,
+}
+
+/// Coordinates per-stream close notification and high/low-water backpressure across threads and Fibers.
+pub struct StreamControl {
+    closed: AtomicBool,
+    queued_bytes: AtomicUsize,
+    wait_state: Mutex<StreamWaitState>,
+    wait_cv: Condvar,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamWaitResult {
+    Writable,
+    Closed,
+    Interrupted,
+}
+
+impl Default for StreamControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamControl {
+    pub fn new() -> Self {
+        Self {
+            closed: AtomicBool::new(false),
+            queued_bytes: AtomicUsize::new(0),
+            wait_state: Mutex::new(StreamWaitState {
+                wake_fd: -1,
+                interrupted: false,
+            }),
+            wait_cv: Condvar::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[inline]
+    fn write_wake_byte(fd: i32) {
+        if fd >= 0 {
+            let byte = 1u8;
+            unsafe {
+                let _ = libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1);
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    #[inline]
+    fn write_wake_byte(_fd: i32) {}
+
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn queued_bytes(&self) -> usize {
+        self.queued_bytes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn add_queued(&self, n: usize) {
+        if n > 0 {
+            self.queued_bytes.fetch_add(n, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub fn on_bytes_flushed(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let mut cur = self.queued_bytes.load(Ordering::Acquire);
+        let next = loop {
+            let candidate = cur.saturating_sub(n);
+            match self.queued_bytes.compare_exchange_weak(
+                cur,
+                candidate,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break candidate,
+                Err(actual) => cur = actual,
+            }
+        };
+        if next <= STREAM_LOW_WATER {
+            let st = self.wait_state.lock();
+            if st.wake_fd >= 0 {
+                Self::write_wake_byte(st.wake_fd);
+            }
+            self.wait_cv.notify_all();
+        }
+    }
+
+    #[inline]
+    pub fn mark_closed(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            let st = self.wait_state.lock();
+            if st.wake_fd >= 0 {
+                Self::write_wake_byte(st.wake_fd);
+            }
+            self.wait_cv.notify_all();
+        }
+    }
+
+    #[inline]
+    pub fn notify_interrupt(&self) {
+        let mut st = self.wait_state.lock();
+        st.interrupted = true;
+        if st.wake_fd >= 0 {
+            Self::write_wake_byte(st.wake_fd);
+        }
+        self.wait_cv.notify_all();
+    }
+
+    pub fn arm_wake_fd(&self, fd: i32) {
+        #[cfg(unix)]
+        if fd >= 0 {
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 && (flags & libc::O_NONBLOCK) == 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+        }
+        let mut st = self.wait_state.lock();
+        st.wake_fd = fd;
+        if self.is_closed() || self.queued_bytes.load(Ordering::Acquire) <= STREAM_LOW_WATER {
+            Self::write_wake_byte(fd);
+        }
+    }
+
+    pub fn disarm_wake_fd(&self) {
+        let mut st = self.wait_state.lock();
+        st.wake_fd = -1;
+    }
+
+    pub fn wait_until_writable(&self, shutdown: &AtomicBool) -> StreamWaitResult {
+        let mut st = self.wait_state.lock();
+        st.interrupted = false;
+        loop {
+            if self.is_closed() || shutdown.load(Ordering::Acquire) {
+                return StreamWaitResult::Closed;
+            }
+            if self.queued_bytes.load(Ordering::Acquire) <= STREAM_LOW_WATER {
+                return StreamWaitResult::Writable;
+            }
+            if st.interrupted {
+                st.interrupted = false;
+                return StreamWaitResult::Interrupted;
+            }
+            self.wait_cv.wait(&mut st);
+        }
+    }
+}
 
 const MAX_POOLED_BUFFERS: usize = 256;
 const MAX_RETAINED_CAP: usize = 64 * 1024;
@@ -142,7 +306,7 @@ pub struct ReadyResponse {
     pub keep_alive: bool,
     pub is_final: bool,
     pub abort: bool,
-    pub stream_closed: Option<Arc<AtomicBool>>,
+    pub stream_ctrl: Option<Arc<StreamControl>>,
     pub buf: Vec<u8>,
     pub file: Option<(std::fs::File, u64)>,
     pub h2_stream_id: u32,
@@ -158,7 +322,7 @@ impl ReadyResponse {
             keep_alive,
             is_final: true,
             abort: false,
-            stream_closed: None,
+            stream_ctrl: None,
             buf,
             file: None,
             h2_stream_id: 0,
@@ -181,7 +345,7 @@ impl ReadyResponse {
             keep_alive,
             is_final: true,
             abort: false,
-            stream_closed: None,
+            stream_ctrl: None,
             buf,
             file: Some((file, len)),
             h2_stream_id: 0,

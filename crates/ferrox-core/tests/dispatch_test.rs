@@ -1,6 +1,6 @@
 use ferrox_core::dispatch::{
     pack_req_id, unpack_req_id, BufferPool, Dispatcher, MethodKind, ParsedHeaders, ParsedRequest,
-    Span, INLINE_HEADERS,
+    Span, StreamControl, INLINE_HEADERS, STREAM_LOW_WATER,
 };
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -351,4 +351,39 @@ fn retire_worker_wakes_targeted_worker_while_siblings_keep_draining() {
     shutdown.store(true, Ordering::Release);
     disp.wake_all();
     w0.join().unwrap();
+}
+
+#[test]
+fn stream_control_tracks_watermarks_wake_fd_and_close() {
+    use ferrox_core::dispatch::StreamWaitResult;
+    use std::sync::atomic::AtomicBool;
+
+    let ctrl = Arc::new(StreamControl::new());
+    let shutdown = AtomicBool::new(false);
+    assert!(!ctrl.is_closed());
+    assert_eq!(ctrl.queued_bytes(), 0);
+
+    ctrl.add_queued(STREAM_LOW_WATER + 100);
+    assert_eq!(ctrl.queued_bytes(), STREAM_LOW_WATER + 100);
+
+    let ctrl2 = Arc::clone(&ctrl);
+    let sleeper = thread::spawn(move || ctrl2.wait_until_writable(&shutdown));
+    thread::sleep(Duration::from_millis(20));
+
+    // Flushing 50 bytes stays above STREAM_LOW_WATER, does not wake yet
+    ctrl.on_bytes_flushed(50);
+    assert_eq!(ctrl.queued_bytes(), STREAM_LOW_WATER + 50);
+
+    // Flushing 50 more reaches STREAM_LOW_WATER and wakes sleeper
+    ctrl.on_bytes_flushed(50);
+    assert_eq!(ctrl.queued_bytes(), STREAM_LOW_WATER);
+    assert_eq!(sleeper.join().unwrap(), StreamWaitResult::Writable);
+
+    // Close wakes with StreamWaitResult::Closed
+    ctrl.mark_closed();
+    assert!(ctrl.is_closed());
+    assert_eq!(
+        ctrl.wait_until_writable(&AtomicBool::new(false)),
+        StreamWaitResult::Closed
+    );
 }

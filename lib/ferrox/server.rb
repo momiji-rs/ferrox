@@ -244,11 +244,15 @@ module Ferrox
   end
 
   class ResponseStream
+    STREAM_PIECE_BYTES = 262_144
+
     def initialize(worker, cid)
       @worker = worker
       @cid = cid
       @closed = false
       @read_closed = false
+      @bp_r = nil
+      @bp_w = nil
     end
 
     def read(length = nil, outbuf = nil)
@@ -263,7 +267,11 @@ module Ferrox
       str = data.is_a?(String) ? data : data.to_s
       return 0 if str.empty?
 
-      raise IOError, "broken pipe" unless @worker.stream_write(@cid, str)
+      if Fiber.scheduler
+        write_with_scheduler(str)
+      else
+        raise IOError, "broken pipe" unless @worker.stream_write(@cid, str)
+      end
 
       str.bytesize
     end
@@ -300,6 +308,7 @@ module Ferrox
       return nil if @closed
 
       @closed = true
+      cleanup_backpressure_pipe!
       @worker.stream_finish(@cid, true)
       nil
     end
@@ -313,8 +322,57 @@ module Ferrox
       return nil if @closed
 
       @closed = true
+      cleanup_backpressure_pipe!
       @worker.stream_finish(@cid, false)
       nil
+    end
+
+    private
+
+    def write_with_scheduler(str)
+      total = str.bytesize
+      if total <= STREAM_PIECE_BYTES
+        write_piece_with_scheduler(str)
+        return
+      end
+
+      off = 0
+      while off < total
+        piece = str.byteslice(off, STREAM_PIECE_BYTES)
+        write_piece_with_scheduler(piece)
+        off += piece.bytesize
+      end
+    end
+
+    def write_piece_with_scheduler(piece)
+      loop do
+        rc = @worker.stream_write_nonblock(@cid, piece)
+        return if rc == 1
+        raise IOError, "broken pipe" if rc == -1
+
+        @bp_r, @bp_w = IO.pipe unless @bp_r
+        drain_backpressure_pipe!
+        raise IOError, "broken pipe" unless @worker.stream_arm_wake(@cid, @bp_w.fileno)
+
+        @bp_r.wait_readable
+        @worker.stream_disarm_wake(@cid)
+      end
+    end
+
+    def drain_backpressure_pipe!
+      loop do
+        @bp_r.read_nonblock(64)
+      rescue IO::WaitReadable, EOFError
+        break
+      end
+    end
+
+    def cleanup_backpressure_pipe!
+      @worker.stream_disarm_wake(@cid)
+      @bp_r&.close rescue nil
+      @bp_w&.close rescue nil
+      @bp_r = nil
+      @bp_w = nil
     end
   end
 

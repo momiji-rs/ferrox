@@ -2,7 +2,7 @@ use crate::server::ServerState;
 use crate::transport::ConnStream;
 use ferrox_core::body::{BodyBuffer, FinishedBody, BODY_SPILL_THRESHOLD};
 use ferrox_core::date::current_http_date;
-use ferrox_core::dispatch::{pack_req_id, ParsedRequest, ReadyResponse};
+use ferrox_core::dispatch::{pack_req_id, ParsedRequest, ReadyResponse, StreamControl};
 use ferrox_core::h2::{
     h2_request_to_parsed, H2Conn, H2Event, CLIENT_PREFACE, ERR_INTERNAL_ERROR, ERR_NO_ERROR,
 };
@@ -201,8 +201,9 @@ struct Conn {
     active_body: Option<ActiveBody>,
     pending_read: bool,
     stream_done: bool,
-    stream_closed: Option<Arc<AtomicBool>>,
+    stream_ctrl: Option<Arc<StreamControl>>,
     h2: Option<Box<H2Conn>>,
+    h2_write_credits: Vec<(Arc<StreamControl>, usize)>,
 }
 
 impl Conn {
@@ -234,8 +235,9 @@ impl Conn {
             active_body: None,
             pending_read: false,
             stream_done: false,
-            stream_closed: None,
+            stream_ctrl: None,
             h2: None,
+            h2_write_credits: Vec::new(),
         }
     }
 }
@@ -601,12 +603,15 @@ impl ShardRunner {
                         let is_abort = resp.abort;
                         let is_final = resp.is_final;
                         let h2_head = resp.h2_head;
-                        let stream_closed = resp.stream_closed;
+                        let stream_ctrl = resp.stream_ctrl;
                         let finished_in_flight =
                             if let Some(conn) = self.conns[resp.conn_id].as_mut() {
                                 conn.state_since = Instant::now();
                                 if let Some(ref mut h2) = conn.h2 {
                                     if is_abort {
+                                        if let Some(ctrl) = stream_ctrl {
+                                            ctrl.mark_closed();
+                                        }
                                         h2.send_rst_stream(sid, ERR_INTERNAL_ERROR);
                                         h2.mark_stream_done(sid)
                                     } else if let Some(head) = h2_head {
@@ -616,7 +621,7 @@ impl ShardRunner {
                                             &head.headers,
                                             &resp_buf,
                                             is_final,
-                                            stream_closed,
+                                            stream_ctrl,
                                         );
                                         if is_final {
                                             h2.mark_stream_done(sid)
@@ -632,9 +637,15 @@ impl ShardRunner {
                                         }
                                     }
                                 } else {
+                                    if let Some(ctrl) = stream_ctrl {
+                                        ctrl.mark_closed();
+                                    }
                                     false
                                 }
                             } else {
+                                if let Some(ctrl) = stream_ctrl {
+                                    ctrl.mark_closed();
+                                }
                                 false
                             };
                         if finished_in_flight {
@@ -685,7 +696,7 @@ impl ShardRunner {
                             conn.state_since = Instant::now();
                             conn.stream_done = false;
                             conn.keep_alive = resp.keep_alive;
-                            conn.stream_closed = resp.stream_closed;
+                            conn.stream_ctrl = resp.stream_ctrl;
                             conn.write_pos = 0;
                             if resp_buf.is_empty() {
                                 (conn.write_buf.take(), Some(resp_buf))
@@ -732,6 +743,9 @@ impl ShardRunner {
                         self.flush_streaming_conn(resp.conn_id);
                     }
                     _ => {
+                        if let Some(ctrl) = resp.stream_ctrl {
+                            ctrl.mark_closed();
+                        }
                         self.put_buf(resp.buf);
                     }
                 }
@@ -823,8 +837,11 @@ impl ShardRunner {
                         .in_flight_requests
                         .fetch_sub(1, Ordering::Relaxed);
                 }
-                if let Some(flag) = conn.stream_closed.take() {
-                    flag.store(true, Ordering::Release);
+                if let Some(ctrl) = conn.stream_ctrl.take() {
+                    ctrl.mark_closed();
+                }
+                for (ctrl, _) in conn.h2_write_credits.drain(..) {
+                    ctrl.mark_closed();
                 }
                 conn.send_file = None;
                 conn.active_body = None;
@@ -935,7 +952,13 @@ impl ShardRunner {
             if conn.state != ConnState::Streaming {
                 return;
             }
-            match flush_conn_write(conn) {
+            let (write_res, written) = flush_conn_write(conn);
+            if written > 0 {
+                if let Some(ref ctrl) = conn.stream_ctrl {
+                    ctrl.on_bytes_flushed(written);
+                }
+            }
+            match write_res {
                 Ok(true) => {
                     let recycled = conn.write_buf.take();
                     conn.write_pos = 0;
@@ -975,7 +998,7 @@ impl ShardRunner {
                         conn.reading_body = false;
                         conn.sent_100_continue = false;
                         conn.stream_done = false;
-                        conn.stream_closed = None;
+                        conn.stream_ctrl = None;
                         if !conn.keep_alive || self.server.shards_shutdown.load(Ordering::Relaxed) {
                             self.close_conn(conn_id);
                             return;
@@ -1033,7 +1056,7 @@ impl ShardRunner {
         };
         if conn.state == ConnState::Reading {
             if conn.write_buf.is_some() || conn.stream.wants_write() {
-                match flush_conn_write(conn) {
+                match flush_conn_write(conn).0 {
                     Ok(true) => {
                         let recycled = conn.write_buf.take();
                         conn.write_pos = 0;
@@ -1055,7 +1078,7 @@ impl ShardRunner {
         if conn.state != ConnState::Writing {
             return;
         }
-        match flush_conn_write(conn) {
+        match flush_conn_write(conn).0 {
             Ok(true) => {
                 let recycled = conn.write_buf.take();
                 conn.write_pos = 0;
@@ -1110,7 +1133,7 @@ impl ShardRunner {
         let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) else {
             return;
         };
-        match flush_conn_write(conn) {
+        match flush_conn_write(conn).0 {
             Ok(true) => {
                 if !conn.keep_alive || self.server.shards_shutdown.load(Ordering::Relaxed) {
                     self.close_conn(conn_id);
@@ -1152,7 +1175,7 @@ impl ShardRunner {
             conn.write_buf = Some(wb);
             conn.write_pos = 0;
             conn.keep_alive = false;
-            let _ = flush_conn_write(conn);
+            let _ = flush_conn_write(conn).0;
         } else {
             self.put_buf(wb);
         }
@@ -1172,7 +1195,7 @@ impl ShardRunner {
         conn.keep_alive = false;
         let prev_wb = conn.write_buf.replace(wb);
         conn.write_pos = 0;
-        match flush_conn_write(conn) {
+        match flush_conn_write(conn).0 {
             Ok(true) => {
                 let done_wb = conn.write_buf.take();
                 conn.write_pos = 0;
@@ -1630,7 +1653,7 @@ impl ShardRunner {
                         .stats
                         .requests_total
                         .fetch_add(1, Ordering::Relaxed);
-                    match flush_conn_write(conn) {
+                    match flush_conn_write(conn).0 {
                         Ok(true) => {
                             let recycled = conn.write_buf.take();
                             conn.write_pos = 0;
@@ -1789,7 +1812,7 @@ impl ShardRunner {
                         let conn = self.conns[conn_id].as_mut().unwrap();
                         conn.write_buf = Some(wb);
                         conn.write_pos = 0;
-                        match flush_conn_write(conn) {
+                        match flush_conn_write(conn).0 {
                             Ok(true) => {
                                 if let Some(done_wb) = conn.write_buf.take() {
                                     conn.write_pos = 0;
@@ -1987,22 +2010,29 @@ impl ShardRunner {
                 .conns
                 .get(conn_id)
                 .and_then(|c| c.as_ref())
-                .and_then(|c| c.h2.as_ref())
-                .is_some_and(|h| h.has_outbound());
+                .is_some_and(|c| {
+                    c.write_buf.is_none()
+                        && c.write_queue.is_empty()
+                        && c.h2.as_ref().is_some_and(|h| h.has_outbound())
+                });
             if need_buf {
                 let mut buf = self.take_buf();
                 buf.clear();
                 let conn = self.conns[conn_id].as_mut().unwrap();
-                if let Some(ref mut h2) = conn.h2 {
-                    h2.take_outbound_into(&mut buf);
-                }
+                let credits = if let Some(ref mut h2) = conn.h2 {
+                    h2.take_outbound_with_credits(&mut buf)
+                } else {
+                    Vec::new()
+                };
                 if buf.is_empty() {
+                    for (ctrl, n) in credits {
+                        ctrl.on_bytes_flushed(n);
+                    }
                     self.put_buf(buf);
-                } else if conn.write_buf.is_none() {
+                } else {
                     conn.write_buf = Some(buf);
                     conn.write_pos = 0;
-                } else {
-                    conn.write_queue.push_back(buf);
+                    conn.h2_write_credits.extend(credits);
                 }
             }
 
@@ -2012,10 +2042,13 @@ impl ShardRunner {
             if conn.state != ConnState::H2 {
                 return;
             }
-            match flush_conn_write(conn) {
+            match flush_conn_write(conn).0 {
                 Ok(true) => {
                     let recycled = conn.write_buf.take();
                     conn.write_pos = 0;
+                    for (ctrl, n) in conn.h2_write_credits.drain(..) {
+                        ctrl.on_bytes_flushed(n);
+                    }
                     let next = conn.write_queue.pop_front();
                     if let Some(nb) = next {
                         conn.write_buf = Some(nb);
@@ -2028,6 +2061,9 @@ impl ShardRunner {
                         self.put_buf(wb);
                     }
                     let conn = self.conns[conn_id].as_mut().unwrap();
+                    if let Some(ref mut h2) = conn.h2 {
+                        h2.pump_outbound();
+                    }
                     if conn.h2.as_ref().is_some_and(|h| h.has_outbound()) {
                         continue;
                     }
@@ -2067,15 +2103,19 @@ impl ShardRunner {
 }
 
 #[inline]
-fn flush_conn_write(conn: &mut Conn) -> Result<bool, ()> {
+fn flush_conn_write(conn: &mut Conn) -> (Result<bool, ()>, usize) {
+    let mut written = 0usize;
     if let Some(ref buf) = conn.write_buf {
         while conn.write_pos < buf.len() {
             match conn.stream.write_plain(&buf[conn.write_pos..]) {
-                Ok(0) => return Err(()),
-                Ok(n) => conn.write_pos += n,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+                Ok(0) => return (Err(()), written),
+                Ok(n) => {
+                    conn.write_pos += n;
+                    written += n;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return (Ok(false), written),
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => return Err(()),
+                Err(_) => return (Err(()), written),
             }
         }
     }
@@ -2085,12 +2125,12 @@ fn flush_conn_write(conn: &mut Conn) -> Result<bool, ()> {
             .sendfile_chunk(&pf.file, &mut pf.offset, &mut pf.remaining)
         {
             Ok(true) => conn.send_file = None,
-            Ok(false) => return Ok(false),
-            Err(_) => return Err(()),
+            Ok(false) => return (Ok(false), written),
+            Err(_) => return (Err(()), written),
         }
     }
     match conn.stream.flush_tls() {
-        Ok(done) => Ok(done),
-        Err(_) => Err(()),
+        Ok(done) => (Ok(done), written),
+        Err(_) => (Err(()), written),
     }
 }

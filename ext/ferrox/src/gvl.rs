@@ -1,4 +1,4 @@
-use ferrox_core::dispatch::Dispatcher;
+use ferrox_core::dispatch::{Dispatcher, StreamControl};
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -61,6 +61,41 @@ where
             (&mut slot as *mut (Option<F>, Option<std::thread::Result<R>>)).cast::<c_void>(),
             None,
             std::ptr::null_mut(),
+        );
+    }
+    match slot.1.expect("nogvl closure did not run") {
+        Ok(val) => val,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+struct StreamUbfCtx {
+    ctrl: *const StreamControl,
+}
+
+unsafe extern "C" fn stream_ubf(arg: *mut c_void) {
+    if !arg.is_null() {
+        let ctx = unsafe { &*(arg as *const StreamUbfCtx) };
+        let ctrl = unsafe { &*ctx.ctrl };
+        ctrl.notify_interrupt();
+    }
+}
+
+/// Releases the per-Ractor GVL while waiting for streaming backpressure to drain.
+pub fn without_gvl_stream<F, R>(ctrl: &StreamControl, f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    let mut slot: (Option<F>, Option<std::thread::Result<R>>) = (Some(f), None);
+    let mut ctx = StreamUbfCtx {
+        ctrl: ctrl as *const StreamControl,
+    };
+    unsafe {
+        rb_sys::rb_thread_call_without_gvl(
+            Some(trampoline::<F, R>),
+            (&mut slot as *mut (Option<F>, Option<std::thread::Result<R>>)).cast::<c_void>(),
+            Some(stream_ubf),
+            (&mut ctx as *mut StreamUbfCtx).cast::<c_void>(),
         );
     }
     match slot.1.expect("nogvl closure did not run") {

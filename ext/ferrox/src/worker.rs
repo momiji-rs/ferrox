@@ -1,11 +1,12 @@
 use crate::env_strings;
-use crate::gvl::{thread_schedule, without_gvl, without_gvl_worker};
+use crate::gvl::{thread_schedule, without_gvl, without_gvl_stream, without_gvl_worker};
 use crate::io_shard::HijackRequest;
 use crate::server::{get_server, ServerState};
 use ferrox_core::cors::PendingCors;
 use ferrox_core::date::current_http_date;
 use ferrox_core::dispatch::{
-    unpack_req_id, H2Head, HeaderKeyKind, MethodKind, ParsedRequest, ReadyResponse,
+    unpack_req_id, H2Head, HeaderKeyKind, MethodKind, ParsedRequest, ReadyResponse, StreamControl,
+    StreamWaitResult, STREAM_CHUNK_SIZE, STREAM_HIGH_WATER,
 };
 use ferrox_core::h2::is_hop_by_hop_lower;
 use ferrox_core::http::{write_chunk_frame, write_merged_vary, write_status_line, FINAL_CHUNK};
@@ -14,7 +15,7 @@ use magnus::{
     prelude::*, DataTypeFunctions, Error, RArray, RHash, RString, Ruby, TypedData, Value,
 };
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,7 +30,7 @@ struct RequestMeta {
     is_head: bool,
     chunked: bool,
     early_hints_sent: bool,
-    stream_closed: Option<Arc<AtomicBool>>,
+    stream_ctrl: Option<Arc<StreamControl>>,
     pending_cors: Option<PendingCors>,
 }
 
@@ -200,7 +201,7 @@ impl NativeWorker {
                     keep_alive: false,
                     is_final: true,
                     abort: true,
-                    stream_closed: None,
+                    stream_ctrl: meta.stream_ctrl,
                     buf: Vec::new(),
                     file: None,
                     h2_stream_id: meta.h2_stream_id,
@@ -283,7 +284,7 @@ impl NativeWorker {
             is_head: req.is_head,
             chunked: false,
             early_hints_sent: false,
-            stream_closed: None,
+            stream_ctrl: None,
             pending_cors: req.pending_cors.take(),
         };
 
@@ -395,7 +396,7 @@ impl NativeWorker {
                     keep_alive: true,
                     is_final: true,
                     abort: false,
-                    stream_closed: None,
+                    stream_ctrl: None,
                     buf: write_buf,
                     file: None,
                     h2_stream_id: meta.h2_stream_id,
@@ -531,7 +532,7 @@ impl NativeWorker {
                 is_head: m.is_head,
                 chunked: false,
                 early_hints_sent: m.early_hints_sent,
-                stream_closed: None,
+                stream_ctrl: None,
                 pending_cors: m.pending_cors.clone(),
             };
             let buf = inner.take_buf(&rb_self.server);
@@ -547,7 +548,7 @@ impl NativeWorker {
                     return Err(e);
                 }
             };
-            let closed_flag = Arc::new(AtomicBool::new(false));
+            let stream_ctrl = Arc::new(StreamControl::new());
             {
                 let mut inner = rb_self.inner.lock();
                 if let Some((_, m)) = inner
@@ -557,7 +558,7 @@ impl NativeWorker {
                 {
                     m.chunked = false;
                     m.keep_alive = true;
-                    m.stream_closed = Some(Arc::clone(&closed_flag));
+                    m.stream_ctrl = Some(Arc::clone(&stream_ctrl));
                 } else {
                     inner.put_buf(&rb_self.server, write_buf);
                     return Ok(false);
@@ -571,7 +572,7 @@ impl NativeWorker {
                     keep_alive: true,
                     is_final: false,
                     abort: false,
-                    stream_closed: Some(closed_flag),
+                    stream_ctrl: Some(stream_ctrl),
                     buf: write_buf,
                     file: None,
                     h2_stream_id: meta_snapshot.h2_stream_id,
@@ -601,7 +602,7 @@ impl NativeWorker {
         }
         write_buf.extend_from_slice(b"\r\n");
 
-        let closed_flag = Arc::new(AtomicBool::new(false));
+        let stream_ctrl = Arc::new(StreamControl::new());
         {
             let mut inner = rb_self.inner.lock();
             if let Some((_, m)) = inner
@@ -611,7 +612,7 @@ impl NativeWorker {
             {
                 m.chunked = chunked;
                 m.keep_alive = effective_keep_alive;
-                m.stream_closed = Some(Arc::clone(&closed_flag));
+                m.stream_ctrl = Some(Arc::clone(&stream_ctrl));
             } else {
                 inner.put_buf(&rb_self.server, write_buf);
                 return Ok(false);
@@ -620,13 +621,14 @@ impl NativeWorker {
 
         let (shard_id, gen, conn_id) = unpack_req_id(meta_snapshot.req_id);
         if let Some(shard) = rb_self.server.io_shards.get(shard_id) {
+            stream_ctrl.add_queued(write_buf.len());
             shard.push_response(ReadyResponse {
                 conn_id,
                 gen,
                 keep_alive: effective_keep_alive,
                 is_final: false,
                 abort: false,
-                stream_closed: Some(closed_flag),
+                stream_ctrl: Some(stream_ctrl),
                 buf: write_buf,
                 file: None,
                 h2_stream_id: 0,
@@ -640,26 +642,120 @@ impl NativeWorker {
     }
 
     pub fn stream_write(rb_self: &Self, req_id: u64, chunk: RString) -> Result<bool, Error> {
-        let (wire_req_id, h2_stream_id, keep_alive, write_buf) = {
-            let mut inner = rb_self.inner.lock();
+        let (wire_req_id, h2_stream_id, keep_alive, chunked, ctrl) = {
+            let inner = rb_self.inner.lock();
             let Some((_, meta)) = inner.in_flight_meta.iter().find(|(id, _)| *id == req_id) else {
                 return Ok(false);
             };
-            if meta
-                .stream_closed
-                .as_ref()
-                .is_some_and(|f| f.load(Ordering::Acquire))
-            {
+            let Some(ref ctrl) = meta.stream_ctrl else {
                 return Ok(false);
+            };
+            if ctrl.is_closed() {
+                return Ok(false);
+            }
+            (
+                meta.req_id,
+                meta.h2_stream_id,
+                meta.keep_alive,
+                meta.h2_stream_id == 0 && meta.chunked,
+                Arc::clone(ctrl),
+            )
+        };
+
+        let (shard_id, gen, conn_id) = unpack_req_id(wire_req_id);
+        let Some(shard) = rb_self.server.io_shards.get(shard_id) else {
+            return Ok(false);
+        };
+
+        let mut offset = 0usize;
+        loop {
+            let total_len = unsafe { chunk.as_slice() }.len();
+            if offset >= total_len {
+                return Ok(true);
+            }
+
+            while ctrl.queued_bytes() >= STREAM_HIGH_WATER {
+                if ctrl.is_closed() || rb_self.server.shutdown.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                let res = without_gvl_stream(&ctrl, || {
+                    ctrl.wait_until_writable(&rb_self.server.shutdown)
+                });
+                match res {
+                    StreamWaitResult::Writable => break,
+                    StreamWaitResult::Closed => return Ok(false),
+                    StreamWaitResult::Interrupted => {
+                        thread_schedule();
+                    }
+                }
+            }
+            if ctrl.is_closed() || rb_self.server.shutdown.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+
+            let write_buf = {
+                let slice = unsafe { chunk.as_slice() };
+                if offset >= slice.len() {
+                    return Ok(true);
+                }
+                let end = (offset + STREAM_CHUNK_SIZE).min(slice.len());
+                let piece = &slice[offset..end];
+                offset = end;
+                let mut inner = rb_self.inner.lock();
+                let mut buf = inner.take_buf(&rb_self.server);
+                buf.clear();
+                if chunked {
+                    write_chunk_frame(piece, &mut buf);
+                } else {
+                    buf.extend_from_slice(piece);
+                }
+                buf
+            };
+
+            ctrl.add_queued(write_buf.len());
+            shard.push_response(ReadyResponse {
+                conn_id,
+                gen,
+                keep_alive,
+                is_final: false,
+                abort: false,
+                stream_ctrl: None,
+                buf: write_buf,
+                file: None,
+                h2_stream_id,
+                h2_head: None,
+            });
+        }
+    }
+
+    pub fn stream_write_nonblock(
+        rb_self: &Self,
+        req_id: u64,
+        chunk: RString,
+    ) -> Result<i32, Error> {
+        let (wire_req_id, h2_stream_id, keep_alive, write_buf, ctrl) = {
+            let mut inner = rb_self.inner.lock();
+            let Some((_, meta)) = inner.in_flight_meta.iter().find(|(id, _)| *id == req_id) else {
+                return Ok(-1);
+            };
+            let Some(ref ctrl) = meta.stream_ctrl else {
+                return Ok(-1);
+            };
+            if ctrl.is_closed() || rb_self.server.shutdown.load(Ordering::Acquire) {
+                return Ok(-1);
+            }
+            let slice = unsafe { chunk.as_slice() };
+            if slice.is_empty() {
+                return Ok(1);
+            }
+            if ctrl.queued_bytes() >= STREAM_HIGH_WATER {
+                return Ok(0);
             }
             let chunked = meta.h2_stream_id == 0 && meta.chunked;
             let keep_alive = meta.keep_alive;
             let wire_req_id = meta.req_id;
             let h2_stream_id = meta.h2_stream_id;
-            let slice = unsafe { chunk.as_slice() };
-            if slice.is_empty() {
-                return Ok(true);
-            }
+            let ctrl_arc = Arc::clone(ctrl);
             let mut buf = inner.take_buf(&rb_self.server);
             buf.clear();
             if chunked {
@@ -667,28 +763,62 @@ impl NativeWorker {
             } else {
                 buf.extend_from_slice(slice);
             }
-            (wire_req_id, h2_stream_id, keep_alive, buf)
+            (wire_req_id, h2_stream_id, keep_alive, buf, ctrl_arc)
         };
 
         let (shard_id, gen, conn_id) = unpack_req_id(wire_req_id);
         if let Some(shard) = rb_self.server.io_shards.get(shard_id) {
+            ctrl.add_queued(write_buf.len());
             shard.push_response(ReadyResponse {
                 conn_id,
                 gen,
                 keep_alive,
                 is_final: false,
                 abort: false,
-                stream_closed: None,
+                stream_ctrl: None,
                 buf: write_buf,
                 file: None,
                 h2_stream_id,
                 h2_head: None,
             });
-            Ok(true)
+            Ok(1)
         } else {
             rb_self.inner.lock().put_buf(&rb_self.server, write_buf);
-            Ok(false)
+            Ok(-1)
         }
+    }
+
+    pub fn stream_arm_wake(rb_self: &Self, req_id: u64, fd: i32) -> Result<bool, Error> {
+        let ctrl = {
+            let inner = rb_self.inner.lock();
+            let Some((_, meta)) = inner.in_flight_meta.iter().find(|(id, _)| *id == req_id) else {
+                return Ok(false);
+            };
+            meta.stream_ctrl.as_ref().map(Arc::clone)
+        };
+        let Some(ctrl) = ctrl else {
+            return Ok(false);
+        };
+        if ctrl.is_closed() {
+            return Ok(false);
+        }
+        ctrl.arm_wake_fd(fd);
+        Ok(true)
+    }
+
+    pub fn stream_disarm_wake(rb_self: &Self, req_id: u64) -> Result<(), Error> {
+        let ctrl = {
+            let inner = rb_self.inner.lock();
+            inner
+                .in_flight_meta
+                .iter()
+                .find(|(id, _)| *id == req_id)
+                .and_then(|(_, meta)| meta.stream_ctrl.as_ref().map(Arc::clone))
+        };
+        if let Some(ctrl) = ctrl {
+            ctrl.disarm_wake_fd();
+        }
+        Ok(())
     }
 
     pub fn stream_finish(rb_self: &Self, req_id: u64, clean: bool) -> Result<(), Error> {
@@ -709,6 +839,9 @@ impl NativeWorker {
             }
             (meta, buf)
         };
+        if let Some(ref ctrl) = meta.stream_ctrl {
+            ctrl.disarm_wake_fd();
+        }
         rb_self.mark_req_finished();
 
         let (shard_id, gen, conn_id) = unpack_req_id(meta.req_id);
@@ -719,7 +852,7 @@ impl NativeWorker {
                 keep_alive: meta.keep_alive,
                 is_final: true,
                 abort: !clean,
-                stream_closed: None,
+                stream_ctrl: None,
                 buf: write_buf,
                 file: None,
                 h2_stream_id: meta.h2_stream_id,
@@ -942,7 +1075,7 @@ impl NativeWorker {
                 return Ok(false);
             };
             let m = &inner.in_flight_meta[idx].1;
-            if m.stream_closed.is_some() || (m.h2_stream_id == 0 && !m.http11) {
+            if m.stream_ctrl.is_some() || (m.h2_stream_id == 0 && !m.http11) {
                 return Ok(false);
             }
             let snapshot = RequestMeta {
@@ -953,7 +1086,7 @@ impl NativeWorker {
                 is_head: m.is_head,
                 chunked: m.chunked,
                 early_hints_sent: true,
-                stream_closed: None,
+                stream_ctrl: None,
                 pending_cors: None,
             };
             let buf = inner.take_buf(&rb_self.server);
@@ -990,7 +1123,7 @@ impl NativeWorker {
                     keep_alive: true,
                     is_final: false,
                     abort: false,
-                    stream_closed: None,
+                    stream_ctrl: None,
                     buf: write_buf,
                     file: None,
                     h2_stream_id: meta_snapshot.h2_stream_id,
@@ -1043,7 +1176,7 @@ impl NativeWorker {
                 keep_alive: meta_snapshot.keep_alive,
                 is_final: false,
                 abort: false,
-                stream_closed: None,
+                stream_ctrl: None,
                 buf: write_buf,
                 file: None,
                 h2_stream_id: 0,

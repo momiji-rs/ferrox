@@ -144,7 +144,7 @@ fn ready_response_single_sets_expected_fields() {
         assert_eq!(resp.keep_alive, keep_alive);
         assert!(resp.is_final);
         assert!(!resp.abort);
-        assert!(resp.stream_closed.is_none());
+        assert!(resp.stream_ctrl.is_none());
         assert_eq!(resp.buf, buf);
     }
 }

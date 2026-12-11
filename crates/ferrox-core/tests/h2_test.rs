@@ -1,5 +1,5 @@
 use ferrox_core::cors::{CorsEngine, CorsRuleConfig};
-use ferrox_core::dispatch::{HeaderKeyKind, MethodKind, ParsedHeaders};
+use ferrox_core::dispatch::{HeaderKeyKind, MethodKind, ParsedHeaders, StreamControl};
 use ferrox_core::h2::{
     h2_request_to_parsed, H2Conn, H2Event, H2Request, CLIENT_PREFACE, ERR_PROTOCOL_ERROR, FLAG_ACK,
     FLAG_END_HEADERS, FLAG_END_STREAM, FRAME_CONTINUATION, FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS,
@@ -7,7 +7,6 @@ use ferrox_core::h2::{
 };
 use fluke_hpack::{Decoder, Encoder};
 use proptest::prelude::*;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -602,16 +601,16 @@ fn rst_stream_and_goaway() {
     conn.mark_stream_in_flight(1);
     assert_eq!(conn.in_flight_count(), 1);
 
-    let stream_closed = Arc::new(AtomicBool::new(false));
-    conn.send_response(1, 200, &[], b"chunk1", false, Some(stream_closed.clone()));
+    let stream_ctrl = Arc::new(StreamControl::new());
+    conn.send_response(1, 200, &[], b"chunk1", false, Some(stream_ctrl.clone()));
     let _ = take_frames(&mut conn);
-    assert!(!stream_closed.load(Ordering::Acquire));
+    assert!(!stream_ctrl.is_closed());
 
     // Client sends RST_STREAM on stream 1
     push_frame(&mut buf, FRAME_RST_STREAM, 0, 1, &0u32.to_be_bytes());
     conn.feed(&mut buf, &mut events).unwrap();
 
-    assert!(stream_closed.load(Ordering::Acquire));
+    assert!(stream_ctrl.is_closed());
     assert_eq!(conn.in_flight_count(), 0);
     assert_eq!(events.len(), 1);
     assert!(matches!(events[0], H2Event::StreamReset(1)));
@@ -996,4 +995,38 @@ fn h2_large_body_spills_to_tempfile_and_oversized_data_returns_413() {
         .expect("expected 413 HEADERS");
     let decoded = dec.decode(&hdr_frame.payload).unwrap();
     assert!(decoded.contains(&(b":status".to_vec(), b"413".to_vec())));
+}
+
+#[test]
+fn h2_streaming_outbound_credits_respect_window_and_cap() {
+    let mut conn = establish_conn();
+    let mut encoder = Encoder::new();
+    let mut events = Vec::new();
+    let mut buf = Vec::new();
+
+    let hdrs = encode_hpack(
+        &mut encoder,
+        &[(":method", "GET"), (":path", "/bp"), (":scheme", "https")],
+    );
+    push_frame(
+        &mut buf,
+        FRAME_HEADERS,
+        FLAG_END_HEADERS | FLAG_END_STREAM,
+        1,
+        &hdrs,
+    );
+    conn.feed(&mut buf, &mut events).unwrap();
+    let _ = take_frames(&mut conn);
+
+    let ctrl = Arc::new(StreamControl::new());
+    let payload = vec![b's'; 40_000];
+    ctrl.add_queued(payload.len());
+    conn.send_response(1, 200, &[], &payload, false, Some(Arc::clone(&ctrl)));
+
+    let mut out = Vec::new();
+    let credits = conn.take_outbound_with_credits(&mut out);
+    assert_eq!(credits.len(), 1);
+    assert_eq!(credits[0].1, 40_000);
+    ctrl.on_bytes_flushed(credits[0].1);
+    assert_eq!(ctrl.queued_bytes(), 0);
 }

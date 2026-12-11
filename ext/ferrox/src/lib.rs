@@ -226,6 +226,18 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
         method!(worker::NativeWorker::stream_write, 2),
     )?;
     worker_class.define_method(
+        "stream_write_nonblock",
+        method!(worker::NativeWorker::stream_write_nonblock, 2),
+    )?;
+    worker_class.define_method(
+        "stream_arm_wake",
+        method!(worker::NativeWorker::stream_arm_wake, 2),
+    )?;
+    worker_class.define_method(
+        "stream_disarm_wake",
+        method!(worker::NativeWorker::stream_disarm_wake, 1),
+    )?;
+    worker_class.define_method(
         "stream_finish",
         method!(worker::NativeWorker::stream_finish, 2),
     )?;

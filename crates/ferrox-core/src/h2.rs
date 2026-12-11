@@ -1,12 +1,11 @@
 use crate::body::{BodyBuffer, FinishedBody};
 use crate::cors::CorsEngine;
 use crate::dispatch::{
-    HeaderKeyKind, MethodKind, ParsedHeaders, ParsedRequest, Span, INLINE_HEADERS,
+    HeaderKeyKind, MethodKind, ParsedHeaders, ParsedRequest, Span, StreamControl, INLINE_HEADERS,
 };
 use crate::http::{classify_header, MAX_HEADER_BYTES};
 use fluke_hpack::{Decoder, Encoder};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub const CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -40,6 +39,7 @@ const LOCAL_INITIAL_WINDOW: u32 = 262_144;
 const LOCAL_MAX_FRAME_SIZE: usize = 16_384;
 const MAX_CONCURRENT_STREAMS: u32 = 128;
 const WINDOW_REPLENISH_THRESHOLD: u32 = 32_768;
+const MAX_H2_OUTBOUND_BYTES: usize = 128 * 1024;
 
 #[derive(Debug)]
 pub struct H2Request {
@@ -77,7 +77,7 @@ struct H2Stream {
     pending_send: VecDeque<u8>,
     send_end_stream: bool,
     end_stream_sent: bool,
-    stream_closed: Option<Arc<AtomicBool>>,
+    stream_ctrl: Option<Arc<StreamControl>>,
 }
 
 pub struct H2Conn {
@@ -93,6 +93,7 @@ pub struct H2Conn {
     continuing: Option<ContinuingHeaders>,
     streams: BTreeMap<u32, H2Stream>,
     outbound: Vec<u8>,
+    outbound_credits: Vec<(Arc<StreamControl>, usize)>,
     closed: bool,
     goaway_sent: bool,
 }
@@ -122,6 +123,7 @@ impl H2Conn {
             continuing: None,
             streams: BTreeMap::new(),
             outbound: Vec::with_capacity(256),
+            outbound_credits: Vec::new(),
             closed: false,
             goaway_sent: false,
         };
@@ -153,13 +155,33 @@ impl H2Conn {
     }
 
     #[inline]
+    pub fn has_pending_data(&self) -> bool {
+        self.streams.values().any(|s| !s.pending_send.is_empty())
+    }
+
+    #[inline]
+    pub fn pump_outbound(&mut self) {
+        self.flush_all_pending_data();
+    }
+
+    #[inline]
     pub fn take_outbound_into(&mut self, dst: &mut Vec<u8>) -> bool {
+        let prev_len = dst.len();
+        let _ = self.take_outbound_with_credits(dst);
+        dst.len() > prev_len
+    }
+
+    #[inline]
+    pub fn take_outbound_with_credits(
+        &mut self,
+        dst: &mut Vec<u8>,
+    ) -> Vec<(Arc<StreamControl>, usize)> {
         if self.outbound.is_empty() {
-            return false;
+            return std::mem::take(&mut self.outbound_credits);
         }
         dst.extend_from_slice(&self.outbound);
         self.outbound.clear();
-        true
+        std::mem::take(&mut self.outbound_credits)
     }
 
     #[inline]
@@ -189,8 +211,8 @@ impl H2Conn {
 
     pub fn signal_all_closed(&mut self) {
         for st in self.streams.values_mut() {
-            if let Some(flag) = st.stream_closed.take() {
-                flag.store(true, Ordering::Release);
+            if let Some(ctrl) = st.stream_ctrl.take() {
+                ctrl.mark_closed();
             }
             st.in_flight = false;
         }
@@ -231,8 +253,8 @@ impl H2Conn {
 
     pub fn send_rst_stream(&mut self, stream_id: u32, error_code: u32) {
         if let Some(st) = self.streams.get_mut(&stream_id) {
-            if let Some(flag) = st.stream_closed.take() {
-                flag.store(true, Ordering::Release);
+            if let Some(ctrl) = st.stream_ctrl.take() {
+                ctrl.mark_closed();
             }
             st.pending_send.clear();
             st.send_end_stream = true;
@@ -281,12 +303,12 @@ impl H2Conn {
         headers: &[(String, String)],
         body: &[u8],
         end_stream: bool,
-        stream_closed: Option<Arc<AtomicBool>>,
+        stream_ctrl: Option<Arc<StreamControl>>,
     ) {
         let Some(st) = self.streams.get_mut(&stream_id) else {
             return;
         };
-        st.stream_closed = stream_closed;
+        st.stream_ctrl = stream_ctrl;
 
         let mut status_buf = itoa::Buffer::new();
         let status_str = status_buf.format(status);
@@ -368,8 +390,14 @@ impl H2Conn {
             let Some(st) = self.streams.get_mut(&sid) else {
                 continue;
             };
-            while !st.pending_send.is_empty() {
-                let avail = self.conn_send_window.min(st.send_window).min(max_frame);
+            while !st.pending_send.is_empty() && self.outbound.len() < MAX_H2_OUTBOUND_BYTES {
+                let outbound_budget =
+                    MAX_H2_OUTBOUND_BYTES.saturating_sub(self.outbound.len()) as i64;
+                let avail = self
+                    .conn_send_window
+                    .min(st.send_window)
+                    .min(max_frame)
+                    .min(outbound_budget);
                 if avail <= 0 {
                     break;
                 }
@@ -395,6 +423,17 @@ impl H2Conn {
                 ];
                 self.outbound.extend_from_slice(&header);
                 self.outbound.extend_from_slice(&chunk);
+                if let Some(ref ctrl) = st.stream_ctrl {
+                    if let Some(last) = self.outbound_credits.last_mut() {
+                        if Arc::ptr_eq(&last.0, ctrl) {
+                            last.1 += take;
+                        } else {
+                            self.outbound_credits.push((Arc::clone(ctrl), take));
+                        }
+                    } else {
+                        self.outbound_credits.push((Arc::clone(ctrl), take));
+                    }
+                }
                 if finish_here {
                     st.end_stream_sent = true;
                 }
@@ -771,7 +810,7 @@ impl H2Conn {
                     pending_send: VecDeque::new(),
                     send_end_stream: false,
                     end_stream_sent: false,
-                    stream_closed: None,
+                    stream_ctrl: None,
                 },
             );
             events.push(H2Event::Request(req));
@@ -797,7 +836,7 @@ impl H2Conn {
                     pending_send: VecDeque::new(),
                     send_end_stream: false,
                     end_stream_sent: false,
-                    stream_closed: None,
+                    stream_ctrl: None,
                 },
             );
             if oversized {
@@ -934,8 +973,8 @@ impl H2Conn {
             return Err(ERR_FRAME_SIZE_ERROR);
         }
         if let Some(mut st) = self.streams.remove(&stream_id) {
-            if let Some(flag) = st.stream_closed.take() {
-                flag.store(true, Ordering::Release);
+            if let Some(ctrl) = st.stream_ctrl.take() {
+                ctrl.mark_closed();
             }
             if st.in_flight {
                 events.push(H2Event::StreamReset(stream_id));
