@@ -2,11 +2,15 @@
 
 Ractor-native Rack 3 HTTP/1.1 server for Ruby 4.0+ backed by Rust (`mio` + `httparse` + `mimalloc`), featuring a built-in per-Ractor Fiber Scheduler, zero-Ruby pre-Rack CORS engine, and native Ractor-shareable in-memory cache.
 
-[![RubyGems Version](https://img.shields.io/gem/v/ferrox.svg)](https://rubygems.org/gems/ferrox)
+[![RubyGems Version](https://img.shields.io/gem/v/ferrox?logo=rubygems&color=e9573f)](https://rubygems.org/gems/ferrox)
+[![RubyGems Downloads](https://img.shields.io/gem/dt/ferrox?logo=rubygems&color=blue)](https://rubygems.org/gems/ferrox)
 [![CI](https://github.com/momiji-rs/ferrox/actions/workflows/ci.yml/badge.svg)](https://github.com/momiji-rs/ferrox/actions/workflows/ci.yml)
-[![Ruby](https://img.shields.io/badge/ruby-%3E%3D%204.0-CC342D.svg)](https://www.ruby-lang.org/)
-[![Rust](https://img.shields.io/badge/rust-stable-000000.svg)](https://www.rust-lang.org/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE.txt)
+[![Ruby](https://img.shields.io/badge/ruby-%3E%3D%204.0-CC342D?logo=ruby&logoColor=white)](https://www.ruby-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-stable-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Rack 3](https://img.shields.io/badge/rack-3.0%2B%20Lint%20passing-brightgreen)](test/rack_lint_test.rb)
+[![Rust Coverage](https://img.shields.io/badge/rust%20cov-96.5%25-brightgreen)](#testing--coverage)
+[![Ruby Coverage](https://img.shields.io/badge/ruby%20cov-94.4%25-brightgreen)](#testing--coverage)
+[![License: MIT](https://img.shields.io/github/license/momiji-rs/ferrox?color=blue)](LICENSE.txt)
 
 ---
 
