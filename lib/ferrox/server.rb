@@ -310,11 +310,14 @@ module Ferrox
       pidfile: nil,
       control_bind: nil,
       control_token: nil,
+      lowlevel_error_handler: nil,
       on_error: nil,
       after_boot: nil,
       after_worker_boot: nil,
+      before_worker_shutdown: nil,
       after_request_complete: nil,
       before_shutdown: nil,
+      after_stopped: nil,
       on_worker_exit: nil,
       log_requests: false,
       unix: nil,
@@ -344,11 +347,14 @@ module Ferrox
       pidfile: UNSET,
       control_bind: UNSET,
       control_token: UNSET,
+      lowlevel_error_handler: UNSET,
       on_error: UNSET,
       after_boot: UNSET,
       after_worker_boot: UNSET,
+      before_worker_shutdown: UNSET,
       after_request_complete: UNSET,
       before_shutdown: UNSET,
+      after_stopped: UNSET,
       on_worker_exit: UNSET,
       log_requests: UNSET,
       unix: UNSET,
@@ -398,18 +404,28 @@ module Ferrox
       @pidfile = resolve.call(pidfile, :pidfile)
       @control_bind = resolve.call(control_bind, :control_bind)
       @control_token = resolve.call(control_token, :control_token)
-      @on_error = resolve.call(on_error, :on_error)
-      @after_boot = resolve.call(after_boot, :after_boot)
-      @after_worker_boot = resolve.call(after_worker_boot, :after_worker_boot)
-      @after_request_complete = resolve.call(after_request_complete, :after_request_complete)
-      @before_shutdown = resolve.call(before_shutdown, :before_shutdown)
-      @on_worker_exit = resolve.call(on_worker_exit, :on_worker_exit)
-
-      if @mode == :ractor
-        @on_error = Ractor.make_shareable(@on_error) if @on_error
-        @after_worker_boot = Ractor.make_shareable(@after_worker_boot) if @after_worker_boot
-        @after_request_complete = Ractor.make_shareable(@after_request_complete) if @after_request_complete
+      @lowlevel_error_handler = resolve.call(lowlevel_error_handler, :lowlevel_error_handler)
+      if @lowlevel_error_handler
+        unless @lowlevel_error_handler.respond_to?(:call)
+          raise ArgumentError, "lowlevel_error_handler must respond to #call"
+        end
+        @lowlevel_error_handler = Ractor.make_shareable(@lowlevel_error_handler) if @mode == :ractor
       end
+
+      @on_error = normalize_hooks(resolve.call(on_error, :on_error), shareable: @mode == :ractor)
+      @after_boot = normalize_hooks(resolve.call(after_boot, :after_boot))
+      @after_worker_boot = normalize_hooks(resolve.call(after_worker_boot, :after_worker_boot), shareable: @mode == :ractor)
+      @before_worker_shutdown = normalize_hooks(
+        resolve.call(before_worker_shutdown, :before_worker_shutdown),
+        shareable: @mode == :ractor
+      )
+      @after_request_complete = normalize_hooks(
+        resolve.call(after_request_complete, :after_request_complete),
+        shareable: @mode == :ractor
+      )
+      @before_shutdown = normalize_hooks(resolve.call(before_shutdown, :before_shutdown))
+      @after_stopped = normalize_hooks(resolve.call(after_stopped, :after_stopped))
+      @on_worker_exit = normalize_hooks(resolve.call(on_worker_exit, :on_worker_exit))
 
       @unix = resolve.call(unix, :unix)
       @tls_cert = resolve.call(tls_cert, :tls_cert)
@@ -418,8 +434,8 @@ module Ferrox
         raise ArgumentError, "both tls_cert and tls_key must be provided together"
       end
 
-      @before_fork = resolve.call(before_fork, :before_fork)
-      @after_fork = resolve.call(after_fork, :after_fork)
+      @before_fork = normalize_hooks(resolve.call(before_fork, :before_fork))
+      @after_fork = normalize_hooks(resolve.call(after_fork, :after_fork))
 
       @native_options = {
         max_connections: @max_connections,
@@ -600,6 +616,7 @@ module Ferrox
         stop_multiprocess_children(pids, listener_fd) if !pids.empty? || !listener_fd.nil?
         Native.control_stop(ctrl_id) if ctrl_id
         Native.cluster_metrics_destroy(cm_id) if cm_id
+        invoke_main_hook(@after_stopped, self) if do_shutdown_hook
         return
       end
 
@@ -651,6 +668,7 @@ module Ferrox
       ractor_list.each(&:join)
       thread_list.each(&:join)
       Native.control_stop(ctrl_id) if ctrl_id
+      invoke_main_hook(@after_stopped, self)
     end
 
     def run
@@ -799,40 +817,83 @@ module Ferrox
       worker.respond(cid, 500, ERROR_HEADERS, ERROR_BODY) unless hijack&.hijacked?
     end
 
-    def self.safe_call_error(cb, err, env)
-      return unless cb
+    def self.safe_call_error(hooks, err, env)
+      return unless hooks
 
-      if cb.arity == 1
-        cb.call(err)
-      else
-        cb.call(err, env)
+      hooks.each do |cb|
+        if cb.arity == 1
+          cb.call(err)
+        else
+          cb.call(err, env)
+        end
+      rescue StandardError => e
+        warn("[ferrox] on_error hook failed: #{e.class}: #{e.message}")
       end
-    rescue StandardError => e
-      warn("[ferrox] on_error hook failed: #{e.class}: #{e.message}")
     end
 
-    def self.safe_call_after_request(cb, env, status)
-      return unless cb
+    def self.safe_call_after_request(hooks, env, status)
+      return unless hooks
 
-      if cb.arity == 1
-        cb.call(env)
-      else
-        cb.call(env, status)
+      hooks.each do |cb|
+        if cb.arity == 1
+          cb.call(env)
+        else
+          cb.call(env, status)
+        end
+      rescue StandardError => e
+        warn("[ferrox] after_request_complete hook failed: #{e.class}: #{e.message}")
       end
-    rescue StandardError => e
-      warn("[ferrox] after_request_complete hook failed: #{e.class}: #{e.message}")
     end
 
-    def self.safe_call_worker_boot(cb, worker_id)
-      return unless cb
+    def self.safe_call_worker_boot(hooks, worker_id)
+      return unless hooks
 
-      if cb.arity.zero?
-        cb.call
-      else
-        cb.call(worker_id)
+      hooks.each do |cb|
+        if cb.arity.zero?
+          cb.call
+        else
+          cb.call(worker_id)
+        end
+      rescue StandardError => e
+        warn("[ferrox] after_worker_boot hook failed: #{e.class}: #{e.message}")
       end
+    end
+
+    def self.safe_call_worker_shutdown(hooks, worker_id)
+      return unless hooks
+
+      hooks.each do |cb|
+        if cb.arity.zero?
+          cb.call
+        else
+          cb.call(worker_id)
+        end
+      rescue StandardError => e
+        warn("[ferrox] before_worker_shutdown hook failed: #{e.class}: #{e.message}")
+      end
+    end
+
+    def self.build_lowlevel_error_response(handler, err, env, default_status = 500)
+      return [default_status, ERROR_HEADERS, ERROR_BODY] unless handler
+
+      raw = case handler.arity
+      when 0 then handler.call
+      when 1 then handler.call(err)
+      when 2 then handler.call(err, env)
+      else handler.call(err, env, default_status)
+      end
+
+      unless raw.is_a?(Array) && raw.size == 3 && raw[0].is_a?(Integer) && raw[1].is_a?(Hash) &&
+             (raw[2].respond_to?(:each) || raw[2].respond_to?(:to_ary))
+        warn("[ferrox] lowlevel_error_handler returned invalid Rack response")
+        return [default_status, ERROR_HEADERS, ERROR_BODY]
+      end
+
+      body = raw[2].instance_of?(Array) ? raw[2] : extract_body(raw[2])
+      [raw[0], raw[1], body]
     rescue StandardError => e
-      warn("[ferrox] after_worker_boot hook failed: #{e.class}: #{e.message}")
+      warn("[ferrox] lowlevel_error_handler failed: #{e.class}: #{e.message}")
+      [default_status, ERROR_HEADERS, ERROR_BODY]
     end
 
     def self.run_worker_loop(
@@ -842,8 +903,10 @@ module Ferrox
       use_scheduler = true,
       threaded = false,
       allow_full_hijack = true,
+      lowlevel_error_handler: nil,
       on_error: nil,
       after_worker_boot: nil,
+      before_worker_shutdown: nil,
       after_request_complete: nil,
       exit_channel: nil
     )
@@ -874,6 +937,8 @@ module Ferrox
               active_env = env
               active_hijacked = false
               hijack = nil
+              stream_committed = false
+              status = nil
               if allow_full_hijack && env["SERVER_PROTOCOL"] != "HTTP/2"
                 pooled_hijack.reset!(cid, env)
                 env[RACK_HIJACK] = pooled_hijack
@@ -887,6 +952,7 @@ module Ferrox
                   pooled_hijack = Hijack.new(worker, 0, nil)
                   res = worker.take_one_us(50_000, out_slot)
                 elsif headers && (partial_cb = headers[RACK_HIJACK]) && partial_cb.respond_to?(:call)
+                  stream_committed = true
                   partial_hijack_response(worker, cid, status, headers, partial_cb, body)
                   active_cid = nil
                   safe_call_after_request(after_request_complete, env, status) if after_request_complete
@@ -894,29 +960,46 @@ module Ferrox
                 elsif env["REQUEST_METHOD"] == "HEAD" || status == 204 || status == 304
                   body.close if body.respond_to?(:close)
                   active_cid = nil
-                  safe_call_after_request(after_request_complete, env, status) if after_request_complete
-                  res = worker.respond_and_take_one(cid, status, headers, EMPTY_STRING, 50_000, out_slot)
+                  if after_request_complete
+                    worker.respond(cid, status, headers, EMPTY_STRING)
+                    safe_call_after_request(after_request_complete, env, status)
+                    res = worker.take_one_us(50_000, out_slot)
+                  else
+                    res = worker.respond_and_take_one(cid, status, headers, EMPTY_STRING, 50_000, out_slot)
+                  end
                 elsif body.instance_of?(Array)
                   active_cid = nil
-                  safe_call_after_request(after_request_complete, env, status) if after_request_complete
-                  res = worker.respond_and_take_one(cid, status, headers, body, 50_000, out_slot)
+                  if after_request_complete
+                    worker.respond(cid, status, headers, body)
+                    safe_call_after_request(after_request_complete, env, status)
+                    res = worker.take_one_us(50_000, out_slot)
+                  else
+                    res = worker.respond_and_take_one(cid, status, headers, body, 50_000, out_slot)
+                  end
                 elsif body.respond_to?(:to_ary)
                   payload = body.to_ary
                   body.close if body.respond_to?(:close)
                   active_cid = nil
-                  safe_call_after_request(after_request_complete, env, status) if after_request_complete
-                  res = worker.respond_and_take_one(cid, status, headers, payload, 50_000, out_slot)
+                  if after_request_complete
+                    worker.respond(cid, status, headers, payload)
+                    safe_call_after_request(after_request_complete, env, status)
+                    res = worker.take_one_us(50_000, out_slot)
+                  else
+                    res = worker.respond_and_take_one(cid, status, headers, payload, 50_000, out_slot)
+                  end
                 elsif body.respond_to?(:to_path)
                   path = body.to_path
                   if path.is_a?(String) && worker.respond_file(cid, status, headers, path)
                     body.close if body.respond_to?(:close)
                   else
+                    stream_committed = true
                     stream_response(worker, cid, status, headers, body)
                   end
                   active_cid = nil
                   safe_call_after_request(after_request_complete, env, status) if after_request_complete
                   res = worker.take_one_us(50_000, out_slot)
                 else
+                  stream_committed = true
                   stream_response(worker, cid, status, headers, body)
                   active_cid = nil
                   safe_call_after_request(after_request_complete, env, status) if after_request_complete
@@ -927,12 +1010,20 @@ module Ferrox
                   active_hijacked = true
                   active_cid = nil
                   pooled_hijack = Hijack.new(worker, 0, nil)
+                  safe_call_error(on_error, err, env) if on_error
+                  res = worker.take_one_us(50_000, out_slot)
+                elsif stream_committed
+                  active_cid = nil
+                  safe_call_error(on_error, err, env) if on_error
+                  safe_call_after_request(after_request_complete, env, status || 500) if after_request_complete
                   res = worker.take_one_us(50_000, out_slot)
                 else
                   active_cid = nil
-                  res = worker.respond_and_take_one(cid, 500, ERROR_HEADERS, ERROR_BODY, 50_000, out_slot)
+                  err_st, err_hdrs, err_body = build_lowlevel_error_response(lowlevel_error_handler, err, env, 500)
+                  worker.respond(cid, err_st, err_hdrs, err_body)
                   safe_call_error(on_error, err, env) if on_error
-                  safe_call_after_request(after_request_complete, env, 500) if after_request_complete
+                  safe_call_after_request(after_request_complete, env, err_st) if after_request_complete
+                  res = worker.take_one_us(50_000, out_slot)
                 end
               end
             else
@@ -1001,12 +1092,16 @@ module Ferrox
 
                   sync_payload = nil
                   sent_status = nil
+                  stream_committed = false
+                  deferred_err = nil
+                  status = nil
                   begin
                     status, headers, body = app.call(env)
                     if req_hijack&.hijacked?
                       fiber_hijack = Hijack.new(worker, 0, nil)
                       break
                     elsif headers && (partial_cb = headers[RACK_HIJACK]) && partial_cb.respond_to?(:call)
+                      stream_committed = true
                       partial_hijack_response(worker, cid, status, headers, partial_cb, body)
                       safe_call_after_request(after_request_complete, env, status) if after_request_complete
                       break
@@ -1026,11 +1121,13 @@ module Ferrox
                       if path.is_a?(String) && worker.respond_file(cid, status, headers, path)
                         body.close if body.respond_to?(:close)
                       else
+                        stream_committed = true
                         stream_response(worker, cid, status, headers, body)
                       end
                       safe_call_after_request(after_request_complete, env, status) if after_request_complete
                       break
                     else
+                      stream_committed = true
                       stream_response(worker, cid, status, headers, body)
                       safe_call_after_request(after_request_complete, env, status) if after_request_complete
                       break
@@ -1038,29 +1135,43 @@ module Ferrox
                   rescue StandardError => err
                     if req_hijack&.hijacked?
                       fiber_hijack = Hijack.new(worker, 0, nil)
+                      safe_call_error(on_error, err, env) if on_error
+                      break
+                    elsif stream_committed
+                      safe_call_error(on_error, err, env) if on_error
+                      safe_call_after_request(after_request_complete, env, status || 500) if after_request_complete
                       break
                     end
-                    status = 500
-                    headers = ERROR_HEADERS
-                    sync_payload = ERROR_BODY
-                    sent_status = 500
-                    safe_call_error(on_error, err, env) if on_error
+                    sent_status, headers, sync_payload = build_lowlevel_error_response(
+                      lowlevel_error_handler,
+                      err,
+                      env,
+                      500
+                    )
+                    status = sent_status
+                    deferred_err = err
                   rescue Exception => fatal # rubocop:disable Lint/RescueException
-                    unless req_hijack&.hijacked?
-                      worker.respond(cid, 500, ERROR_HEADERS, ERROR_BODY) rescue nil
+                    unless req_hijack&.hijacked? || stream_committed
+                      err_st, err_hdrs, err_body = build_lowlevel_error_response(
+                        lowlevel_error_handler,
+                        fatal,
+                        env,
+                        500
+                      )
+                      worker.respond(cid, err_st, err_hdrs, err_body) rescue nil
                       safe_call_error(on_error, fatal, env) if on_error
                     end
                     crash_info = [fatal.class.name, fatal.message]
                     raise fatal
                   end
 
-                  if scheduler.has_pending?
+                  if scheduler.has_pending? || after_request_complete || deferred_err
                     worker.respond(cid, status, headers, sync_payload)
+                    safe_call_error(on_error, deferred_err, env) if deferred_err && on_error
                     safe_call_after_request(after_request_complete, env, sent_status) if after_request_complete
                     break
                   end
 
-                  safe_call_after_request(after_request_complete, env, sent_status) if after_request_complete
                   next_res = worker.respond_and_take_one(cid, status, headers, sync_payload, 50_000, out_slot)
                   if next_res == 1
                     cid = out_slot[0]
@@ -1087,12 +1198,14 @@ module Ferrox
         end
       rescue Exception => fatal # rubocop:disable Lint/RescueException
         if active_cid && !active_hijacked
-          worker&.respond(active_cid, 500, ERROR_HEADERS, ERROR_BODY) rescue nil
+          err_st, err_hdrs, err_body = build_lowlevel_error_response(lowlevel_error_handler, fatal, active_env, 500)
+          worker&.respond(active_cid, err_st, err_hdrs, err_body) rescue nil
           safe_call_error(on_error, fatal, active_env) if on_error
         end
         crash_info ||= [fatal.class.name, fatal.message]
       ensure
         Fiber.set_scheduler(nil) if use_scheduler
+        safe_call_worker_shutdown(before_worker_shutdown, worker_id) if clean_shutdown
         worker&.close
         if !clean_shutdown && exit_channel
           payload = [
@@ -1117,40 +1230,68 @@ module Ferrox
 
     private
 
-    def invoke_main_hook(cb, *args)
-      return unless cb
+    def normalize_hooks(val, shareable: false)
+      return nil if val.nil?
 
-      if cb.arity.zero?
-        cb.call
-      else
-        cb.call(*args)
+      list = val.is_a?(Array) ? val.compact : [val]
+      return nil if list.empty?
+
+      list.each do |cb|
+        raise ArgumentError, "hook must respond to #call (got #{cb.class})" unless cb.respond_to?(:call)
+        Ractor.make_shareable(cb) if shareable
       end
-    rescue StandardError => e
-      warn("[ferrox] hook error: #{e.class}: #{e.message}")
+      frozen = list.freeze
+      shareable ? Ractor.make_shareable(frozen) : frozen
+    end
+
+    def invoke_main_hook(hooks, *args)
+      return unless hooks
+
+      hooks.each do |cb|
+        if cb.arity.zero?
+          cb.call
+        else
+          cb.call(*args)
+        end
+      rescue StandardError => e
+        warn("[ferrox] hook error: #{e.class}: #{e.message}")
+      end
     end
 
     def spawn_worker_slot(wid)
       sid = @server_id
       allow_hijack = !tls?
+      ll_err = @lowlevel_error_handler
       on_err = @on_error
       after_wb = @after_worker_boot
+      before_ws = @before_worker_shutdown
       after_req = @after_request_complete
       exit_ch = @exit_channel
       threaded = @mode != :ractor
 
       @worker_backoff.record_boot(wid)
       handle = if threaded
-        Thread.new(sid, wid, @app, @fiber_scheduler, allow_hijack, on_err, after_wb, after_req, exit_ch) do |s, w, a, us, af, oe, awb, arc, ec|
+        Thread.new(sid, wid, @app, @fiber_scheduler, allow_hijack, ll_err, on_err, after_wb, before_ws, after_req, exit_ch) do |s, w, a, us, af, lle, oe, awb, bws, arc, ec|
           Ferrox::Server.run_worker_loop(
             s, w, a, us, true, af,
-            on_error: oe, after_worker_boot: awb, after_request_complete: arc, exit_channel: ec
+            lowlevel_error_handler: lle,
+            on_error: oe,
+            after_worker_boot: awb,
+            before_worker_shutdown: bws,
+            after_request_complete: arc,
+            exit_channel: ec
           )
         end
       else
-        Ractor.new(sid, wid, @app, @fiber_scheduler, allow_hijack, on_err, after_wb, after_req, exit_ch) do |s, w, a, us, af, oe, awb, arc, ec|
+        Ractor.new(sid, wid, @app, @fiber_scheduler, allow_hijack, ll_err, on_err, after_wb, before_ws, after_req, exit_ch) do |s, w, a, us, af, lle, oe, awb, bws, arc, ec|
           Ferrox::Server.run_worker_loop(
             s, w, a, us, false, af,
-            on_error: oe, after_worker_boot: awb, after_request_complete: arc, exit_channel: ec
+            lowlevel_error_handler: lle,
+            on_error: oe,
+            after_worker_boot: awb,
+            before_worker_shutdown: bws,
+            after_request_complete: arc,
+            exit_channel: ec
           )
         end
       end
@@ -1249,11 +1390,10 @@ module Ferrox
         @pidfile_owned = false
         @after_boot = nil
         @before_shutdown = nil
+        @after_stopped = nil
         @on_worker_exit = nil
         trap_child_signals
-        if @after_fork
-          @after_fork.arity.zero? ? @after_fork.call : @after_fork.call(idx)
-        end
+        invoke_main_hook(@after_fork, idx)
         start_single_process(
           listener_fd: fd_for_child,
           shared_listener: true,
@@ -1363,7 +1503,7 @@ module Ferrox
         )
       end
 
-      @before_fork&.call
+      invoke_main_hook(@before_fork)
 
       @child_pids = Array.new(@processes)
       fd_for_child = @master_listener_fd
