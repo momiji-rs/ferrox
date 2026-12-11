@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-11
+
+- **Hung-Worker Watchdog & RSS-Based Zero-Downtime Worker Rotation**: Added `worker_timeout` (`--worker-timeout`) to detect stalled/hung worker child processes and automatically replace them (`watchdog_kills`), and `max_worker_rss` (`--max-worker-rss`) to smoothly rotate memory-bloated child processes via zero-downtime replacement (`rss_rotations`), exposing `worker_rss_bytes` and `worker_last_heartbeat_age_ms` in `/stats` and Prometheus `/metrics`.
+- **`systemd` Socket Activation (`LISTEN_FDS` / `LISTEN_PID`)**: Adopted pre-bound TCP and Unix domain socket file descriptors passed by `systemd` across both single-process and multi-process modes while preserving inherited listener FDs across reloads without closing or unlinking caller-owned sockets.
+- **Zero-Downtime Master `exec` Hot Upgrade (`hot_restart`)**: Added `Ferrox::Server#hot_restart`, Control Plane `POST /hot-restart`, `before_hot_restart`, and `restart_command` passing open listener descriptors across `FD_CLOEXEC` to a newly `exec`'d master process, waiting for ready workers before retiring the old master with automatic rollback if the replacement fails to boot.
+- **`103 Early Hints` (`rack.early_hints`)**: Added RFC 8297 Early Hints support across both HTTP/1.1 and HTTP/2 (`h2` / `h2c`) via `early_hints: true` / `--early-hints` so Rack/Rails apps can push preload headers prior to final status/body.
+- **Mutual TLS Client Certificate Verification (mTLS)**: Added `tls_ca` (`--tls-ca`) and `tls_verify_client` (`--tls-verify-client`, supporting `:none`, `:optional`, `:required`) powered by `rustls` `RootCertStore` + `WebPkiClientVerifier`, exposing `SSL_CLIENT_VERIFY => "SUCCESS"` in the Rack environment for verified client certificates.
+- **`tmp/restart.txt` Automatic Reload (`restart_file` / `tmp_restart`)**: Added `--restart-file` and `restart_file` / `tmp_restart` DSL options supporting both single-process rolling worker reloads (with `ScriptError`/`StandardError` rollback keeping live `@app` intact) and multi-process `phased_restart`.
+- **Graceful Shutdown Drain & Backpressure Fixes**: Updated `server_stop` to drain `io_shards` (`shards_shutdown`) before waking and terminating Ruby workers, eliminating transient empty responses during concurrent load + `phased_restart`, and incremented `requests_rejected` before writing `503` on `max_connections` overflow.
+- **Verification**: Verified 92 Rust integration tests across 14 suites (`cargo test`, 0 `clippy` warnings) and 186 Ruby runs (`3,733+` assertions, 5/5 consecutive `rake test` passes).
+
 ## [0.3.0] - 2026-12-11
 
 - **Native Rust Control Plane & Prometheus `/metrics`**: Non-blocking `mio`-multiplexed control server (`control_bind` / `--control-bind`, Bearer `control_token` / `--control-token`, TCP or `unix://`) independent of the Ruby GVL serving `/live`, `/ready` (`503 draining` immediately on shutdown), JSON `/stats` (`worker_status`, `children`, `rss_bytes`, `responses_aborted`, `queue_wait_count`, `max_worker_busy_ms`), and Prometheus `/metrics` (`ferrox_request_queue_seconds` latency histogram, resident memory, per-worker and per-child metrics), backed by double-buffered lock-free `mmap` shadow-slot cluster aggregation (`crates/ferrox-core/src/cluster_metrics.rs`).
