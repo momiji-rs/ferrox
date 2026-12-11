@@ -211,6 +211,7 @@ dependencies = [
  "httparse",
  "httpdate",
  "itoa",
+ "libc",
  "parking_lot",
  "proptest",
 ]
