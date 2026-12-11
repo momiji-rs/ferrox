@@ -1492,6 +1492,16 @@ fn build_rack_env(ruby: &Ruby, req: &ParsedRequest, is_tls: bool) -> Result<RHas
             }
             HeaderKeyKind::Other(name_span) => {
                 let name_bytes = name_span.slice(raw);
+                if req.h2_stream_id == 0
+                    && !is_tls
+                    && name_bytes.eq_ignore_ascii_case(b"upgrade")
+                    && vbytes.eq_ignore_ascii_case(b"websocket")
+                {
+                    env.aset(
+                        ruby.get_inner(es.k_rack_upgrade_q),
+                        ruby.to_symbol("websocket"),
+                    )?;
+                }
                 let key_val = if 5 + name_bytes.len() <= key_buf.len() {
                     key_buf[..5].copy_from_slice(b"HTTP_");
                     for (i, &b) in name_bytes.iter().enumerate() {

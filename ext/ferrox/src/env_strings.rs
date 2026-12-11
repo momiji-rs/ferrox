@@ -13,6 +13,7 @@ pub struct EnvStrings {
     pub k_rack_input: Opaque<RString>,
     pub k_rack_errors: Opaque<RString>,
     pub k_rack_hijack_q: Opaque<RString>,
+    pub k_rack_upgrade_q: Opaque<RString>,
     pub k_remote_addr: Opaque<RString>,
 
     pub k_content_type: Opaque<RString>,
@@ -99,6 +100,7 @@ pub fn init_env_cache(
         k_rack_input: pin_frozen(ruby, "rack.input"),
         k_rack_errors: pin_frozen(ruby, "rack.errors"),
         k_rack_hijack_q: pin_frozen(ruby, "rack.hijack?"),
+        k_rack_upgrade_q: pin_frozen(ruby, "rack.upgrade?"),
         k_remote_addr: pin_frozen(ruby, "REMOTE_ADDR"),
 
         k_content_type: pin_frozen(ruby, "CONTENT_TYPE"),

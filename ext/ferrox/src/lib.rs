@@ -10,6 +10,7 @@ mod logger;
 mod server;
 mod transport;
 mod worker;
+mod ws;
 
 use magnus::{function, method, prelude::*, Error, RHash, Ruby};
 
@@ -28,6 +29,16 @@ fn gc_audit_info(ruby: &Ruby) -> Result<RHash, Error> {
     worker_entry.aset(ruby.to_symbol("holds_ruby_values"), false)?;
     worker_entry.aset(ruby.to_symbol("thread_safe_free_ready"), true)?;
     classes.push(worker_entry)?;
+
+    let ws_entry = ruby.hash_new();
+    ws_entry.aset(ruby.to_symbol("class_name"), "Ferrox::Native::WebSocket")?;
+    ws_entry.aset(ruby.to_symbol("free_immediately"), true)?;
+    ws_entry.aset(ruby.to_symbol("wb_protected"), true)?;
+    ws_entry.aset(ruby.to_symbol("size_reporting"), true)?;
+    ws_entry.aset(ruby.to_symbol("send_sync"), true)?;
+    ws_entry.aset(ruby.to_symbol("holds_ruby_values"), false)?;
+    ws_entry.aset(ruby.to_symbol("thread_safe_free_ready"), true)?;
+    classes.push(ws_entry)?;
 
     info.aset(ruby.to_symbol("typed_data_classes"), classes)?;
     Ok(info)
@@ -176,9 +187,42 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     )?;
     worker_class.define_method("shutdown?", method!(worker::NativeWorker::is_shutdown, 0))?;
 
+    let ws_class = native.define_class("WebSocket", ruby.class_object())?;
+    ws_class.define_singleton_method("new", function!(ws::NativeWebSocket::new, 1))?;
+    ws_class.define_singleton_method(
+        "compute_accept_key",
+        function!(ws::NativeWebSocket::compute_accept_key, 1),
+    )?;
+    ws_class.define_singleton_method(
+        "build_handshake",
+        function!(ws::NativeWebSocket::build_handshake, 3),
+    )?;
+    ws_class.define_singleton_method(
+        "encode_text",
+        function!(ws::NativeWebSocket::encode_text, 1),
+    )?;
+    ws_class.define_singleton_method(
+        "encode_binary",
+        function!(ws::NativeWebSocket::encode_binary, 1),
+    )?;
+    ws_class.define_singleton_method(
+        "encode_ping",
+        function!(ws::NativeWebSocket::encode_ping, 1),
+    )?;
+    ws_class.define_singleton_method(
+        "encode_pong",
+        function!(ws::NativeWebSocket::encode_pong, 1),
+    )?;
+    ws_class.define_singleton_method(
+        "encode_close",
+        function!(ws::NativeWebSocket::encode_close, 2),
+    )?;
+    ws_class.define_method("feed", method!(ws::NativeWebSocket::feed, 1))?;
+
     // Eagerly initialize Magnus's TypedData class cache on the Main Ractor
     // so Worker Ractors never race on OnceLock during YJIT Ractor spawn barriers.
     let _ = <worker::NativeWorker as magnus::TypedData>::class(ruby);
+    let _ = <ws::NativeWebSocket as magnus::TypedData>::class(ruby);
 
     Ok(())
 }

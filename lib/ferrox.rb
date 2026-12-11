@@ -19,4 +19,5 @@ module Ferrox
   autoload :CLI, File.expand_path("ferrox/cli", __dir__)
   autoload :Configuration, File.expand_path("ferrox/configuration", __dir__)
   autoload :Logger, File.expand_path("ferrox/logger", __dir__)
+  autoload :WebSocket, File.expand_path("ferrox/websocket", __dir__)
 end

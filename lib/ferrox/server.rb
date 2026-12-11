@@ -291,6 +291,8 @@ module Ferrox
     EMPTY_STRING = "".freeze
     RACK_HIJACK = "rack.hijack".freeze
     RACK_HIJACK_IO = "rack.hijack_io".freeze
+    RACK_UPGRADE = "rack.upgrade".freeze
+    RACK_UPGRADE_Q = "rack.upgrade?".freeze
 
     UNSET = Object.new.freeze
 
@@ -911,6 +913,12 @@ module Ferrox
       status, headers, body = app.call(env)
       return if hijack&.hijacked?
 
+      if env[RACK_UPGRADE_Q] == :websocket && (upgrade_handler = env[RACK_UPGRADE] || (headers && headers[RACK_UPGRADE]))
+        body.close if body.respond_to?(:close)
+        Ferrox::WebSocket.handle_upgrade(worker, cid, env, headers, upgrade_handler)
+        return
+      end
+
       if headers && (partial_cb = headers[RACK_HIJACK]) && partial_cb.respond_to?(:call)
         partial_hijack_response(worker, cid, status, headers, partial_cb, body)
         return
@@ -1074,6 +1082,12 @@ module Ferrox
                   active_cid = nil
                   pooled_hijack = Hijack.new(worker, 0, nil)
                   res = worker.take_one_us(50_000, out_slot)
+                elsif env[RACK_UPGRADE_Q] == :websocket && (upgrade_handler = env[RACK_UPGRADE] || (headers && headers[RACK_UPGRADE]))
+                  body.close if body.respond_to?(:close)
+                  Ferrox::WebSocket.handle_upgrade(worker, cid, env, headers, upgrade_handler)
+                  active_cid = nil
+                  safe_call_after_request(after_request_complete, env, 101) if after_request_complete
+                  res = worker.take_one_us(50_000, out_slot)
                 elsif headers && (partial_cb = headers[RACK_HIJACK]) && partial_cb.respond_to?(:call)
                   stream_committed = true
                   partial_hijack_response(worker, cid, status, headers, partial_cb, body)
@@ -1222,6 +1236,11 @@ module Ferrox
                     status, headers, body = app.call(env)
                     if req_hijack&.hijacked?
                       fiber_hijack = Hijack.new(worker, 0, nil)
+                      break
+                    elsif env[RACK_UPGRADE_Q] == :websocket && (upgrade_handler = env[RACK_UPGRADE] || (headers && headers[RACK_UPGRADE]))
+                      body.close if body.respond_to?(:close)
+                      Ferrox::WebSocket.handle_upgrade(worker, cid, env, headers, upgrade_handler)
+                      safe_call_after_request(after_request_complete, env, 101) if after_request_complete
                       break
                     elsif headers && (partial_cb = headers[RACK_HIJACK]) && partial_cb.respond_to?(:call)
                       stream_committed = true
