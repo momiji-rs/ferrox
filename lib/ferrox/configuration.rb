@@ -1,0 +1,187 @@
+# frozen_string_literal: true
+
+module Ferrox
+  # Ruby DSL for configuring a Ferrox::Server instance via a config file or block.
+  class Configuration
+    UNSET = Object.new.freeze
+    VALID_MODES = %i[ractor threaded auto].freeze
+
+    def self.load_file(path)
+      path_str = path.to_s
+      content = File.read(path_str)
+      config = new
+      config.instance_eval(content, path_str, 1)
+      config
+    end
+
+    def self.parse_bind(value)
+      str = value.to_s.strip
+      raise ArgumentError, "bind value cannot be empty" if str.empty?
+
+      if str.match?(%r{\A[a-z][a-z0-9+.-]*://}i)
+        raise ArgumentError, "unsupported bind scheme in #{value.inspect}" unless str.start_with?("tcp://")
+
+        str = str.delete_prefix("tcp://")
+      end
+
+      case str
+      when /\A\[([^\]]+)\]:(\d+)\z/
+        [Regexp.last_match(1), validate_port(Regexp.last_match(2))]
+      when /\A\[([^\]]+)\]\z/
+        [Regexp.last_match(1), nil]
+      when /\A([^:]+):(\d+)\z/
+        [Regexp.last_match(1), validate_port(Regexp.last_match(2))]
+      when /\A:(\d+)\z/
+        raise ArgumentError, "bind host cannot be empty in #{value.inspect}"
+      else
+        raise ArgumentError, "invalid port in bind #{value.inspect}" if str.count(":") == 1
+
+        [str, nil]
+      end
+    end
+
+    def self.validate_port(value)
+      port_num = Integer(value)
+      raise ArgumentError, "port must be between 0 and 65535 (got #{port_num})" if port_num < 0 || port_num > 65535
+
+      port_num
+    end
+
+    def self.validate_mode(value)
+      unless value.is_a?(Symbol) || value.is_a?(String)
+        raise ArgumentError, "invalid mode: #{value.inspect} (expected :ractor, :threaded, or :auto)"
+      end
+
+      sym = value.to_s.downcase.to_sym
+      unless VALID_MODES.include?(sym)
+        raise ArgumentError, "invalid mode: #{value.inspect} (expected :ractor, :threaded, or :auto)"
+      end
+
+      sym
+    end
+
+    def self.validate_positive_int(name, value)
+      int_val = Integer(value)
+      raise ArgumentError, "#{name} must be positive (got #{int_val})" if int_val <= 0
+
+      int_val
+    end
+
+    def self.validate_non_negative_float(name, value)
+      float_val = Float(value)
+      raise ArgumentError, "#{name} must be non-negative (got #{float_val})" if float_val < 0
+
+      float_val
+    end
+
+    def initialize(&block)
+      @options = {}
+      @cors_rules = []
+      instance_eval(&block) if block_given?
+    end
+
+    def bind(host_or_url, port_num = nil)
+      if port_num.nil?
+        parsed_host, parsed_port = self.class.parse_bind(host_or_url)
+        host(parsed_host)
+        port(parsed_port) if parsed_port
+      else
+        host(host_or_url)
+        port(port_num)
+      end
+      self
+    end
+
+    def host(val = UNSET)
+      return @options[:host] if val.equal?(UNSET)
+
+      @options[:host] = val.to_s
+    end
+
+    def port(val = UNSET)
+      return @options[:port] if val.equal?(UNSET)
+
+      @options[:port] = self.class.validate_port(val)
+    end
+
+    def workers(val = UNSET)
+      return @options[:workers] if val.equal?(UNSET)
+
+      @options[:workers] = self.class.validate_positive_int("workers", val)
+    end
+
+    def mode(val = UNSET)
+      return @options[:mode] if val.equal?(UNSET)
+
+      @options[:mode] = self.class.validate_mode(val)
+    end
+
+    def fiber_scheduler(val = UNSET)
+      return @options[:fiber_scheduler] if val.equal?(UNSET)
+
+      @options[:fiber_scheduler] = !!val
+    end
+
+    def max_connections(val = UNSET)
+      return @options[:max_connections] if val.equal?(UNSET)
+
+      @options[:max_connections] = self.class.validate_positive_int("max_connections", val)
+    end
+
+    def header_timeout(val = UNSET)
+      return @options[:header_timeout] if val.equal?(UNSET)
+
+      @options[:header_timeout] = self.class.validate_non_negative_float("header_timeout", val)
+    end
+
+    def keepalive_timeout(val = UNSET)
+      return @options[:keepalive_timeout] if val.equal?(UNSET)
+
+      @options[:keepalive_timeout] = self.class.validate_non_negative_float("keepalive_timeout", val)
+    end
+
+    def request_timeout(val = UNSET)
+      return @options[:request_timeout] if val.equal?(UNSET)
+
+      @options[:request_timeout] = self.class.validate_non_negative_float("request_timeout", val)
+    end
+
+    def queue_depth(val = UNSET)
+      return @options[:queue_depth] if val.equal?(UNSET)
+
+      @options[:queue_depth] = self.class.validate_positive_int("queue_depth", val)
+    end
+
+    def pidfile(val = UNSET)
+      return @options[:pidfile] if val.equal?(UNSET)
+
+      @options[:pidfile] = val&.to_s
+    end
+
+    def log_requests(val = UNSET)
+      return @options[:log_requests] if val.equal?(UNSET)
+
+      @options[:log_requests] = !!val
+    end
+
+    def cors(rule = nil, **rule_opts)
+      opts = rule ? rule.transform_keys(&:to_sym).merge(rule_opts) : rule_opts
+      raise ArgumentError, "cors rule requires :origins" unless opts.key?(:origins)
+
+      @cors_rules << opts
+      @options[:cors] = @cors_rules
+      opts
+    end
+    alias cors_rule cors
+
+    def cors_rules
+      @cors_rules.dup
+    end
+
+    def to_h
+      result = @options.dup
+      result[:cors] = @cors_rules.map(&:dup) if result.key?(:cors)
+      result
+    end
+  end
+end

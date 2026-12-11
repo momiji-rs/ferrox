@@ -1,0 +1,111 @@
+# frozen_string_literal: true
+
+require_relative "../../ferrox"
+
+begin
+  require "rackup/handler"
+rescue LoadError
+  # Rackup may not be installed in minimal environments; define Rackup::Handler::Ferrox anyway.
+end
+
+module Rackup
+  module Handler
+    # Rackup handler adapter for running Rack applications on Ferrox::Server.
+    module Ferrox
+      OPTION_SPECS = [
+        [:host, :Host, :to_s],
+        [:port, :Port, :Integer],
+        [:workers, :Workers, :Integer],
+        [:mode, :Mode, :to_sym],
+        [:max_connections, nil, :Integer],
+        [:queue_depth, nil, :Integer],
+        [:header_timeout, nil, :Float],
+        [:keepalive_timeout, nil, :Float],
+        [:request_timeout, nil, :Float],
+        [:pidfile, nil, :to_s],
+        [:config_file, nil, :to_s],
+        [:cors, nil, :identity],
+        [:log_requests, nil, :bool],
+        [:fiber_scheduler, nil, :bool]
+      ].freeze
+      private_constant :OPTION_SPECS
+
+      def self.run(app, **options)
+        server = ::Ferrox::Server.new(app, **map_options(options))
+        if block_given?
+          server.start
+          yield server
+          server.wait
+        else
+          server.run
+        end
+      end
+
+      def self.valid_options
+        {
+          "Host=HOST" => "Hostname to listen on (default: 127.0.0.1)",
+          "Port=PORT" => "Port to listen on (default: 9292)",
+          "Workers=N" => "Number of worker Ractors/threads (default: 8)",
+          "Mode=MODE" => "Concurrency mode: ractor, threaded, or auto (default: ractor)",
+          "max_connections=N" => "Maximum concurrent connections (default: 1024)",
+          "queue_depth=N" => "Maximum accept queue depth (default: 1024)",
+          "header_timeout=SEC" => "Request header timeout in seconds (default: 5.0)",
+          "keepalive_timeout=SEC" => "Keep-alive idle timeout in seconds (default: 30.0)",
+          "request_timeout=SEC" => "Request execution timeout in seconds (default: 30.0)",
+          "pidfile=PATH" => "Path to PID file",
+          "log_requests=BOOL" => "Log requests to stderr (default: false)",
+          "config_file=PATH" => "Path to Ferrox configuration file",
+          "fiber_scheduler=BOOL" => "Enable per-Ractor Fiber Scheduler (default: true)"
+        }
+      end
+
+      def self.map_options(options)
+        mapped = {}
+        OPTION_SPECS.each do |target, fallback, type|
+          val = options[target]
+          val = options[fallback] if val.nil? && fallback
+          next if val.nil?
+
+          mapped[target] = coerce_option(val, type)
+        end
+        mapped
+      end
+      private_class_method :map_options
+
+      def self.coerce_option(val, type)
+        case type
+        when :to_s then val.to_s
+        when :to_sym then val.to_sym
+        when :Integer then Integer(val)
+        when :Float then Float(val)
+        when :bool then parse_bool(val)
+        when :identity then val
+        end
+      end
+      private_class_method :coerce_option
+
+      def self.parse_bool(value)
+        case value
+        when true, false
+          value
+        when String
+          case value.strip.downcase
+          when "true", "1", "yes"
+            true
+          when "false", "0", "no"
+            false
+          else
+            raise ArgumentError, "invalid boolean value: #{value.inspect}"
+          end
+        else
+          !!value
+        end
+      end
+      private_class_method :parse_bool
+
+      if defined?(Rackup::Handler) && Rackup::Handler.respond_to?(:register)
+        Rackup::Handler.register("ferrox", self)
+      end
+    end
+  end
+end

@@ -16,8 +16,27 @@ const ACCEPT_LISTENER_TOKEN: Token = Token(0);
 const ACCEPT_WAKER_TOKEN: Token = Token(1);
 const SHARD_WAKER_TOKEN: Token = Token(usize::MAX);
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ServerLimits {
+    pub max_connections: usize,
+    pub header_timeout_ms: u64,
+    pub keepalive_timeout_ms: u64,
+    pub request_timeout_ms: u64,
+    pub queue_depth: usize,
+}
+
+#[derive(Default)]
+pub struct ServerStats {
+    pub requests_total: AtomicU64,
+    pub requests_rejected: AtomicU64,
+    pub requests_timed_out: AtomicU64,
+    pub in_flight_requests: AtomicUsize,
+}
+
 pub struct ServerState {
     pub cors: CorsEngine,
+    pub limits: ServerLimits,
+    pub stats: ServerStats,
     pub shutdown: AtomicBool,
     pub buffer_pool: BufferPool,
     pub dispatcher: Dispatcher,
@@ -119,12 +138,59 @@ fn parse_cors_rules(ruby: &Ruby, arr: RArray) -> Result<Vec<CorsRuleConfig>, Err
     Ok(configs)
 }
 
+fn hash_opt(ruby: &Ruby, h: RHash, name: &str) -> Option<Value> {
+    h.get(ruby.to_symbol(name))
+        .or_else(|| h.get(ruby.str_new(name)))
+        .filter(|v| !v.is_nil())
+}
+
+fn parse_timeout_ms(ruby: &Ruby, h: RHash, name: &str) -> Result<u64, Error> {
+    let Some(val) = hash_opt(ruby, h, name) else {
+        return Ok(0);
+    };
+    let secs = f64::try_convert(val)?;
+    if secs <= 0.0 || !secs.is_finite() {
+        return Ok(0);
+    }
+    Ok((secs * 1000.0).ceil().clamp(1.0, u64::MAX as f64) as u64)
+}
+
+fn parse_usize_opt(ruby: &Ruby, h: RHash, name: &str) -> Result<usize, Error> {
+    let Some(val) = hash_opt(ruby, h, name) else {
+        return Ok(0);
+    };
+    let n = i64::try_convert(val)?;
+    if n < 0 {
+        return Err(Error::new(
+            ruby.exception_arg_error(),
+            format!("{name} must be >= 0"),
+        ));
+    }
+    Ok(n as usize)
+}
+
+fn parse_server_limits(ruby: &Ruby, options: Value) -> Result<ServerLimits, Error> {
+    if options.is_nil() {
+        return Ok(ServerLimits::default());
+    }
+    let h = RHash::from_value(options)
+        .ok_or_else(|| Error::new(ruby.exception_type_error(), "options must be a Hash"))?;
+    Ok(ServerLimits {
+        max_connections: parse_usize_opt(ruby, h, "max_connections")?,
+        header_timeout_ms: parse_timeout_ms(ruby, h, "header_timeout")?,
+        keepalive_timeout_ms: parse_timeout_ms(ruby, h, "keepalive_timeout")?,
+        request_timeout_ms: parse_timeout_ms(ruby, h, "request_timeout")?,
+        queue_depth: parse_usize_opt(ruby, h, "queue_depth")?,
+    })
+}
+
 pub fn server_start(
     ruby: &Ruby,
     host: String,
     port: u16,
     workers: usize,
     cors_rules: RArray,
+    options: Value,
 ) -> Result<RArray, Error> {
     if workers == 0 {
         return Err(Error::new(
@@ -133,6 +199,7 @@ pub fn server_start(
         ));
     }
 
+    let limits = parse_server_limits(ruby, options)?;
     let configs = parse_cors_rules(ruby, cors_rules)?;
     let cors = CorsEngine::from_configs(configs)
         .map_err(|msg| Error::new(ruby.exception_arg_error(), msg))?;
@@ -230,9 +297,11 @@ pub fn server_start(
 
     let state = Arc::new(ServerState {
         cors,
+        limits,
+        stats: ServerStats::default(),
         shutdown: AtomicBool::new(false),
         buffer_pool: BufferPool::default(),
-        dispatcher: Dispatcher::new(workers),
+        dispatcher: Dispatcher::with_max_depth(workers, limits.queue_depth),
         io_shards,
         ready_workers: AtomicUsize::new(0),
         num_workers: workers,
@@ -288,22 +357,38 @@ pub fn server_start(
                                         drop(stream);
                                         return;
                                     }
-                                    let _ = stream.set_nodelay(true);
                                     let n = acceptor_state.io_shards.len();
+                                    let mut total_active = 0usize;
                                     let mut best_idx = next % n;
-                                    let mut best_load = acceptor_state.io_shards[best_idx]
-                                        .active_conns
-                                        .load(Ordering::Relaxed);
-                                    for off in 1..n {
+                                    let mut best_load = usize::MAX;
+                                    for off in 0..n {
                                         let cand = (next + off) % n;
                                         let load = acceptor_state.io_shards[cand]
                                             .active_conns
                                             .load(Ordering::Relaxed);
+                                        total_active = total_active.saturating_add(load);
                                         if load < best_load {
                                             best_load = load;
                                             best_idx = cand;
                                         }
                                     }
+                                    let max_conns = acceptor_state.limits.max_connections;
+                                    if max_conns > 0 && total_active >= max_conns {
+                                        let mut s = stream;
+                                        let _ = s.set_nodelay(true);
+                                        let _ = std::io::Write::write(
+                                            &mut s,
+                                            b"HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+                                        );
+                                        acceptor_state
+                                            .stats
+                                            .requests_rejected
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        drop(s);
+                                        next = next.wrapping_add(1);
+                                        continue;
+                                    }
+                                    let _ = stream.set_nodelay(true);
                                     next = next.wrapping_add(1);
                                     acceptor_state.io_shards[best_idx].push_new_conn(stream);
                                 }
@@ -339,6 +424,42 @@ pub fn workers_ready(server_id: u64) -> bool {
         return false;
     };
     state.ready_workers.load(Ordering::Acquire) >= state.num_workers
+}
+
+pub fn server_stats(ruby: &Ruby, server_id: u64) -> Result<RHash, Error> {
+    let h = ruby.hash_new();
+    let Some(state) = get_server(server_id) else {
+        return Ok(h);
+    };
+    let active_connections: usize = state
+        .io_shards
+        .iter()
+        .map(|s| s.active_conns.load(Ordering::Relaxed))
+        .sum();
+    h.aset(
+        ruby.to_symbol("requests_total"),
+        state.stats.requests_total.load(Ordering::Relaxed),
+    )?;
+    h.aset(
+        ruby.to_symbol("requests_rejected"),
+        state.stats.requests_rejected.load(Ordering::Relaxed),
+    )?;
+    h.aset(
+        ruby.to_symbol("requests_timed_out"),
+        state.stats.requests_timed_out.load(Ordering::Relaxed),
+    )?;
+    h.aset(
+        ruby.to_symbol("in_flight_requests"),
+        state.stats.in_flight_requests.load(Ordering::Relaxed),
+    )?;
+    h.aset(ruby.to_symbol("queue_depth"), state.dispatcher.queue_len())?;
+    h.aset(ruby.to_symbol("active_connections"), active_connections)?;
+    h.aset(ruby.to_symbol("workers"), state.num_workers)?;
+    h.aset(
+        ruby.to_symbol("ready_workers"),
+        state.ready_workers.load(Ordering::Relaxed),
+    )?;
+    Ok(h)
 }
 
 pub fn server_stop(server_id: u64) -> Value {

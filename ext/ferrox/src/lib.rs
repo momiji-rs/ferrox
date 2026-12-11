@@ -18,8 +18,9 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     let native = module.define_module("Native")?;
 
     native.define_singleton_method("init_env_cache", function!(env_strings::init_env_cache, 5))?;
-    native.define_singleton_method("server_start", function!(server::server_start, 4))?;
+    native.define_singleton_method("server_start", function!(server::server_start, 5))?;
     native.define_singleton_method("workers_ready?", function!(server::workers_ready, 1))?;
+    native.define_singleton_method("server_stats", function!(server::server_stats, 1))?;
     native.define_singleton_method("server_stop", function!(server::server_stop, 1))?;
 
     native.define_singleton_method("cache_create", function!(cache::cache_create, 1))?;

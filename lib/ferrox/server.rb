@@ -41,10 +41,98 @@ module Ferrox
     ERROR_BODY = Ractor.make_shareable(["Internal Server Error\n".freeze].freeze)
     EMPTY_STRING = "".freeze
 
-    attr_reader :host, :port, :workers, :mode
+    UNSET = Object.new.freeze
 
-    def initialize(app, host: "127.0.0.1", port: 9292, workers: 8, mode: :ractor, fiber_scheduler: true, cors: [])
-      @app = Ractor.make_shareable(app) if mode == :ractor
+    DEFAULTS = {
+      host: "127.0.0.1",
+      port: 9292,
+      workers: 8,
+      mode: :ractor,
+      fiber_scheduler: true,
+      cors: [],
+      max_connections: 1024,
+      header_timeout: 5.0,
+      keepalive_timeout: 30.0,
+      request_timeout: 30.0,
+      queue_depth: 1024,
+      pidfile: nil,
+      log_requests: false
+    }.freeze
+
+    attr_reader :host, :port, :workers, :mode, :pidfile
+
+    def initialize(
+      app,
+      host: UNSET,
+      port: UNSET,
+      workers: UNSET,
+      mode: UNSET,
+      fiber_scheduler: UNSET,
+      cors: UNSET,
+      max_connections: UNSET,
+      header_timeout: UNSET,
+      keepalive_timeout: UNSET,
+      request_timeout: UNSET,
+      queue_depth: UNSET,
+      pidfile: UNSET,
+      log_requests: UNSET,
+      config_file: nil
+    )
+      cfg_opts = if config_file
+        require "ferrox/configuration" unless defined?(Ferrox::Configuration)
+        Ferrox::Configuration.load_file(config_file).to_h
+      else
+        {}
+      end
+
+      resolve = ->(val, key) { val.equal?(UNSET) ? cfg_opts.fetch(key, DEFAULTS[key]) : val }
+
+      resolved_mode = resolve.call(mode, :mode)
+      case resolved_mode
+      when :ractor
+        @app = Ractor.make_shareable(app)
+        @mode = :ractor
+      when :auto
+        begin
+          @app = Ractor.make_shareable(app)
+          @mode = :ractor
+        rescue Ractor::IsolationError, TypeError
+          @app = app
+          @mode = :threaded
+        end
+      else
+        @app = app
+        @mode = :threaded
+      end
+
+      @log_requests = resolve.call(log_requests, :log_requests)
+      if @log_requests
+        @app = RequestLogger.new(@app)
+        @app = Ractor.make_shareable(@app) if @mode == :ractor
+      end
+
+      @max_connections = resolve.call(max_connections, :max_connections)
+      @header_timeout = resolve.call(header_timeout, :header_timeout)
+      @keepalive_timeout = resolve.call(keepalive_timeout, :keepalive_timeout)
+      @request_timeout = resolve.call(request_timeout, :request_timeout)
+      @queue_depth = resolve.call(queue_depth, :queue_depth)
+      @pidfile = resolve.call(pidfile, :pidfile)
+      @native_options = {
+        max_connections: @max_connections,
+        header_timeout: @header_timeout,
+        keepalive_timeout: @keepalive_timeout,
+        request_timeout: @request_timeout,
+        queue_depth: @queue_depth
+      }
+      @pidfile_owned = false
+      @started_at = nil
+
+      host = resolve.call(host, :host)
+      port = resolve.call(port, :port)
+      workers = resolve.call(workers, :workers)
+      mode = @mode
+      fiber_scheduler = resolve.call(fiber_scheduler, :fiber_scheduler)
+      cors = resolve.call(cors, :cors)
       @app ||= app
       @host = host.to_s
       @port = Integer(port)
@@ -55,10 +143,14 @@ module Ferrox
       @server_id = nil
       @ractors = []
       @threads = []
+      @stop_mutex = Mutex.new
+      @stop_thread = nil
     end
 
     def start
-      @server_id, @port = Native.server_start(@host, @port, @workers, @cors_rules)
+      ensure_pidfile_available!
+      @started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      @server_id, @port = Native.server_start(@host, @port, @workers, @cors_rules, @native_options)
       Native.init_env_cache(
         @host,
         @port.to_s,
@@ -83,14 +175,47 @@ module Ferrox
         sleep 0.001 until Native.workers_ready?(@server_id)
       end
 
+      write_pidfile!
       self
     end
 
-    def stop
-      return unless @server_id
+    def stats
+      base = if @server_id
+        Native.server_stats(@server_id)
+      else
+        {
+          requests_total: 0,
+          requests_rejected: 0,
+          requests_timed_out: 0,
+          in_flight_requests: 0,
+          queue_depth: 0,
+          active_connections: 0,
+          workers: @workers,
+          ready_workers: 0
+        }
+      end
+      uptime = @started_at ? (Process.clock_gettime(Process::CLOCK_MONOTONIC) - @started_at).round(3) : 0.0
+      base.merge(port: @port, mode: @mode, uptime: uptime)
+    end
 
-      sid = @server_id
-      @server_id = nil
+    def format_stats_line
+      s = stats
+      "[ferrox] pid=#{Process.pid} mode=#{s[:mode]} workers=#{s[:ready_workers]}/#{s[:workers]} " \
+        "conns=#{s[:active_connections]} in_flight=#{s[:in_flight_requests]} queue=#{s[:queue_depth]} " \
+        "total=#{s[:requests_total]} rejected=#{s[:requests_rejected]} timed_out=#{s[:requests_timed_out]} " \
+        "uptime=#{s[:uptime]}s"
+    end
+
+    def stop
+      sid = nil
+      @stop_mutex.synchronize do
+        return unless @server_id
+
+        sid = @server_id
+        @server_id = nil
+        remove_pidfile!
+      end
+
       Native.server_stop(sid)
       @ractors.each(&:join)
       @ractors.clear
@@ -99,9 +224,13 @@ module Ferrox
     end
 
     def run
-      start
       trap_signals
+      start
       wait
+    ensure
+      stop if @server_id
+      @stop_thread&.join
+      remove_pidfile!
     end
 
     def wait
@@ -225,8 +354,68 @@ module Ferrox
     def trap_signals
       %w[INT TERM].each do |sig|
         Signal.trap(sig) do
-          Thread.new { stop }
+          @stop_thread = Thread.new { stop }
         end
+      end
+      if Signal.list.key?("USR1")
+        Signal.trap("USR1") do
+          Thread.new { $stderr.puts(format_stats_line) }
+        end
+      end
+    end
+
+    def ensure_pidfile_available!
+      return unless @pidfile && !@pidfile.empty?
+
+      if File.exist?(@pidfile)
+        existing_pid = File.read(@pidfile).strip.to_i
+        if existing_pid > 0 && process_alive?(existing_pid)
+          raise Errno::EEXIST, "Pidfile #{@pidfile} already held by live process #{existing_pid}"
+        end
+      end
+    end
+
+    def write_pidfile!
+      return unless @pidfile && !@pidfile.empty?
+
+      require "fileutils"
+      dir = File.dirname(@pidfile)
+      FileUtils.mkdir_p(dir) unless dir == "." || File.directory?(dir)
+      File.write(@pidfile, "#{Process.pid}\n")
+      @pidfile_owned = true
+    end
+
+    def remove_pidfile!
+      return unless @pidfile_owned && @pidfile && !@pidfile.empty?
+
+      @pidfile_owned = false
+      if File.exist?(@pidfile) && File.read(@pidfile).strip.to_i == Process.pid
+        File.delete(@pidfile)
+      end
+    rescue SystemCallError
+      nil
+    end
+
+    def process_alive?(pid)
+      Process.kill(0, pid)
+      true
+    rescue Errno::ESRCH
+      false
+    rescue Errno::EPERM
+      true
+    end
+
+    class RequestLogger
+      def initialize(app)
+        @app = app
+      end
+
+      def call(env)
+        t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        res = @app.call(env)
+        ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000.0).round(2)
+        $stderr.puts("[ferrox] #{env['REQUEST_METHOD']} #{env['PATH_INFO']} -> #{res[0]} (#{ms}ms)")
+        res
       end
     end
 

@@ -1,0 +1,217 @@
+# frozen_string_literal: true
+
+require_relative "test_helper"
+require "ferrox/cli"
+require "rackup/handler/ferrox"
+require "open3"
+require "rbconfig"
+require "stringio"
+require "tmpdir"
+
+class CliAndRackupTest < Minitest::Test
+  def test_configuration_dsl_load_file_and_server_precedence
+    Dir.mktmpdir do |dir|
+      cfg_path = File.join(dir, "ferrox.rb")
+      File.write(cfg_path, <<~RUBY)
+        bind "tcp://127.0.0.1:9456"
+        workers 3
+        mode :auto
+        fiber_scheduler false
+        max_connections 64
+        queue_depth 32
+        header_timeout 2.5
+        keepalive_timeout 12.0
+        request_timeout 8.0
+        log_requests false
+        cors origins: ["https://example.com"], paths: ["/api/*"], methods: %i[get post]
+      RUBY
+
+      cfg = Ferrox::Configuration.load_file(cfg_path)
+      h = cfg.to_h
+      assert_equal "127.0.0.1", h[:host]
+      assert_equal 9456, h[:port]
+      assert_equal 3, h[:workers]
+      assert_equal :auto, h[:mode]
+      assert_equal false, h[:fiber_scheduler]
+      assert_equal 64, h[:max_connections]
+      assert_equal 32, h[:queue_depth]
+      assert_in_delta 2.5, h[:header_timeout], 0.001
+      assert_in_delta 12.0, h[:keepalive_timeout], 0.001
+      assert_in_delta 8.0, h[:request_timeout], 0.001
+      assert_equal 1, h[:cors].size
+
+      app = Ractor.shareable_proc { |_env| [200, { "content-type" => "text/plain" }, ["cfg ok"]] }
+      server = Ferrox::Server.new(app, config_file: cfg_path, port: 0, workers: 1)
+      assert_equal "127.0.0.1", server.host
+      assert_equal 1, server.workers
+      assert_equal :ractor, server.mode
+
+      server.start
+      res = Net::HTTP.start("127.0.0.1", server.port) do |http|
+        req = Net::HTTP::Get.new("/api/ping", "Origin" => "https://example.com")
+        http.request(req)
+      end
+      assert_equal "200", res.code
+      assert_equal "cfg ok", res.body
+      assert_equal "https://example.com", res["access-control-allow-origin"]
+      server.stop
+    end
+  end
+
+  def test_configuration_bind_and_validation_errors
+    cfg = Ferrox::Configuration.new do
+      bind "[::1]:8443"
+    end
+    assert_equal "::1", cfg.to_h[:host]
+    assert_equal 8443, cfg.to_h[:port]
+
+    assert_raises(ArgumentError) { Ferrox::Configuration.validate_mode("invalid") }
+    assert_raises(ArgumentError) { Ferrox::Configuration.validate_positive_int("workers", 0) }
+    assert_raises(ArgumentError) { Ferrox::Configuration.validate_port(70_000) }
+    assert_raises(ArgumentError) { Ferrox::Configuration.validate_non_negative_float("header_timeout", -1) }
+    assert_raises(ArgumentError) { Ferrox::Configuration.parse_bind("http://127.0.0.1:9292") }
+    assert_raises(ArgumentError) { Ferrox::Configuration.new { cors(paths: ["/*"]) } }
+  end
+
+  def test_cli_parse_flags_and_env_port
+    parsed = Ferrox::CLI.parse(
+      %w[
+        -b tcp://0.0.0.0:9300
+        -w 4
+        -m auto
+        -C /tmp/ferrox.rb
+        -P /tmp/ferrox.pid
+        --max-connections 512
+        --queue-depth 256
+        --header-timeout 1.5
+        --keepalive-timeout 10
+        --request-timeout 20
+        --log-requests
+        app.ru
+      ],
+      {}
+    )
+
+    assert_equal :run, parsed[:action]
+    assert_equal "0.0.0.0", parsed[:host]
+    assert_equal 9300, parsed[:port]
+    assert_equal 4, parsed[:workers]
+    assert_equal :auto, parsed[:mode]
+    assert_equal "/tmp/ferrox.rb", parsed[:config_file]
+    assert_equal "/tmp/ferrox.pid", parsed[:pidfile]
+    assert_equal 512, parsed[:max_connections]
+    assert_equal 256, parsed[:queue_depth]
+    assert_in_delta 1.5, parsed[:header_timeout], 0.001
+    assert_in_delta 10.0, parsed[:keepalive_timeout], 0.001
+    assert_in_delta 20.0, parsed[:request_timeout], 0.001
+    assert_equal true, parsed[:log_requests]
+    assert_equal "app.ru", parsed[:rackup_file]
+
+    from_env = Ferrox::CLI.parse([], { "PORT" => "4567" })
+    assert_equal 4567, from_env[:port]
+    assert_equal "config.ru", from_env[:rackup_file]
+  end
+
+  def test_cli_run_version_help_and_error_exits
+    out = StringIO.new
+    err = StringIO.new
+    assert_equal 0, Ferrox::CLI.run(["--version"], {}, stdout: out, stderr: err)
+    assert_includes out.string, "ferrox #{Ferrox::VERSION}"
+    assert_empty err.string
+
+    help_out = StringIO.new
+    assert_equal 0, Ferrox::CLI.run(["--help"], {}, stdout: help_out, stderr: err)
+    assert_includes help_out.string, "Usage: ferrox"
+    assert_includes help_out.string, "--max-connections"
+
+    missing_err = StringIO.new
+    assert_equal 1, Ferrox::CLI.run(["/nonexistent_#{Process.pid}.ru"], {}, stdout: StringIO.new, stderr: missing_err)
+    assert_includes missing_err.string, "rackup file not found"
+
+    bad_opt_err = StringIO.new
+    assert_equal 1, Ferrox::CLI.run(["--unknown-flag"], {}, stdout: StringIO.new, stderr: bad_opt_err)
+    assert_includes bad_opt_err.string, "invalid option"
+  end
+
+  def test_rackup_handler_ferrox_serves_and_stops
+    app = Ractor.shareable_proc { |env| [200, { "content-type" => "text/plain" }, ["rackup:#{env['PATH_INFO']}"]] }
+    assert_kind_of Hash, Rackup::Handler::Ferrox.valid_options
+    if defined?(Rackup::Handler) && Rackup::Handler.respond_to?(:get)
+      assert_equal Rackup::Handler::Ferrox, Rackup::Handler.get("ferrox")
+    end
+
+    handler_server = nil
+    thread = Thread.new do
+      Rackup::Handler::Ferrox.run(app, Host: "127.0.0.1", Port: 0, Workers: 1, Mode: :auto, log_requests: "false") do |srv|
+        handler_server = srv
+      end
+    end
+
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+    until handler_server&.port&.positive? && handler_server.stats[:ready_workers] >= 1
+      raise "Rackup handler failed to start in time" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+
+      sleep 0.01
+    end
+
+    res = Net::HTTP.get_response(URI("http://127.0.0.1:#{handler_server.port}/ping"))
+    assert_equal "200", res.code
+    assert_equal "rackup:/ping", res.body
+  ensure
+    handler_server&.stop
+    thread&.join(3)
+  end
+
+  def test_exe_ferrox_subprocess_lifecycle_usr1_and_sigterm
+    root_dir = File.expand_path("..", __dir__)
+    exe_path = File.join(root_dir, "exe", "ferrox")
+
+    # Reserve an ephemeral port briefly for subprocess bind
+    probe = TCPServer.new("127.0.0.1", 0)
+    port = probe.addr[1]
+    probe.close
+
+    Dir.mktmpdir do |dir|
+      ru_path = File.join(dir, "config.ru")
+      pid_path = File.join(dir, "ferrox.pid")
+      File.write(ru_path, <<~RUBY)
+        run ->(_env) { [200, { "content-type" => "text/plain" }, ["cli ok"]] }
+      RUBY
+
+      read_err, write_err = IO.pipe
+      pid = Process.spawn(
+        RbConfig.ruby, "-I#{File.join(root_dir, 'lib')}", exe_path,
+        "-o", "127.0.0.1", "-p", port.to_s, "-w", "1", "-m", "auto", "-P", pid_path, ru_path,
+        err: write_err, out: File::NULL
+      )
+      write_err.close
+
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 8.0
+      body = nil
+      while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+        begin
+          res = Net::HTTP.get_response(URI("http://127.0.0.1:#{port}/"))
+          if res.code == "200" && File.exist?(pid_path)
+            body = res.body
+            break
+          end
+        rescue SystemCallError, EOFError
+          sleep 0.02
+        end
+      end
+      assert_equal "cli ok", body
+      assert_equal pid, File.read(pid_path).strip.to_i
+
+      Process.kill("USR1", pid) if Signal.list.key?("USR1")
+      sleep 0.1
+      Process.kill("TERM", pid)
+      _, status = Process.wait2(pid)
+      assert status.success?, "expected clean exit status, got #{status.inspect}"
+      refute File.exist?(pid_path), "expected pidfile to be deleted after SIGTERM"
+
+      stderr_output = read_err.read
+      read_err.close
+      assert_includes stderr_output, "[ferrox]" if Signal.list.key?("USR1")
+    end
+  end
+end

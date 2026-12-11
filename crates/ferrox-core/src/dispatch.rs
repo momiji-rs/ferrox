@@ -166,11 +166,16 @@ struct QueueState {
 
 pub struct Dispatcher {
     state: Mutex<QueueState>,
+    max_queue_depth: usize,
     pub slots: Vec<WorkerSlot>,
 }
 
 impl Dispatcher {
     pub fn new(workers: usize) -> Self {
+        Self::with_max_depth(workers, 0)
+    }
+
+    pub fn with_max_depth(workers: usize, max_queue_depth: usize) -> Self {
         let mut slots = Vec::with_capacity(workers);
         for _ in 0..workers {
             slots.push(WorkerSlot::new());
@@ -180,8 +185,19 @@ impl Dispatcher {
                 queue: VecDeque::with_capacity(256),
                 idle_stack: Vec::with_capacity(workers),
             }),
+            max_queue_depth,
             slots,
         }
+    }
+
+    #[inline]
+    pub fn max_queue_depth(&self) -> usize {
+        self.max_queue_depth
+    }
+
+    #[inline]
+    pub fn queue_len(&self) -> usize {
+        self.state.lock().queue.len()
     }
 
     #[inline]
@@ -194,6 +210,24 @@ impl Dispatcher {
         if let Some(wid) = wake_wid {
             self.slots[wid].cv.notify_one();
         }
+    }
+
+    /// Dispatches `req` unless `max_queue_depth > 0` and queued requests already reached it.
+    #[inline]
+    #[allow(clippy::result_large_err)]
+    pub fn try_dispatch(&self, req: ParsedRequest) -> Result<(), ParsedRequest> {
+        let wake_wid = {
+            let mut st = self.state.lock();
+            if self.max_queue_depth > 0 && st.queue.len() >= self.max_queue_depth {
+                return Err(req);
+            }
+            st.queue.push_back(req);
+            st.idle_stack.pop()
+        };
+        if let Some(wid) = wake_wid {
+            self.slots[wid].cv.notify_one();
+        }
+        Ok(())
     }
 
     #[inline]

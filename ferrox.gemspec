@@ -20,6 +20,7 @@ Gem::Specification.new do |spec|
 
   spec.files = Dir[
     "lib/**/*.rb",
+    "exe/*",
     "crates/**/*.{rs,toml}",
     "ext/**/*.{rs,rb,toml}",
     "Cargo.toml",
@@ -28,6 +29,8 @@ Gem::Specification.new do |spec|
     "CHANGELOG.md",
     "LICENSE.txt"
   ]
+  spec.bindir = "exe"
+  spec.executables = ["ferrox"]
   spec.require_paths = ["lib"]
   spec.extensions = ["ext/ferrox/extconf.rb"]
 

@@ -9,6 +9,9 @@ pub enum ParseError {
     TooManyHeaders,
     ContentTooLarge,
     NotImplemented,
+    RequestTimeout,
+    ServiceUnavailable,
+    GatewayTimeout,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -454,6 +457,15 @@ pub fn write_error_response(err: ParseError, out: &mut Vec<u8>) {
         }
         ParseError::NotImplemented => {
             b"HTTP/1.1 501 Not Implemented\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+        }
+        ParseError::RequestTimeout => {
+            b"HTTP/1.1 408 Request Timeout\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+        }
+        ParseError::ServiceUnavailable => {
+            b"HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+        }
+        ParseError::GatewayTimeout => {
+            b"HTTP/1.1 504 Gateway Timeout\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
         }
     };
     out.extend_from_slice(head);

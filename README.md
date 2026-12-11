@@ -8,8 +8,8 @@ Ractor-native Rack 3 HTTP/1.1 server for Ruby 4.0+ backed by Rust (`mio` + `http
 [![Ruby](https://img.shields.io/badge/ruby-%3E%3D%204.0-CC342D?logo=ruby&logoColor=white)](https://www.ruby-lang.org/)
 [![Rust](https://img.shields.io/badge/rust-stable-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Rack 3](https://img.shields.io/badge/rack-3.0%2B%20Lint%20passing-brightgreen)](test/rack_lint_test.rb)
-[![Rust Coverage](https://img.shields.io/badge/rust%20cov-96.5%25-brightgreen)](#testing--coverage)
-[![Ruby Coverage](https://img.shields.io/badge/ruby%20cov-94.4%25-brightgreen)](#testing--coverage)
+[![Rust Coverage](https://img.shields.io/badge/rust%20cov-96.4%25-brightgreen)](#testing--coverage)
+[![Ruby Coverage](https://img.shields.io/badge/ruby%20cov-92.1%25-brightgreen)](#testing--coverage)
 [![License: MIT](https://img.shields.io/github/license/momiji-rs/ferrox?color=blue)](LICENSE.txt)
 
 ---
@@ -24,6 +24,9 @@ Ractor-native Rack 3 HTTP/1.1 server for Ruby 4.0+ backed by Rust (`mio` + `http
 - **Built-in Per-Ractor `Fiber::Scheduler`**: Cooperative Fiber concurrency inside each worker Ractor (`io_wait`, `kernel_sleep`, `block` / `unblock`, `fiber`) backed by a reusable Fiber pool and microsecond-precision wakeups.
 - **Zero-Ruby Fetch-Spec Pre-Rack CORS Engine**: Handles CORS preflight (`OPTIONS`) directly inside the Rust I/O shard without entering Ruby or allocating Ruby objects. Uses exact `HashSet` + scheme-scoped reversed-label subdomain trie + segment-safe path matchers (zero regex, zero ReDoS), Private Network Access (PNA), and case-insensitive `Vary` header merging.
 - **Native 32-Shard Ractor-Shareable Cache**: `Ferrox::Cache` and `Ferrox::CacheStore` (a drop-in `Rails.cache` backend supporting versioning and TTLs) backed by a 32-shard `parking_lot::RwLock` Rust store.
+- **Production Hardening, CLI & Observability**:
+  - Bounded dispatch queue backpressure (`queue_depth` -> `503 Service Unavailable`), `max_connections` cap (`503`), Slowloris/idle/execution timeouts (`header_timeout` -> `408`, `keepalive_timeout` -> clean close, `request_timeout` -> `504`), safe `pidfile` management, and automatic `mode: :auto` fallback (`:ractor` -> `:threaded`).
+  - Live atomic metrics via `Ferrox::Server#stats` and `SIGUSR1`, optional access logging (`log_requests`), `ferrox` CLI (`exe/ferrox`), `Ferrox::Configuration` DSL (`-C`/`config_file`), and `Rackup::Handler::Ferrox`.
 - **Hardened HTTP/1.1 Parser & Rack 3 `Rack::Lint` Compliance**:
   - `Transfer-Encoding: chunked` decoding (extensions and trailers), request smuggling rejection (`Content-Length` + `Transfer-Encoding`, conflicting dual `Content-Length`), configurable header/body bounds (`400`, `413`, `431`), and RFC 9110 duplicate request header merging (`Cookie` joined with `"; "`, others with `", "`).
   - Passes `Rack::Lint` across both `:ractor` and `:threaded` modes (with and without Fiber Scheduler).
@@ -151,6 +154,38 @@ server = Ferrox::Server.new(
 server.run
 ```
 
+### CLI, Config DSL & Rackup Usage
+
+```sh
+# Start from config.ru using automatic Ractor fallback, 8 workers, and bounded limits
+ferrox -b tcp://127.0.0.1:9292 -w 8 -m auto \
+  --max-connections 1024 --queue-depth 1024 \
+  --header-timeout 5 --keepalive-timeout 30 --request-timeout 30 \
+  --pidfile tmp/pids/ferrox.pid config.ru
+
+# Or load settings from a Ruby DSL config file:
+ferrox -C config/ferrox.rb config.ru
+
+# Or run via rackup:
+bundle exec rackup -s ferrox -p 9292 config.ru
+```
+
+```ruby
+# config/ferrox.rb
+bind "tcp://127.0.0.1:9292"
+workers 8
+mode :auto
+max_connections 1024
+queue_depth 1024
+header_timeout 5.0
+keepalive_timeout 30.0
+request_timeout 30.0
+pidfile "tmp/pids/ferrox.pid"
+log_requests false
+```
+
+Send `SIGUSR1` to inspect live metrics (`total`, `rejected`, `timed_out`, `in_flight`, `queue`, `conns`), or inspect `server.stats` in Ruby.
+
 ### Rails 8.2 Ractor App & `Ferrox::CacheStore`
 
 Ferrox ships an edge Rails 8.2 Ractor example in [`examples/rails-hello`](examples/rails-hello):
@@ -189,8 +224,8 @@ COVERAGE=1 bundle exec ruby --yjit -Ilib:test -rtest_helper -e 'Dir["test/*_test
 ```
 
 Verified baseline coverage:
-- **`ferrox-core` (Rust)**: **96.51% line coverage** (1,077 / 1,116), **100.00% function coverage** (85 / 85), **97.46% region coverage** across 41 tests (including `proptest` property tests).
-- **`lib/ferrox` (Ruby)**: **94.4% line coverage** (320 / 339) across 67 test runs and 1,459 assertions (`Rack::Lint`, raw TCP pipelining, 1-byte fragmentation, HTTP smuggling defense, Fiber Scheduler, CacheStore, and graceful shutdown).
+- **`ferrox-core` (Rust)**: **96.39% line coverage** (1,120 / 1,162), **100.00% function coverage** (89 / 89), **97.19% region coverage** across 47 tests (including `proptest` property tests).
+- **`lib/ferrox` (Ruby)**: **92.1% line coverage** (561 / 609) across 83 test runs and 1,624 assertions (`Rack::Lint`, production hardening/timeouts, CLI/Configuration/Rackup, raw TCP pipelining, 1-byte fragmentation, HTTP smuggling defense, Fiber Scheduler, CacheStore, and graceful shutdown).
 
 ---
 
@@ -201,8 +236,6 @@ Verified baseline coverage:
 Planned upcoming milestones:
 - Streaming response bodies & true chunked transfer-encoding responses (`Transfer-Encoding: chunked`)
 - TLS termination (`rustls`) & HTTP/2 support
-- Request timeouts, Slowloris protection, and bounded queue backpressure (`503`)
-- CLI executable (`ferrox`) & `Rackup::Handler::Ferrox` integration
 - Unix domain sockets & `rack.hijack` / WebSockets
 
 ---

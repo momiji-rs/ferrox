@@ -40,6 +40,7 @@ impl IoShardHandle {
 
     #[inline]
     pub fn push_new_conn(&self, stream: mio::net::TcpStream) {
+        self.active_conns.fetch_add(1, Ordering::Relaxed);
         {
             self.new_conns.lock().push_back(stream);
         }
@@ -76,12 +77,14 @@ struct Conn {
     write_buf: Option<Vec<u8>>,
     write_pos: usize,
     state: ConnState,
+    state_since: Instant,
+    served_requests: u64,
     keep_alive: bool,
     pending_read: bool,
 }
 
 impl Conn {
-    fn new(stream: mio::net::TcpStream, gen: u16, read_buf: Vec<u8>) -> Self {
+    fn new(stream: mio::net::TcpStream, gen: u16, read_buf: Vec<u8>, now: Instant) -> Self {
         Self {
             stream,
             gen,
@@ -90,6 +93,8 @@ impl Conn {
             write_buf: None,
             write_pos: 0,
             state: ConnState::Reading,
+            state_since: now,
+            served_requests: 0,
             keep_alive: true,
             pending_read: false,
         }
@@ -111,11 +116,34 @@ struct ShardRunner {
     to_read: Vec<usize>,
     to_write: Vec<usize>,
     to_close: Vec<usize>,
+    to_timeout_408: Vec<usize>,
+    to_timeout_504: Vec<usize>,
     to_mark_readable: Vec<usize>,
     local_bufs: Vec<Vec<u8>>,
     scratch_resps: Vec<ReadyResponse>,
     scratch_new_conns: Vec<mio::net::TcpStream>,
     shutdown_deadline: Option<Instant>,
+    sweep_interval: Option<Duration>,
+    next_sweep: Instant,
+}
+
+fn compute_sweep_interval(server: &ServerState) -> Option<Duration> {
+    let mut min_ms = u64::MAX;
+    for &ms in &[
+        server.limits.header_timeout_ms,
+        server.limits.keepalive_timeout_ms,
+        server.limits.request_timeout_ms,
+    ] {
+        if ms > 0 && ms < min_ms {
+            min_ms = ms;
+        }
+    }
+    if min_ms == u64::MAX {
+        None
+    } else {
+        let step_ms = (min_ms / 4).clamp(5, 250);
+        Some(Duration::from_millis(step_ms))
+    }
 }
 
 pub fn run_io_shard(
@@ -124,6 +152,8 @@ pub fn run_io_shard(
     handle: Arc<IoShardHandle>,
     server: Arc<ServerState>,
 ) {
+    let sweep_interval = compute_sweep_interval(&server);
+    let now = Instant::now();
     let mut runner = ShardRunner {
         shard_id,
         poll,
@@ -139,11 +169,15 @@ pub fn run_io_shard(
         to_read: Vec::with_capacity(128),
         to_write: Vec::with_capacity(128),
         to_close: Vec::with_capacity(32),
+        to_timeout_408: Vec::with_capacity(32),
+        to_timeout_504: Vec::with_capacity(32),
         to_mark_readable: Vec::with_capacity(64),
         local_bufs: Vec::with_capacity(MAX_LOCAL_BUFS),
         scratch_resps: Vec::with_capacity(128),
         scratch_new_conns: Vec::with_capacity(64),
         shutdown_deadline: None,
+        sweep_interval,
+        next_sweep: now + sweep_interval.unwrap_or_else(|| Duration::from_secs(60)),
     };
     runner.run_loop();
 }
@@ -192,12 +226,21 @@ impl ShardRunner {
             } else {
                 self.accept_new_conns();
                 self.drain_ready();
+                if let Some(interval) = self.sweep_interval {
+                    let now = Instant::now();
+                    if now >= self.next_sweep {
+                        self.sweep_timeouts(now);
+                        self.next_sweep = now + interval;
+                    }
+                }
             }
 
             let mut timeout = if !self.ready_queue.is_empty() {
                 Some(Duration::ZERO)
             } else if shutdown {
                 Some(Duration::from_millis(10))
+            } else if let Some(interval) = self.sweep_interval {
+                Some(Duration::from_millis(50).min(interval))
             } else {
                 Some(Duration::from_millis(50))
             };
@@ -233,6 +276,9 @@ impl ShardRunner {
         };
         if cleared > 0 {
             self.handle.pending.fetch_sub(cleared, Ordering::SeqCst);
+            self.handle
+                .active_conns
+                .fetch_sub(cleared, Ordering::Relaxed);
         }
         self.ready_queue.clear();
         for conn_id in 0..self.conns.len() {
@@ -265,6 +311,7 @@ impl ShardRunner {
         }
         let drained_count = drained.len();
         if drained_count > 0 {
+            let now = Instant::now();
             self.handle
                 .pending
                 .fetch_sub(drained_count, Ordering::SeqCst);
@@ -280,7 +327,7 @@ impl ShardRunner {
                     (id, 1)
                 };
                 let read_buf = self.take_buf();
-                let mut conn = Conn::new(stream, gen, read_buf);
+                let mut conn = Conn::new(stream, gen, read_buf, now);
                 if self
                     .poll
                     .registry()
@@ -289,11 +336,11 @@ impl ShardRunner {
                 {
                     self.conns[conn_id] = Some(conn);
                     self.active_conns += 1;
-                    self.handle.active_conns.fetch_add(1, Ordering::Relaxed);
                     self.ready_queue.push_back(conn_id);
                 } else {
                     self.put_buf(conn.read_buf);
                     self.free_ids.push(conn_id);
+                    self.handle.active_conns.fetch_sub(1, Ordering::Relaxed);
                 }
             }
         }
@@ -322,8 +369,14 @@ impl ShardRunner {
                     continue;
                 }
 
+                self.server
+                    .stats
+                    .in_flight_requests
+                    .fetch_sub(1, Ordering::Relaxed);
                 let old = {
                     let conn = self.conns[resp.conn_id].as_mut().unwrap();
+                    conn.state = ConnState::Writing;
+                    conn.state_since = Instant::now();
                     let old = conn.write_buf.replace(resp.buf);
                     conn.write_pos = 0;
                     conn.keep_alive = resp.keep_alive;
@@ -397,6 +450,12 @@ impl ShardRunner {
     fn close_conn(&mut self, conn_id: usize) {
         if let Some(slot) = self.conns.get_mut(conn_id) {
             if let Some(mut conn) = slot.take() {
+                if conn.state == ConnState::InFlight {
+                    self.server
+                        .stats
+                        .in_flight_requests
+                        .fetch_sub(1, Ordering::Relaxed);
+                }
                 let _ = self.poll.registry().deregister(&mut conn.stream);
                 self.put_buf(conn.read_buf);
                 if let Some(wb) = conn.write_buf {
@@ -406,6 +465,64 @@ impl ShardRunner {
                 self.active_conns = self.active_conns.saturating_sub(1);
                 self.handle.active_conns.fetch_sub(1, Ordering::Relaxed);
             }
+        }
+    }
+
+    fn sweep_timeouts(&mut self, now: Instant) {
+        if self.active_conns == 0 {
+            return;
+        }
+        let header_ms = self.server.limits.header_timeout_ms;
+        let keepalive_ms = self.server.limits.keepalive_timeout_ms;
+        let request_ms = self.server.limits.request_timeout_ms;
+        self.to_close.clear();
+        self.to_timeout_408.clear();
+        self.to_timeout_504.clear();
+
+        for (conn_id, slot) in self.conns.iter().enumerate() {
+            let Some(conn) = slot.as_ref() else {
+                continue;
+            };
+            let elapsed_ms = now.saturating_duration_since(conn.state_since).as_millis() as u64;
+            match conn.state {
+                ConnState::Reading => {
+                    let is_idle_keepalive =
+                        conn.served_requests > 0 && conn.read_pos >= conn.read_buf.len();
+                    if is_idle_keepalive {
+                        if keepalive_ms > 0 && elapsed_ms >= keepalive_ms {
+                            self.to_close.push(conn_id);
+                        }
+                    } else if header_ms > 0 && elapsed_ms >= header_ms {
+                        self.to_timeout_408.push(conn_id);
+                    }
+                }
+                ConnState::InFlight => {
+                    if request_ms > 0 && elapsed_ms >= request_ms {
+                        self.to_timeout_504.push(conn_id);
+                    }
+                }
+                ConnState::Writing => {}
+            }
+        }
+
+        for i in 0..self.to_close.len() {
+            self.close_conn(self.to_close[i]);
+        }
+        for i in 0..self.to_timeout_408.len() {
+            let cid = self.to_timeout_408[i];
+            self.server
+                .stats
+                .requests_timed_out
+                .fetch_add(1, Ordering::Relaxed);
+            self.send_error_and_close(cid, ParseError::RequestTimeout);
+        }
+        for i in 0..self.to_timeout_504.len() {
+            let cid = self.to_timeout_504[i];
+            self.server
+                .stats
+                .requests_timed_out
+                .fetch_add(1, Ordering::Relaxed);
+            self.send_error_and_close(cid, ParseError::GatewayTimeout);
         }
     }
 
@@ -425,6 +542,7 @@ impl ShardRunner {
                 let recycled = conn.write_buf.take();
                 conn.write_pos = 0;
                 conn.state = ConnState::Reading;
+                conn.state_since = Instant::now();
                 let _ = self.poll.registry().reregister(
                     &mut conn.stream,
                     Token(conn_id),
@@ -456,6 +574,7 @@ impl ShardRunner {
                 let recycled = conn.write_buf.take();
                 conn.write_pos = 0;
                 conn.state = ConnState::Reading;
+                conn.state_since = Instant::now();
                 if conn.read_pos < conn.read_buf.len() || conn.pending_read {
                     conn.pending_read = false;
                     self.ready_queue.push_back(conn_id);
@@ -466,6 +585,7 @@ impl ShardRunner {
             }
             Ok(false) => {
                 conn.state = ConnState::Writing;
+                conn.state_since = Instant::now();
                 let _ = self.poll.registry().reregister(
                     &mut conn.stream,
                     Token(conn_id),
@@ -499,8 +619,10 @@ impl ShardRunner {
             return;
         }
         conn.pending_read = false;
+        let was_idle_keepalive = conn.served_requests > 0 && conn.read_pos >= conn.read_buf.len();
 
         let mut eof = false;
+        let mut read_any = false;
         loop {
             match conn.stream.read(self.scratch_read_buf.as_mut()) {
                 Ok(0) => {
@@ -508,6 +630,7 @@ impl ShardRunner {
                     break;
                 }
                 Ok(n) => {
+                    read_any = true;
                     if conn.read_buf.len() - conn.read_pos + n > MAX_REQUEST_BYTES {
                         self.send_error_and_close(conn_id, ParseError::ContentTooLarge);
                         return;
@@ -521,6 +644,9 @@ impl ShardRunner {
                     return;
                 }
             }
+        }
+        if was_idle_keepalive && read_any {
+            conn.state_since = Instant::now();
         }
 
         loop {
@@ -593,10 +719,16 @@ impl ShardRunner {
                     conn.write_pos = 0;
                     conn.read_pos += frame.total_req_len;
                     conn.keep_alive = frame.keep_alive;
+                    conn.served_requests += 1;
+                    self.server
+                        .stats
+                        .requests_total
+                        .fetch_add(1, Ordering::Relaxed);
                     match flush_conn_write(conn) {
                         Ok(true) => {
                             let recycled = conn.write_buf.take();
                             conn.write_pos = 0;
+                            conn.state_since = Instant::now();
                             if let Some(b) = recycled {
                                 self.put_buf(b);
                             }
@@ -608,6 +740,7 @@ impl ShardRunner {
                         }
                         Ok(false) => {
                             conn.state = ConnState::Writing;
+                            conn.state_since = Instant::now();
                             let _ = self.poll.registry().reregister(
                                 &mut conn.stream,
                                 Token(conn_id),
@@ -651,7 +784,6 @@ impl ShardRunner {
             };
 
             conn.keep_alive = frame.keep_alive;
-            conn.state = ConnState::InFlight;
 
             let parsed_req = ParsedRequest {
                 req_id: pack_req_id(self.shard_id, conn.gen, conn_id),
@@ -668,7 +800,31 @@ impl ShardRunner {
                 pending_cors,
             };
 
-            self.server.dispatcher.dispatch(parsed_req);
+            match self.server.dispatcher.try_dispatch(parsed_req) {
+                Ok(()) => {
+                    if let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) {
+                        conn.state = ConnState::InFlight;
+                        conn.state_since = Instant::now();
+                        conn.served_requests += 1;
+                    }
+                    self.server
+                        .stats
+                        .requests_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.server
+                        .stats
+                        .in_flight_requests
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Err(rejected) => {
+                    self.put_buf(rejected.raw_buf);
+                    self.server
+                        .stats
+                        .requests_rejected
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.send_error_and_close(conn_id, ParseError::ServiceUnavailable);
+                }
+            }
             return;
         }
     }
