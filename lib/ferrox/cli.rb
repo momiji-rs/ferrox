@@ -33,6 +33,7 @@ module Ferrox
       max_worker_rss
       queue_depth
       pidfile
+      state_path
       control_bind
       control_token
       restart_command
@@ -58,6 +59,7 @@ module Ferrox
           -m, --mode MODE                  Concurrency mode: ractor, threaded, or auto (default: ractor)
           -C, --config PATH                Path to Ferrox configuration file
           -P, --pidfile PATH               Path to PID file
+          -S, --state PATH                 Path to control state file (JSON for ferroxctl)
               --control-bind ADDRESS       Native control plane address (host:port, tcp://..., or unix:///path)
               --control-token TOKEN        Bearer token for control /stats and /metrics
               --max-connections N          Maximum concurrent connections (default: 1024)
@@ -77,6 +79,9 @@ module Ferrox
               --check                      Check Ractor shareability of the app and exit
           -v, --version                    Print version and exit
           -h, --help                       Show this help message and exit
+
+      Subcommands:
+          ferrox ctl [options] <command>   Control a running Ferrox server (see `ferrox ctl --help`)
     HELP
 
     SHORT_VALUE_FLAGS = {
@@ -87,7 +92,8 @@ module Ferrox
       "-w" => "--workers",
       "-m" => "--mode",
       "-C" => "--config",
-      "-P" => "--pidfile"
+      "-P" => "--pidfile",
+      "-S" => "--state"
     }.freeze
 
     VALUE_FLAGS = %w[
@@ -105,6 +111,7 @@ module Ferrox
       --mode
       --config
       --pidfile
+      --state
       --control-bind
       --control-token
       --max-connections
@@ -289,6 +296,8 @@ module Ferrox
         options[:config_file] = val
       when "--pidfile"
         options[:pidfile] = val
+      when "--state"
+        options[:state_path] = val
       when "--control-bind"
         options[:control_bind] = val
       when "--control-token"
@@ -367,6 +376,10 @@ module Ferrox
     end
 
     def self.run(argv = ARGV, env = ENV, stdout: $stdout, stderr: $stderr)
+      if argv.first == "ctl"
+        return Ferrox::ControlCLI.run(argv[1..], env, stdout: stdout, stderr: stderr)
+      end
+
       options = parse(argv, env)
 
       case options[:action]

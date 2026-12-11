@@ -345,6 +345,12 @@ module Ferrox
       @options[:pidfile] = val&.to_s
     end
 
+    def state_path(val = UNSET)
+      return @options[:state_path] if val.equal?(UNSET)
+
+      @options[:state_path] = val&.to_s
+    end
+
     def control_bind(val = UNSET)
       return @options[:control_bind] if val.equal?(UNSET)
 

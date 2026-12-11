@@ -58,6 +58,7 @@ pub struct ServerStats {
 pub struct ServerState {
     pub started_at: Instant,
     pub draining: AtomicBool,
+    pub immediate_halt: AtomicBool,
     pub shared_slot: Option<(Arc<SharedClusterMetrics>, usize)>,
     pub cors: CorsEngine,
     pub limits: ServerLimits,
@@ -243,6 +244,18 @@ pub fn record_respawn(server_id: u64) -> Value {
 pub fn mark_draining(server_id: u64) -> Value {
     if let Some(state) = get_server(server_id) {
         state.draining.store(true, Ordering::SeqCst);
+    }
+    Ruby::get().unwrap().qnil().as_value()
+}
+
+pub fn server_set_immediate_halt(server_id: u64) -> Value {
+    if let Some(state) = get_server(server_id) {
+        state.immediate_halt.store(true, Ordering::Release);
+        if state.shards_shutdown.load(Ordering::Acquire) {
+            for shard in &state.io_shards {
+                shard.wake();
+            }
+        }
     }
     Ruby::get().unwrap().qnil().as_value()
 }
@@ -1262,6 +1275,7 @@ pub fn server_start(
     let state = Arc::new(ServerState {
         started_at: Instant::now(),
         draining: AtomicBool::new(false),
+        immediate_halt: AtomicBool::new(false),
         shared_slot,
         cors,
         limits,

@@ -365,4 +365,81 @@ class ControlPlaneTest < Minitest::Test
       assert status.success?, "expected clean CLI exit, got #{status.inspect}"
     end
   end
+
+  def test_control_plane_stop_endpoint_validates_auth_and_stops_server
+    app = Ractor.shareable_proc { |_env| [200, { "content-type" => "text/plain" }, ["ok"]] }
+    server = Ferrox::Server.new(
+      app,
+      host: "127.0.0.1",
+      port: 0,
+      workers: 1,
+      mode: :ractor,
+      control_bind: "127.0.0.1:0",
+      control_token: "stop-secret"
+    )
+    run_thread = Thread.new { server.run }
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+    sleep 0.02 until server.control_port || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+    cport = server.control_port
+    refute_nil cport
+
+    assert_equal "405", control_request(cport, "/stop").code
+    assert_equal "401", control_request(cport, "/stop", method: "POST").code
+    assert_equal "401", control_request(cport, "/stop", method: "POST", headers: { "Authorization" => "Bearer wrong" }).code
+
+    res = control_request(cport, "/stop", method: "POST", headers: { "Authorization" => "Bearer stop-secret" })
+    assert_equal "202", res.code
+    assert_equal "stopping", JSON.parse(res.body)["status"]
+
+    refute_nil run_thread.join(5.0), "expected server.run to terminate after POST /stop"
+  ensure
+    server&.stop
+    run_thread&.join(1.0)
+  end
+
+  def test_control_plane_halt_endpoint_aborts_slow_drain_immediately
+    entered = Queue.new
+    app = lambda do |env|
+      if env["PATH_INFO"] == "/hang"
+        entered << true
+        sleep 8.0
+      end
+      [200, { "content-type" => "text/plain" }, ["ok"]]
+    end
+    server = Ferrox::Server.new(
+      app,
+      host: "127.0.0.1",
+      port: 0,
+      workers: 1,
+      mode: :threaded,
+      shutdown_timeout: 15.0,
+      control_bind: "127.0.0.1:0",
+      control_token: "halt-secret"
+    )
+    run_thread = Thread.new { server.run }
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+    sleep 0.02 until (server.control_port && server.port.to_i > 0) || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+    cport = server.control_port
+    app_port = server.port
+
+    assert_equal "405", control_request(cport, "/halt").code
+    assert_equal "401", control_request(cport, "/halt", method: "POST").code
+
+    client = TCPSocket.new("127.0.0.1", app_port)
+    client.write("GET /hang HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    entered.pop
+
+    t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    res = control_request(cport, "/halt", method: "POST", headers: { "Authorization" => "Bearer halt-secret" })
+    assert_equal "202", res.code
+    assert_equal "halting", JSON.parse(res.body)["status"]
+
+    refute_nil run_thread.join(3.0), "expected server.run to halt promptly without waiting 15s shutdown_timeout"
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+    assert_operator elapsed, :<, 2.5
+  ensure
+    client&.close rescue nil
+    server&.halt
+    run_thread&.join(1.0)
+  end
 end

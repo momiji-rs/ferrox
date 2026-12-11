@@ -201,6 +201,8 @@ struct ControlState {
     shutdown: AtomicBool,
     scale_target: AtomicUsize,
     hot_restart_requested: AtomicBool,
+    stop_requested: AtomicBool,
+    halt_requested: AtomicBool,
     waker: Mutex<Option<Waker>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -406,6 +408,8 @@ fn spawn_control_server(
         shutdown: AtomicBool::new(false),
         scale_target: AtomicUsize::new(0),
         hot_restart_requested: AtomicBool::new(false),
+        stop_requested: AtomicBool::new(false),
+        halt_requested: AtomicBool::new(false),
         waker: Mutex::new(Some(waker)),
         thread: Mutex::new(None),
     });
@@ -597,6 +601,20 @@ pub fn control_take_hot_restart(control_id: u64) -> bool {
         return false;
     };
     state.hot_restart_requested.swap(false, Ordering::AcqRel)
+}
+
+pub fn control_take_stop(control_id: u64) -> bool {
+    let Some(state) = control_registry().lock().get(&control_id).cloned() else {
+        return false;
+    };
+    state.stop_requested.swap(false, Ordering::AcqRel)
+}
+
+pub fn control_take_halt(control_id: u64) -> bool {
+    let Some(state) = control_registry().lock().get(&control_id).cloned() else {
+        return false;
+    };
+    state.halt_requested.swap(false, Ordering::AcqRel)
 }
 
 pub fn control_stop(control_id: u64) -> Value {
@@ -848,6 +866,41 @@ fn run_control_loop(poll: Poll, listener: ControlListener, state: Arc<ControlSta
     }
 }
 
+fn require_post_authorized(
+    method: &str,
+    expected_token: Option<&str>,
+    bearer_token: Option<&str>,
+) -> Option<Vec<u8>> {
+    if method != "POST" {
+        return Some(build_http_response(
+            405,
+            "Method Not Allowed",
+            "application/json",
+            "{\"error\":\"method not allowed\"}\n",
+            method == "HEAD",
+        ));
+    }
+    if !authorized(expected_token, bearer_token) {
+        return Some(build_http_response(
+            401,
+            "Unauthorized",
+            "application/json",
+            "{\"error\":\"unauthorized\"}\n",
+            false,
+        ));
+    }
+    None
+}
+
+fn is_target_draining(target: &ControlTarget) -> bool {
+    match target {
+        ControlTarget::Single { server, .. } => {
+            server.draining.load(Ordering::Acquire) || server.shutdown.load(Ordering::Acquire)
+        }
+        ControlTarget::Master(master) => master.draining.load(Ordering::Acquire),
+    }
+}
+
 fn build_response_for_request(req_bytes: &[u8], state: &ControlState) -> Vec<u8> {
     let head = match std::str::from_utf8(req_bytes) {
         Ok(s) => s,
@@ -886,32 +939,48 @@ fn build_response_for_request(req_bytes: &[u8], state: &ControlState) -> Vec<u8>
         }
     }
 
-    if path == "/hot-restart" {
-        if method != "POST" {
-            return build_http_response(
-                405,
-                "Method Not Allowed",
-                "application/json",
-                "{\"error\":\"method not allowed\"}\n",
-                method == "HEAD",
-            );
+    if path == "/stop" {
+        if let Some(err) = require_post_authorized(method, state.token.as_deref(), bearer_token) {
+            return err;
         }
-        if !authorized(state.token.as_deref(), bearer_token) {
+        if is_target_draining(&state.target) {
             return build_http_response(
-                401,
-                "Unauthorized",
+                503,
+                "Service Unavailable",
                 "application/json",
-                "{\"error\":\"unauthorized\"}\n",
+                "{\"error\":\"server is draining\"}\n",
                 false,
             );
         }
-        let is_draining = match &state.target {
-            ControlTarget::Single { server, .. } => {
-                server.draining.load(Ordering::Acquire) || server.shutdown.load(Ordering::Acquire)
-            }
-            ControlTarget::Master(master) => master.draining.load(Ordering::Acquire),
-        };
-        if is_draining {
+        state.stop_requested.store(true, Ordering::Release);
+        return build_http_response(
+            202,
+            "Accepted",
+            "application/json",
+            "{\"status\":\"stopping\"}\n",
+            false,
+        );
+    }
+
+    if path == "/halt" {
+        if let Some(err) = require_post_authorized(method, state.token.as_deref(), bearer_token) {
+            return err;
+        }
+        state.halt_requested.store(true, Ordering::Release);
+        return build_http_response(
+            202,
+            "Accepted",
+            "application/json",
+            "{\"status\":\"halting\"}\n",
+            false,
+        );
+    }
+
+    if path == "/hot-restart" {
+        if let Some(err) = require_post_authorized(method, state.token.as_deref(), bearer_token) {
+            return err;
+        }
+        if is_target_draining(&state.target) {
             return build_http_response(
                 503,
                 "Service Unavailable",
@@ -931,45 +1000,15 @@ fn build_response_for_request(req_bytes: &[u8], state: &ControlState) -> Vec<u8>
     }
 
     if path == "/scale" {
-        if method != "POST" {
-            return build_http_response(
-                405,
-                "Method Not Allowed",
-                "application/json",
-                "{\"error\":\"method not allowed\"}\n",
-                method == "HEAD",
-            );
-        }
-        if !authorized(state.token.as_deref(), bearer_token) {
-            return build_http_response(
-                401,
-                "Unauthorized",
-                "application/json",
-                "{\"error\":\"unauthorized\"}\n",
-                false,
-            );
+        if let Some(err) = require_post_authorized(method, state.token.as_deref(), bearer_token) {
+            return err;
         }
         return handle_scale_request(raw_target, state);
     }
 
     if path == "/phased-restart" {
-        if method != "POST" {
-            return build_http_response(
-                405,
-                "Method Not Allowed",
-                "application/json",
-                "{\"error\":\"method not allowed\"}\n",
-                method == "HEAD",
-            );
-        }
-        if !authorized(state.token.as_deref(), bearer_token) {
-            return build_http_response(
-                401,
-                "Unauthorized",
-                "application/json",
-                "{\"error\":\"unauthorized\"}\n",
-                false,
-            );
+        if let Some(err) = require_post_authorized(method, state.token.as_deref(), bearer_token) {
+            return err;
         }
         return match &state.target {
             ControlTarget::Single { .. } => build_http_response(

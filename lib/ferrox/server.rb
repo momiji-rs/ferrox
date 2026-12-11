@@ -472,6 +472,7 @@ module Ferrox
       max_worker_rss: nil,
       queue_depth: 1024,
       pidfile: nil,
+      state_path: nil,
       control_bind: nil,
       control_token: nil,
       lowlevel_error_handler: nil,
@@ -500,7 +501,7 @@ module Ferrox
     }.freeze
 
     attr_reader :host, :port, :ports, :processes, :max_processes, :workers, :max_workers, :mode,
-                :fiber_scheduler, :pidfile, :unix, :tls_cert, :tls_key, :tls_ca, :tls_verify_client,
+                :fiber_scheduler, :pidfile, :state_path, :unix, :tls_cert, :tls_key, :tls_ca, :tls_verify_client,
                 :child_pids, :control_bind, :control_port, :preload_app, :directory, :phased_restarts,
                 :worker_timeout, :max_worker_rss, :watchdog_kills, :rss_rotations,
                 :inherited_listeners, :restart_command, :restart_file, :file_restarts,
@@ -533,6 +534,7 @@ module Ferrox
       max_worker_rss: UNSET,
       queue_depth: UNSET,
       pidfile: UNSET,
+      state_path: UNSET,
       control_bind: UNSET,
       control_token: UNSET,
       lowlevel_error_handler: UNSET,
@@ -560,6 +562,7 @@ module Ferrox
       restart_file: UNSET,
       config_file: nil
     )
+      @config_file = config_file
       cfg_opts = if config_file
         Ferrox::Configuration.load_file(config_file).to_h
       else
@@ -647,6 +650,7 @@ module Ferrox
       @max_worker_rss = raw_rss.nil? ? nil : Ferrox::Configuration.validate_byte_size("max_worker_rss", raw_rss)
       @queue_depth = resolve.call(queue_depth, :queue_depth)
       @pidfile = resolve.call(pidfile, :pidfile)
+      @state_path = resolve.call(state_path, :state_path)
       @control_bind = resolve.call(control_bind, :control_bind)
       @control_token = resolve.call(control_token, :control_token)
       @after_boot = normalize_hooks(resolve.call(after_boot, :after_boot))
@@ -726,6 +730,9 @@ module Ferrox
         tls_verify_client: @tls_verify_client&.to_s
       }
       @pidfile_owned = false
+      @state_file_owned = false
+      @draining_server_id = nil
+      @draining_kill_pids = nil
       @started_at = nil
 
       workers = resolve.call(workers, :workers)
@@ -828,6 +835,7 @@ module Ferrox
             @port
           )
         end
+        write_state_file!
         start_single_scale_poller
         invoke_main_hook(@after_boot, self)
         notify_hot_restart_ready!
@@ -1002,7 +1010,11 @@ module Ferrox
         "respawns=#{s[:respawns]} uptime=#{s[:uptime]}s"
     end
 
-    def stop
+    def halt
+      stop(force: true)
+    end
+
+    def stop(force: false)
       if @multiprocess && @child_pids
         pids = nil
         listener_fd = nil
@@ -1012,26 +1024,40 @@ module Ferrox
         sup_thread = nil
         pr_thread = nil
         do_shutdown_hook = false
+        kill_pids_now = nil
         @stop_mutex.synchronize do
-          return if @stopping && @child_pids.empty? && @master_listener_fd.nil? && @control_id.nil? && @cluster_metrics_id.nil?
+          if @stopping && @child_pids.empty? && @master_listener_fd.nil? && @control_id.nil? && @cluster_metrics_id.nil?
+            kill_pids_now = @draining_kill_pids&.dup if force
+            return unless kill_pids_now && !kill_pids_now.empty?
+          else
+            @stopping = true
+            ctrl_id = @control_id
+            @control_id = nil
+            @control_port = nil
+            cm_id = @cluster_metrics_id
+            @cluster_metrics_id = nil
+            Native.control_set_draining(ctrl_id) if ctrl_id
+            do_shutdown_hook = true
+            sup_thread = @supervisor_thread
+            @supervisor_thread = nil
+            pr_thread = @phased_restart_thread
+            @phased_restart_thread = nil
+            listener_fd = @master_listener_fd
+            @master_listener_fd = nil
+            extra_binds = @master_extra_binds.dup
+            @master_extra_binds.clear
+            remove_pidfile!
+            remove_state_file!
+          end
+        end
 
-          @stopping = true
-          ctrl_id = @control_id
-          @control_id = nil
-          @control_port = nil
-          cm_id = @cluster_metrics_id
-          @cluster_metrics_id = nil
-          Native.control_set_draining(ctrl_id) if ctrl_id
-          do_shutdown_hook = true
-          sup_thread = @supervisor_thread
-          @supervisor_thread = nil
-          pr_thread = @phased_restart_thread
-          @phased_restart_thread = nil
-          listener_fd = @master_listener_fd
-          @master_listener_fd = nil
-          extra_binds = @master_extra_binds.dup
-          @master_extra_binds.clear
-          remove_pidfile!
+        if kill_pids_now
+          kill_pids_now.each do |pid|
+            Process.kill("KILL", pid)
+          rescue Errno::ESRCH, Errno::ECHILD
+            nil
+          end
+          return
         end
 
         wake_scale_poller!
@@ -1048,9 +1074,11 @@ module Ferrox
           @draining_pids&.clear
           copy = (@child_pids.compact + draining).uniq
           @child_pids.clear
+          @draining_kill_pids = copy
           copy
         end
-        stop_multiprocess_children(pids, listener_fd, extra_binds) if !pids.empty? || !listener_fd.nil? || !extra_binds.empty?
+        stop_multiprocess_children(pids, listener_fd, extra_binds, force: force) if !pids.empty? || !listener_fd.nil? || !extra_binds.empty?
+        @draining_kill_pids = nil
         Native.control_stop(ctrl_id) if ctrl_id
         Native.cluster_metrics_destroy(cm_id) if cm_id
         invoke_main_hook(@after_stopped, self) if do_shutdown_hook
@@ -1063,26 +1091,37 @@ module Ferrox
       sup_thread = nil
       scale_thread = nil
       hb_thread = nil
+      halt_draining_sid = nil
       @stop_mutex.synchronize do
-        return unless @server_id
+        if @server_id.nil?
+          halt_draining_sid = @draining_server_id if force
+          return unless halt_draining_sid
+        else
+          @stopping = true
+          sid = @server_id
+          @draining_server_id = sid
+          @server_id = nil
+          ctrl_id = @control_id
+          @control_id = nil
+          @control_port = nil
+          Native.mark_draining(sid)
+          Native.control_set_draining(ctrl_id) if ctrl_id
+          exit_ch = @exit_channel
+          @exit_channel = nil
+          sup_thread = @worker_supervisor_thread
+          @worker_supervisor_thread = nil
+          scale_thread = @scale_poller_thread
+          @scale_poller_thread = nil
+          hb_thread = @child_heartbeat_thread
+          @child_heartbeat_thread = nil
+          remove_pidfile!
+          remove_state_file!
+        end
+      end
 
-        @stopping = true
-        sid = @server_id
-        @server_id = nil
-        ctrl_id = @control_id
-        @control_id = nil
-        @control_port = nil
-        Native.mark_draining(sid)
-        Native.control_set_draining(ctrl_id) if ctrl_id
-        exit_ch = @exit_channel
-        @exit_channel = nil
-        sup_thread = @worker_supervisor_thread
-        @worker_supervisor_thread = nil
-        scale_thread = @scale_poller_thread
-        @scale_poller_thread = nil
-        hb_thread = @child_heartbeat_thread
-        @child_heartbeat_thread = nil
-        remove_pidfile!
+      if halt_draining_sid
+        Native.server_set_immediate_halt(halt_draining_sid)
+        return
       end
 
       wake_scale_poller!
@@ -1104,7 +1143,9 @@ module Ferrox
       end
       sup_thread&.join
 
+      Native.server_set_immediate_halt(sid) if force
       Native.server_stop(sid)
+      @draining_server_id = nil
       ractor_list, thread_list = @workers_mutex.synchronize do
         r = @ractors.compact
         @ractors.clear
@@ -1112,8 +1153,18 @@ module Ferrox
         @threads.clear
         [r, t]
       end
-      ractor_list.each(&:join)
-      thread_list.each(&:join)
+      if force
+        thread_list.each do |t|
+          unless t.join(0.05)
+            t.kill rescue nil
+            t.join(0.05)
+          end
+        end
+        sleep 0.02 unless ractor_list.empty?
+      else
+        ractor_list.each(&:join)
+        thread_list.each(&:join)
+      end
       Native.control_stop(ctrl_id) if ctrl_id
       invoke_main_hook(@after_stopped, self)
     end
@@ -1126,6 +1177,7 @@ module Ferrox
       stop if @server_id || (@child_pids && !@child_pids.empty?) || @master_listener_fd || @control_id
       @stop_thread&.join
       remove_pidfile!
+      remove_state_file!
     end
 
     def phased_restart(grace_timeout: nil)
@@ -2209,6 +2261,8 @@ module Ferrox
         @master_extra_binds = nil
         @pidfile = nil
         @pidfile_owned = false
+        @state_path = nil
+        @state_file_owned = false
         @restart_file = nil
         @file_restarts = 0
         @after_boot = nil
@@ -2288,6 +2342,11 @@ module Ferrox
           check_child_health!
           check_restart_file!
 
+          if @control_id && Native.control_take_halt(@control_id)
+            trigger_control_stop_async!(force: true)
+          elsif @control_id && Native.control_take_stop(@control_id)
+            trigger_control_stop_async!(force: false)
+          end
           if @control_id && Native.control_take_hot_restart(@control_id)
             trigger_hot_restart_async!
           end
@@ -2423,6 +2482,7 @@ module Ferrox
       end
 
       write_pidfile!
+      write_state_file!
       if @control_id
         Native.control_update_master(@control_id, true, false, @respawns, @child_pids.compact)
       end
@@ -2597,22 +2657,26 @@ module Ferrox
       end
     end
 
-    def stop_multiprocess_children(pids, listener_fd, extra_binds = [])
-      pids.each do |pid|
-        Process.kill("TERM", pid)
-      rescue Errno::ESRCH, Errno::ECHILD
-        nil
-      end
-
-      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @shutdown_timeout + 2.0
-      alive = pids.dup
-      until alive.empty? || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
-        alive.reject! do |pid|
-          !!Process.waitpid(pid, Process::WNOHANG)
-        rescue Errno::ECHILD
-          true
+    def stop_multiprocess_children(pids, listener_fd, extra_binds = [], force: false)
+      unless force
+        pids.each do |pid|
+          Process.kill("TERM", pid)
+        rescue Errno::ESRCH, Errno::ECHILD
+          nil
         end
-        sleep 0.02 unless alive.empty?
+
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @shutdown_timeout + 2.0
+        alive = pids.dup
+        until alive.empty? || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+          alive.reject! do |pid|
+            !!Process.waitpid(pid, Process::WNOHANG)
+          rescue Errno::ECHILD
+            true
+          end
+          sleep 0.02 unless alive.empty?
+        end
+      else
+        alive = pids.dup
       end
 
       alive.each do |pid|
@@ -2699,6 +2763,11 @@ module Ferrox
           @stop_thread = Thread.new { stop }
         end
       end
+      if Signal.list.key?("QUIT")
+        Signal.trap("QUIT") do
+          @stop_thread = Thread.new { halt }
+        end
+      end
       if Signal.list.key?("USR1")
         Signal.trap("USR1") do
           Thread.new { $stderr.puts(format_stats_line) }
@@ -2714,6 +2783,11 @@ module Ferrox
         %w[INT TERM].each do |sig|
           Signal.trap(sig) do
             @stop_thread = Thread.new { stop }
+          end
+        end
+        if Signal.list.key?("QUIT")
+          Signal.trap("QUIT") do
+            @stop_thread = Thread.new { halt }
           end
         end
         if Signal.list.key?("USR1")
@@ -2802,10 +2876,26 @@ module Ferrox
           process_pending_scale_events!
           check_child_health!
           check_restart_file!
+          if @control_id && Native.control_take_halt(@control_id)
+            trigger_control_stop_async!(force: true)
+          elsif @control_id && Native.control_take_stop(@control_id)
+            trigger_control_stop_async!(force: false)
+          end
           if @control_id && Native.control_take_hot_restart(@control_id)
             trigger_hot_restart_async!
           end
         end
+      end
+    end
+
+    def trigger_control_stop_async!(force:)
+      return if !force && (@stopping || @stop_thread&.alive?)
+
+      @stop_thread = Thread.new do
+        sleep 0.01
+        stop(force: force)
+      rescue StandardError => e
+        warn("[ferrox] control #{force ? 'halt' : 'stop'} failed: #{e.class}: #{e.message}")
       end
     end
 
@@ -2938,6 +3028,7 @@ module Ferrox
           @port
         )
       end
+      write_state_file!
     end
 
     def process_pending_scale_events!
@@ -3001,6 +3092,7 @@ module Ferrox
           nil
         end
       end
+      write_state_file! if @state_file_owned
       target
     end
 
@@ -3063,6 +3155,7 @@ module Ferrox
         end
         Native.cluster_metrics_set_active(@cluster_metrics_id, target) if @cluster_metrics_id
       end
+      write_state_file! if @state_file_owned
       target
     end
 
@@ -3096,6 +3189,90 @@ module Ferrox
         File.delete(@pidfile)
       end
     rescue SystemCallError
+      nil
+    end
+
+    def effective_control_bind
+      return nil unless @control_bind && !@control_bind.empty?
+
+      trimmed = @control_bind.strip
+      if trimmed.start_with?("unix://")
+        raw = trimmed.delete_prefix("unix://")
+        return "unix://#{File.expand_path(raw)}"
+      end
+
+      host_part = trimmed.delete_prefix("tcp://")
+      if @control_port && @control_port > 0 && host_part.match?(/:\d+\z/)
+        host_only = host_part.sub(/:\d+\z/, "")
+        return "tcp://#{host_only}:#{@control_port}"
+      end
+      "tcp://#{host_part}"
+    end
+
+    def effective_binds_list
+      binds = []
+      if @unix && !@unix.empty?
+        binds << "unix://#{File.expand_path(@unix)}"
+      elsif @port && @port > 0
+        binds << "tcp://#{@host}:#{@port}"
+      end
+      @extra_binds&.each_with_index do |eb, idx|
+        if eb[:unix] && !eb[:unix].empty?
+          binds << "unix://#{File.expand_path(eb[:unix])}"
+        else
+          p = (@ports && @ports[idx + 1]) || eb[:port]
+          binds << "tcp://#{eb[:host] || @host}:#{p}" if p && p > 0
+        end
+      end
+      binds
+    end
+
+    def write_state_file!
+      return unless @state_path && !@state_path.empty?
+
+      require "json"
+      require "fileutils"
+      require "time"
+
+      dir = File.dirname(@state_path)
+      FileUtils.mkdir_p(dir) unless dir == "." || File.directory?(dir)
+
+      payload = {
+        pid: Process.pid,
+        version: Ferrox::VERSION,
+        mode: @mode.to_s,
+        processes: @processes,
+        workers: @workers,
+        port: @port,
+        unix: @unix,
+        binds: effective_binds_list,
+        control_bind: effective_control_bind,
+        control_token: @control_token,
+        pidfile: @pidfile,
+        config_file: @config_file,
+        directory: @directory,
+        started_at: Time.now.utc.iso8601
+      }
+
+      tmp_path = "#{@state_path}.tmp.#{Process.pid}.#{Thread.current.object_id}"
+      File.open(tmp_path, File::WRONLY | File::CREAT | File::TRUNC, 0o600) do |f|
+        f.write("#{JSON.pretty_generate(payload)}\n")
+      end
+      File.chmod(0o600, tmp_path)
+      File.rename(tmp_path, @state_path)
+      @state_file_owned = true
+    end
+
+    def remove_state_file!
+      return unless @state_file_owned && @state_path && !@state_path.empty?
+
+      @state_file_owned = false
+      return unless File.exist?(@state_path)
+
+      require "json"
+      data = JSON.parse(File.read(@state_path))
+      File.delete(@state_path) if data.is_a?(Hash) && data["pid"] == Process.pid
+    rescue JSON::ParserError, SystemCallError
       nil
     end
 
