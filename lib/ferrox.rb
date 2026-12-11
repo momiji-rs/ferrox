@@ -1,10 +1,11 @@
 # frozen_string_literal: true
 
-begin
-  RUBY_VERSION =~ /(\d+\.\d+)/
-  require_relative "ferrox/#{Regexp.last_match(1)}/ferrox"
-rescue LoadError
-  require_relative "ferrox/ferrox"
+ruby_minor = RUBY_VERSION[/\A\d+\.\d+/]
+versioned_base = File.join(__dir__, "ferrox", ruby_minor, "ferrox")
+if File.exist?("#{versioned_base}.so") || File.exist?("#{versioned_base}.bundle")
+  require "ferrox/#{ruby_minor}/ferrox"
+else
+  require "ferrox/ferrox"
 end
 require_relative "ferrox/server"
 
