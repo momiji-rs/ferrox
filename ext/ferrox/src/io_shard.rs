@@ -6,8 +6,8 @@ use ferrox_core::h2::{
     h2_request_to_parsed, H2Conn, H2Event, CLIENT_PREFACE, ERR_INTERNAL_ERROR, ERR_NO_ERROR,
 };
 use ferrox_core::http::{
-    find_header_end, parse_http_frame, write_error_response, FrameParseResult, ParseError,
-    MAX_REQUEST_BYTES,
+    find_header_end, header_expects_continue, parse_http_frame, write_error_response,
+    FrameParseResult, ParseError, MAX_REQUEST_BYTES,
 };
 use mio::{Events, Interest, Poll, Token, Waker};
 use parking_lot::{Condvar, Mutex};
@@ -139,6 +139,7 @@ struct Conn {
     served_requests: u64,
     keep_alive: bool,
     reading_body: bool,
+    sent_100_continue: bool,
     pending_read: bool,
     stream_done: bool,
     stream_closed: Option<Arc<AtomicBool>>,
@@ -168,6 +169,7 @@ impl Conn {
             served_requests: 0,
             keep_alive: true,
             reading_body: false,
+            sent_100_continue: false,
             pending_read: false,
             stream_done: false,
             stream_closed: None,
@@ -696,6 +698,7 @@ impl ShardRunner {
                 && (conn.state == ConnState::Writing
                     || conn.state == ConnState::Streaming
                     || conn.state == ConnState::H2
+                    || conn.write_buf.is_some()
                     || conn.stream.wants_write())
             {
                 self.to_write.push(conn_id);
@@ -896,6 +899,7 @@ impl ShardRunner {
                             .fetch_sub(1, Ordering::Relaxed);
                         conn.state = ConnState::Reading;
                         conn.reading_body = false;
+                        conn.sent_100_continue = false;
                         conn.stream_done = false;
                         conn.stream_closed = None;
                         if !conn.keep_alive || self.server.shards_shutdown.load(Ordering::Relaxed) {
@@ -954,17 +958,22 @@ impl ShardRunner {
             return;
         };
         if conn.state == ConnState::Reading {
-            if conn.stream.wants_write() {
-                match conn.stream.flush_tls() {
+            if conn.write_buf.is_some() || conn.stream.wants_write() {
+                match flush_conn_write(conn) {
                     Ok(true) => {
+                        let recycled = conn.write_buf.take();
+                        conn.write_pos = 0;
                         let _ = self.poll.registry().reregister(
                             &mut conn.stream,
                             Token(conn_id),
                             Interest::READABLE,
                         );
+                        if let Some(wb) = recycled {
+                            self.put_buf(wb);
+                        }
                     }
                     Ok(false) => {}
-                    Err(_) => self.close_conn(conn_id),
+                    Err(()) => self.close_conn(conn_id),
                 }
             }
             return;
@@ -982,6 +991,7 @@ impl ShardRunner {
                 conn.write_pos = 0;
                 conn.state = ConnState::Reading;
                 conn.reading_body = false;
+                conn.sent_100_continue = false;
                 conn.state_since = Instant::now();
                 let _ = self.poll.registry().reregister(
                     &mut conn.stream,
@@ -1015,6 +1025,7 @@ impl ShardRunner {
                 conn.write_pos = 0;
                 conn.state = ConnState::Reading;
                 conn.reading_body = false;
+                conn.sent_100_continue = false;
                 conn.state_since = Instant::now();
                 if conn.read_pos < conn.read_buf.len() || conn.pending_read {
                     conn.pending_read = false;
@@ -1151,6 +1162,9 @@ impl ShardRunner {
                 FrameParseResult::Complete(f) => f,
                 FrameParseResult::Partial => {
                     let headers_complete = find_header_end(slice).is_some();
+                    let send_100 = headers_complete
+                        && !conn.sent_100_continue
+                        && header_expects_continue(slice);
                     if headers_complete && !conn.reading_body {
                         conn.reading_body = true;
                         conn.state_since = Instant::now();
@@ -1159,9 +1173,35 @@ impl ShardRunner {
                         conn.read_buf.drain(..conn.read_pos);
                         conn.read_pos = 0;
                     }
+                    if send_100 {
+                        conn.sent_100_continue = true;
+                        let mut wb = self
+                            .local_bufs
+                            .pop()
+                            .unwrap_or_else(|| self.server.buffer_pool.take());
+                        wb.clear();
+                        wb.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+                        let conn = self.conns[conn_id].as_mut().unwrap();
+                        conn.write_buf = Some(wb);
+                        conn.write_pos = 0;
+                        match flush_conn_write(conn) {
+                            Ok(true) => {
+                                if let Some(done_wb) = conn.write_buf.take() {
+                                    conn.write_pos = 0;
+                                    self.put_buf(done_wb);
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(()) => {
+                                self.close_conn(conn_id);
+                                return;
+                            }
+                        }
+                    }
+                    let conn = self.conns[conn_id].as_mut().unwrap();
                     if eof {
                         self.close_conn(conn_id);
-                    } else if conn.stream.wants_write() {
+                    } else if conn.write_buf.is_some() || conn.stream.wants_write() {
                         let _ = self.poll.registry().reregister(
                             &mut conn.stream,
                             Token(conn_id),
@@ -1224,6 +1264,7 @@ impl ShardRunner {
                             let recycled = conn.write_buf.take();
                             conn.write_pos = 0;
                             conn.reading_body = false;
+                            conn.sent_100_continue = false;
                             conn.state_since = Instant::now();
                             if let Some(b) = recycled {
                                 self.put_buf(b);
@@ -1308,6 +1349,7 @@ impl ShardRunner {
                     if let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) {
                         conn.state = ConnState::InFlight;
                         conn.reading_body = false;
+                        conn.sent_100_continue = false;
                         conn.state_since = Instant::now();
                         conn.served_requests += 1;
                     }

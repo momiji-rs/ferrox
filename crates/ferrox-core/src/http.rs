@@ -8,6 +8,7 @@ pub enum ParseError {
     BadRequest,
     TooManyHeaders,
     ContentTooLarge,
+    ExpectationFailed,
     NotImplemented,
     RequestTimeout,
     ServiceUnavailable,
@@ -228,6 +229,7 @@ pub fn parse_http_frame(slice: &[u8], max_request_bytes: usize) -> FrameParseRes
     let mut acrm_span: Option<Span> = None;
     let mut acrh_span: Option<Span> = None;
     let mut req_pna = false;
+    let mut bad_expect = false;
 
     for h in req.headers.iter() {
         if h.name.eq_ignore_ascii_case("content-length") {
@@ -269,12 +271,30 @@ pub fn parse_http_frame(slice: &[u8], max_request_bytes: usize) -> FrameParseRes
             .eq_ignore_ascii_case("access-control-request-private-network")
         {
             req_pna = trim_ows(h.value) == b"true";
+        } else if h.name.eq_ignore_ascii_case("expect") && version == 1 {
+            let trimmed = trim_ows(h.value);
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(b"100-continue") {
+                bad_expect = true;
+            }
         }
     }
 
     // RFC 9112: Reject requests carrying both Content-Length and Transfer-Encoding (smuggling defense)
     if saw_transfer_encoding && content_length.is_some() {
         return FrameParseResult::Error(ParseError::BadRequest);
+    }
+
+    if let Some(cl) = content_length {
+        let Some(total) = hdr_len.checked_add(cl) else {
+            return FrameParseResult::Error(ParseError::ContentTooLarge);
+        };
+        if total > max_request_bytes {
+            return FrameParseResult::Error(ParseError::ContentTooLarge);
+        }
+    }
+
+    if bad_expect {
+        return FrameParseResult::Error(ParseError::ExpectationFailed);
     }
 
     let (total_req_len, body_span, decoded_body) = if is_chunked {
@@ -366,6 +386,22 @@ pub fn parse_http_frame(slice: &[u8], max_request_bytes: usize) -> FrameParseRes
         preflight_acrh: acrh_span,
         req_pna,
         origin_span,
+    })
+}
+
+/// Returns `true` when complete HTTP/1.1 headers in `slice` include `Expect: 100-continue`.
+pub fn header_expects_continue(slice: &[u8]) -> bool {
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut req = httparse::Request::new(&mut headers);
+    let Ok(httparse::Status::Complete(_)) = req.parse(slice) else {
+        return false;
+    };
+    if req.version.unwrap_or(1) != 1 {
+        return false;
+    }
+    req.headers.iter().any(|h| {
+        h.name.eq_ignore_ascii_case("expect")
+            && trim_ows(h.value).eq_ignore_ascii_case(b"100-continue")
     })
 }
 
@@ -535,6 +571,9 @@ pub fn write_error_response(err: ParseError, out: &mut Vec<u8>) {
         }
         ParseError::ContentTooLarge => {
             b"HTTP/1.1 413 Content Too Large\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+        }
+        ParseError::ExpectationFailed => {
+            b"HTTP/1.1 417 Expectation Failed\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
         }
         ParseError::NotImplemented => {
             b"HTTP/1.1 501 Not Implemented\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"

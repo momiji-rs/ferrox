@@ -1,8 +1,8 @@
 use ferrox_core::dispatch::{HeaderKeyKind, MethodKind, ParsedHeaders, Span};
 use ferrox_core::http::{
-    classify_header, decode_chunked, find_header_end, parse_http_frame, write_error_response,
-    write_merged_vary, write_status_line, ChunkedStatus, FrameParseResult, ParseError, MAX_HEADERS,
-    MAX_REQUEST_BYTES,
+    classify_header, decode_chunked, find_header_end, header_expects_continue, parse_http_frame,
+    write_error_response, write_merged_vary, write_status_line, ChunkedStatus, FrameParseResult,
+    ParseError, MAX_HEADERS, MAX_REQUEST_BYTES,
 };
 use proptest::prelude::*;
 
@@ -580,6 +580,44 @@ fn find_header_end_locates_first_crlf_crlf() {
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n"
     );
     assert_eq!(&req[end..], b"body\r\n\r\n");
+}
+
+#[test]
+fn expect_100_continue_and_417_handling() {
+    assert!(header_expects_continue(
+        b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n"
+    ));
+    assert!(header_expects_continue(
+        b"POST / HTTP/1.1\r\nHost: a\r\nExpect: \t100-CONTINUE \r\n\r\n"
+    ));
+    assert!(!header_expects_continue(
+        b"POST / HTTP/1.0\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n"
+    ));
+    assert!(!header_expects_continue(
+        b"POST / HTTP/1.1\r\nHost: a\r\nExpect: \r\nContent-Length: 5\r\n\r\n"
+    ));
+    assert!(!header_expects_continue(
+        b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\n"
+    ));
+
+    let bad_expect = b"POST / HTTP/1.1\r\nHost: a\r\nExpect: foo\r\nContent-Length: 5\r\n\r\n";
+    assert_eq!(
+        unwrap_error(parse_http_frame(bad_expect, MAX_REQUEST_BYTES)),
+        ParseError::ExpectationFailed
+    );
+
+    // Oversized Content-Length takes precedence (413 over 417)
+    assert_eq!(
+        unwrap_error(parse_http_frame(bad_expect, 40)),
+        ParseError::ContentTooLarge
+    );
+
+    let mut out = Vec::new();
+    write_error_response(ParseError::ExpectationFailed, &mut out);
+    assert_eq!(
+        out.as_slice(),
+        b"HTTP/1.1 417 Expectation Failed\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+    );
 }
 
 proptest! {

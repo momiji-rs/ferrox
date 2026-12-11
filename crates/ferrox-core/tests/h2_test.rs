@@ -841,3 +841,88 @@ fn early_hints_103_precedes_final_200_headers_and_data() {
     let h200 = dec.decode(&header_frames[1].payload).unwrap();
     assert!(h200.contains(&(b":status".to_vec(), b"200".to_vec())));
 }
+
+#[test]
+fn expect_100_continue_and_413_417_in_h2() {
+    let mut conn = establish_conn();
+    let mut encoder = Encoder::new();
+    let mut events = Vec::new();
+    let mut buf = Vec::new();
+
+    // Stream 1: Expect: 100-continue without END_STREAM -> emits :status 100, then completes on DATA
+    let hdr_100 = encode_hpack(
+        &mut encoder,
+        &[
+            (":method", "POST"),
+            (":path", "/upload"),
+            (":scheme", "https"),
+            ("expect", "100-continue"),
+            ("content-length", "5"),
+        ],
+    );
+    push_frame(&mut buf, FRAME_HEADERS, FLAG_END_HEADERS, 1, &hdr_100);
+    conn.feed(&mut buf, &mut events).unwrap();
+    assert!(events.is_empty());
+
+    let out_100 = take_frames(&mut conn);
+    assert_eq!(out_100.len(), 1);
+    assert_eq!(out_100[0].ftype, FRAME_HEADERS);
+    assert_eq!(out_100[0].flags & FLAG_END_STREAM, 0);
+    let mut dec = Decoder::new();
+    let h100 = dec.decode(&out_100[0].payload).unwrap();
+    assert!(h100.contains(&(b":status".to_vec(), b"100".to_vec())));
+
+    push_frame(&mut buf, FRAME_DATA, FLAG_END_STREAM, 1, b"hello");
+    conn.feed(&mut buf, &mut events).unwrap();
+    assert_eq!(events.len(), 1);
+    if let H2Event::Request(ref req) = events[0] {
+        assert_eq!(req.body, b"hello");
+    } else {
+        panic!("expected H2Event::Request");
+    }
+    events.clear();
+
+    // Stream 3: Oversized content-length with Expect: 100-continue -> immediate 413, no 100
+    let hdr_413 = encode_hpack(
+        &mut encoder,
+        &[
+            (":method", "POST"),
+            (":path", "/upload"),
+            (":scheme", "https"),
+            ("expect", "100-continue"),
+            ("content-length", "2097152"),
+        ],
+    );
+    push_frame(&mut buf, FRAME_HEADERS, FLAG_END_HEADERS, 3, &hdr_413);
+    conn.feed(&mut buf, &mut events).unwrap();
+    assert!(events.is_empty());
+    let out_413 = take_frames(&mut conn);
+    assert_eq!(out_413.len(), 1);
+    assert_eq!(out_413[0].ftype, FRAME_HEADERS);
+    assert_ne!(out_413[0].flags & FLAG_END_STREAM, 0);
+    let h413 = dec.decode(&out_413[0].payload).unwrap();
+    assert!(h413.contains(&(b":status".to_vec(), b"413".to_vec())));
+
+    // Trailing DATA on rejected stream 3 is ignored cleanly
+    push_frame(&mut buf, FRAME_DATA, FLAG_END_STREAM, 3, b"ignored");
+    conn.feed(&mut buf, &mut events).unwrap();
+    assert!(events.is_empty());
+
+    // Stream 5: Unsupported Expect token -> immediate 417
+    let hdr_417 = encode_hpack(
+        &mut encoder,
+        &[
+            (":method", "POST"),
+            (":path", "/upload"),
+            (":scheme", "https"),
+            ("expect", "something-else"),
+            ("content-length", "5"),
+        ],
+    );
+    push_frame(&mut buf, FRAME_HEADERS, FLAG_END_HEADERS, 5, &hdr_417);
+    conn.feed(&mut buf, &mut events).unwrap();
+    let out_417 = take_frames(&mut conn);
+    assert_eq!(out_417.len(), 1);
+    let h417 = dec.decode(&out_417[0].payload).unwrap();
+    assert!(h417.contains(&(b":status".to_vec(), b"417".to_vec())));
+}

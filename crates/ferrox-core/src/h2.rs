@@ -66,6 +66,7 @@ struct ContinuingHeaders {
 
 struct H2Stream {
     recv_end_stream: bool,
+    rejected: bool,
     in_flight: bool,
     pending_req: Option<H2Request>,
     recv_body: Vec<u8>,
@@ -232,6 +233,37 @@ impl H2Conn {
         }
         self.push_frame(FRAME_RST_STREAM, 0, stream_id, &error_code.to_be_bytes());
         self.gc_streams();
+    }
+
+    pub fn send_continue(&mut self, stream_id: u32) {
+        if !self.streams.contains_key(&stream_id) {
+            return;
+        }
+        let mut encoded = Vec::with_capacity(16);
+        let _ = self
+            .encoder
+            .encode_into([(b":status".as_slice(), b"100".as_slice())], &mut encoded);
+        let max_chunk = self.peer_max_frame_size.max(LOCAL_MAX_FRAME_SIZE);
+        if encoded.len() <= max_chunk {
+            self.push_frame(FRAME_HEADERS, FLAG_END_HEADERS, stream_id, &encoded);
+        } else {
+            let mut off = 0usize;
+            while off < encoded.len() {
+                let end = (off + max_chunk).min(encoded.len());
+                let ftype = if off == 0 {
+                    FRAME_HEADERS
+                } else {
+                    FRAME_CONTINUATION
+                };
+                let flags = if end == encoded.len() {
+                    FLAG_END_HEADERS
+                } else {
+                    0
+                };
+                self.push_frame(ftype, flags, stream_id, &encoded[off..end]);
+                off = end;
+            }
+        }
     }
 
     pub fn send_response(
@@ -647,6 +679,8 @@ impl H2Conn {
         let mut headers: Vec<(String, String)> = Vec::with_capacity(decoded.len());
         let mut saw_regular = false;
         let mut saw_host = false;
+        let mut declared_content_length: Option<usize> = None;
+        let mut expect_header: Option<String> = None;
 
         for (raw_name, raw_val) in decoded {
             let name = String::from_utf8(raw_name).map_err(|_| ERR_PROTOCOL_ERROR)?;
@@ -682,6 +716,12 @@ impl H2Conn {
                 } else {
                     if name == "host" {
                         saw_host = true;
+                    } else if name == "content-length" {
+                        if let Ok(cl) = val.trim().parse::<usize>() {
+                            declared_content_length = Some(cl);
+                        }
+                    } else if name == "expect" {
+                        expect_header = Some(val.clone());
                     }
                     headers.push((name, val));
                 }
@@ -713,6 +753,7 @@ impl H2Conn {
                 stream_id,
                 H2Stream {
                     recv_end_stream: true,
+                    rejected: false,
                     in_flight: false,
                     pending_req: None,
                     recv_body: Vec::new(),
@@ -726,12 +767,20 @@ impl H2Conn {
             );
             events.push(H2Event::Request(req));
         } else {
+            let oversized = declared_content_length.is_some_and(|cl| cl > MAX_REQUEST_BYTES);
+            let trimmed_expect = expect_header.as_deref().map(str::trim).unwrap_or("");
+            let bad_expect =
+                !trimmed_expect.is_empty() && !trimmed_expect.eq_ignore_ascii_case("100-continue");
+            let wants_continue = !oversized && trimmed_expect.eq_ignore_ascii_case("100-continue");
+            let rejected = oversized || bad_expect;
+
             self.streams.insert(
                 stream_id,
                 H2Stream {
                     recv_end_stream: false,
+                    rejected,
                     in_flight: false,
-                    pending_req: Some(req),
+                    pending_req: if rejected { None } else { Some(req) },
                     recv_body: Vec::new(),
                     recv_consumed: 0,
                     send_window: self.peer_initial_window as i64,
@@ -741,6 +790,13 @@ impl H2Conn {
                     stream_closed: None,
                 },
             );
+            if oversized {
+                self.send_response(stream_id, 413, &[], b"", true, None);
+            } else if bad_expect {
+                self.send_response(stream_id, 417, &[], b"", true, None);
+            } else if wants_continue {
+                self.send_continue(stream_id);
+            }
         }
         Ok(())
     }
@@ -775,6 +831,19 @@ impl H2Conn {
         };
         if st.recv_end_stream {
             self.send_rst_stream(stream_id, ERR_PROTOCOL_ERROR);
+            return Ok(());
+        }
+        if st.rejected {
+            if end_stream {
+                st.recv_end_stream = true;
+            }
+            self.conn_recv_consumed = self.conn_recv_consumed.saturating_add(raw_len);
+            if self.conn_recv_consumed >= WINDOW_REPLENISH_THRESHOLD {
+                let inc = self.conn_recv_consumed;
+                self.conn_recv_consumed = 0;
+                self.push_frame(FRAME_WINDOW_UPDATE, 0, 0, &inc.to_be_bytes());
+            }
+            self.gc_streams();
             return Ok(());
         }
         if st.recv_body.len() + slice.len() > MAX_REQUEST_BYTES {
