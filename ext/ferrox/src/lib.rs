@@ -54,7 +54,21 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     native.define_singleton_method("init_env_cache", function!(env_strings::init_env_cache, 5))?;
     native.define_singleton_method("bind_listener", function!(server::bind_listener, 3))?;
     native.define_singleton_method("close_fd", function!(server::close_fd, 1))?;
+    native.define_singleton_method("dup_fd", function!(server::dup_fd, 1))?;
+    native.define_singleton_method("set_fd_cloexec", function!(server::set_fd_cloexec, 2))?;
+    native.define_singleton_method(
+        "inspect_listener_fd",
+        function!(server::inspect_listener_fd, 1),
+    )?;
     native.define_singleton_method("server_start", function!(server::server_start, 5))?;
+    native.define_singleton_method(
+        "server_dup_listener_fds",
+        function!(server::server_dup_listener_fds, 1),
+    )?;
+    native.define_singleton_method(
+        "server_mark_inherited",
+        function!(server::server_mark_inherited, 1),
+    )?;
     native.define_singleton_method("workers_ready?", function!(server::workers_ready, 1))?;
     native.define_singleton_method(
         "wait_workers_ready",

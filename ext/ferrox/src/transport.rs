@@ -25,6 +25,14 @@ impl Listener {
             Listener::Unix(l) => l.accept().map(|(s, _)| RawStream::Unix(s)),
         }
     }
+
+    #[cfg(unix)]
+    pub fn as_raw_fd(&self) -> std::os::unix::io::RawFd {
+        match self {
+            Listener::Tcp(l) => l.as_raw_fd(),
+            Listener::Unix(l) => l.as_raw_fd(),
+        }
+    }
 }
 
 impl Source for Listener {

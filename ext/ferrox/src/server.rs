@@ -64,6 +64,8 @@ pub struct ServerState {
     pub extra_unix_paths: Vec<String>,
     pub bound_ports: Vec<u16>,
     pub shared_listener: bool,
+    pub skip_unix_unlink: AtomicBool,
+    pub listener_fds: Mutex<Vec<i32>>,
     pub acceptor_stop: AtomicBool,
     pub shutdown: AtomicBool,
     pub buffer_pool: BufferPool,
@@ -578,6 +580,20 @@ fn parse_bool_opt(_ruby: &Ruby, h: RHash, name: &str) -> Result<bool, Error> {
     bool::try_convert(val)
 }
 
+#[cfg(unix)]
+fn fd_is_unix(fd: i32) -> bool {
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockname(
+            fd,
+            (&raw mut storage).cast::<libc::sockaddr>(),
+            &raw mut len,
+        )
+    };
+    rc == 0 && i32::from(storage.ss_family) == libc::AF_UNIX
+}
+
 fn bind_one_listener(
     ruby: &Ruby,
     host: &str,
@@ -598,7 +614,7 @@ fn bind_one_listener(
                     ),
                 ));
             }
-            if unix_path.is_some() {
+            if unix_path.is_some() || fd_is_unix(fd) {
                 let std_unix = unsafe { std::os::unix::net::UnixListener::from_raw_fd(dup_fd) };
                 std_unix.set_nonblocking(true).map_err(|e| {
                     Error::new(
@@ -855,6 +871,143 @@ pub fn close_fd(fd: i32) -> Value {
     Ruby::get().unwrap().qnil().as_value()
 }
 
+pub fn dup_fd(ruby: &Ruby, fd: i32) -> Result<i32, Error> {
+    if fd < 0 {
+        return Err(Error::new(
+            ruby.exception_arg_error(),
+            format!("invalid fd {fd}"),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let new_fd = unsafe { libc::dup(fd) };
+        if new_fd < 0 {
+            return Err(Error::new(
+                ruby.exception_runtime_error(),
+                format!("dup({fd}) failed: {}", std::io::Error::last_os_error()),
+            ));
+        }
+        Ok(new_fd)
+    }
+    #[cfg(not(unix))]
+    {
+        Err(Error::new(
+            ruby.exception_not_imp_error(),
+            "dup_fd is not supported on this platform",
+        ))
+    }
+}
+
+pub fn set_fd_cloexec(fd: i32, cloexec: bool) -> bool {
+    if fd < 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            return false;
+        }
+        let next = if cloexec {
+            flags | libc::FD_CLOEXEC
+        } else {
+            flags & !libc::FD_CLOEXEC
+        };
+        unsafe { libc::fcntl(fd, libc::F_SETFD, next) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cloexec;
+        false
+    }
+}
+
+#[cfg(unix)]
+pub fn inspect_listener_fd(ruby: &Ruby, fd: i32) -> Result<RHash, Error> {
+    if fd < 0 {
+        return Err(Error::new(
+            ruby.exception_arg_error(),
+            format!("invalid listener fd {fd}"),
+        ));
+    }
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockname(
+            fd,
+            (&raw mut storage).cast::<libc::sockaddr>(),
+            &raw mut len,
+        )
+    };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        let exc = match err.raw_os_error() {
+            Some(libc::EBADF) | Some(libc::ENOTSOCK) => ruby.exception_arg_error(),
+            _ => ruby.exception_runtime_error(),
+        };
+        return Err(Error::new(exc, format!("getsockname({fd}) failed: {err}")));
+    }
+
+    let h = ruby.hash_new();
+    match i32::from(storage.ss_family) {
+        libc::AF_INET => {
+            let sin = unsafe { *(&raw const storage).cast::<libc::sockaddr_in>() };
+            let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            let port = u16::from_be(sin.sin_port);
+            h.aset(ruby.to_symbol("kind"), ruby.to_symbol("tcp"))?;
+            h.aset(ruby.to_symbol("host"), ip.to_string())?;
+            h.aset(ruby.to_symbol("port"), u64::from(port))?;
+        }
+        libc::AF_INET6 => {
+            let sin6 = unsafe { *(&raw const storage).cast::<libc::sockaddr_in6>() };
+            let ip = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            let port = u16::from_be(sin6.sin6_port);
+            h.aset(ruby.to_symbol("kind"), ruby.to_symbol("tcp"))?;
+            h.aset(ruby.to_symbol("host"), ip.to_string())?;
+            h.aset(ruby.to_symbol("port"), u64::from(port))?;
+        }
+        libc::AF_UNIX => {
+            let mut sun: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            let copy_len = (len as usize).min(std::mem::size_of::<libc::sockaddr_un>());
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (&raw const storage).cast::<u8>(),
+                    (&raw mut sun).cast::<u8>(),
+                    copy_len,
+                );
+            }
+            let path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+            let max_bytes = copy_len.saturating_sub(path_offset).min(sun.sun_path.len());
+            let raw_slice = unsafe {
+                std::slice::from_raw_parts(sun.sun_path.as_ptr().cast::<u8>(), max_bytes)
+            };
+            let end = raw_slice
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(raw_slice.len());
+            let unix_path = String::from_utf8_lossy(&raw_slice[..end]).into_owned();
+            h.aset(ruby.to_symbol("kind"), ruby.to_symbol("unix"))?;
+            h.aset(ruby.to_symbol("unix"), unix_path)?;
+            h.aset(ruby.to_symbol("port"), 0u64)?;
+        }
+        other => {
+            return Err(Error::new(
+                ruby.exception_arg_error(),
+                format!("unsupported socket family {other} for fd {fd}"),
+            ));
+        }
+    }
+    Ok(h)
+}
+
+#[cfg(not(unix))]
+pub fn inspect_listener_fd(ruby: &Ruby, _fd: i32) -> Result<RHash, Error> {
+    Err(Error::new(
+        ruby.exception_not_imp_error(),
+        "inspect_listener_fd requires Unix",
+    ))
+}
+
 fn parse_server_limits(ruby: &Ruby, options: Value) -> Result<ServerLimits, Error> {
     if options.is_nil() {
         return Ok(ServerLimits::default());
@@ -991,6 +1144,16 @@ pub fn server_start(
         }
     }
 
+    let mut listener_fds = Vec::with_capacity(listeners.len());
+    #[cfg(unix)]
+    for listener in &listeners {
+        let dfd = unsafe { libc::dup(listener.as_raw_fd()) };
+        if dfd >= 0 {
+            let _ = set_fd_cloexec(dfd, true);
+            listener_fds.push(dfd);
+        }
+    }
+
     let mut accept_poll = Poll::new().map_err(|e| {
         Error::new(
             ruby.exception_runtime_error(),
@@ -1054,6 +1217,8 @@ pub fn server_start(
         extra_unix_paths,
         bound_ports,
         shared_listener,
+        skip_unix_unlink: AtomicBool::new(false),
+        listener_fds: Mutex::new(listener_fds),
         acceptor_stop: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
         buffer_pool: BufferPool::default(),
@@ -1434,7 +1599,7 @@ pub fn server_stop(server_id: u64) -> Value {
         for shard in &state.io_shards {
             shard.close_fds();
         }
-        if !state.shared_listener {
+        if !state.shared_listener && !state.skip_unix_unlink.load(Ordering::Acquire) {
             if let Some(ref sock_path) = state.unix_path {
                 let _ = std::fs::remove_file(sock_path);
             }
@@ -1442,9 +1607,51 @@ pub fn server_stop(server_id: u64) -> Value {
                 let _ = std::fs::remove_file(sock_path);
             }
         }
+        for fd in state.listener_fds.lock().drain(..) {
+            #[cfg(unix)]
+            if fd >= 0 {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = fd;
+        }
         registry().lock().remove(&server_id);
     }
     Ruby::get().unwrap().qnil().as_value()
+}
+
+pub fn server_mark_inherited(server_id: u64) -> Value {
+    if let Some(state) = get_server(server_id) {
+        state.skip_unix_unlink.store(true, Ordering::Release);
+    }
+    Ruby::get().unwrap().qnil().as_value()
+}
+
+pub fn server_dup_listener_fds(ruby: &Ruby, server_id: u64) -> Result<RArray, Error> {
+    let Some(state) = get_server(server_id) else {
+        return Ok(ruby.ary_new());
+    };
+    let ary = ruby.ary_new();
+    #[cfg(unix)]
+    {
+        let fds = state.listener_fds.lock();
+        for &fd in fds.iter() {
+            if fd >= 0 {
+                let dfd = unsafe { libc::dup(fd) };
+                if dfd < 0 {
+                    return Err(Error::new(
+                        ruby.exception_runtime_error(),
+                        format!("dup({fd}) failed: {}", std::io::Error::last_os_error()),
+                    ));
+                }
+                let _ = set_fd_cloexec(dfd, false);
+                ary.push(i64::from(dfd))?;
+            }
+        }
+    }
+    Ok(ary)
 }
 
 pub fn server_bound_ports(ruby: &Ruby, server_id: u64) -> Result<RArray, Error> {

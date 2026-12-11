@@ -343,7 +343,7 @@ module Ferrox
     attr_reader :host, :port, :ports, :processes, :max_processes, :workers, :max_workers, :mode,
                 :pidfile, :unix, :tls_cert, :tls_key, :child_pids, :control_bind, :control_port,
                 :preload_app, :directory, :phased_restarts, :worker_timeout, :max_worker_rss,
-                :watchdog_kills, :rss_rotations
+                :watchdog_kills, :rss_rotations, :inherited_listeners
 
     def initialize(
       app = nil,
@@ -567,6 +567,9 @@ module Ferrox
       @rss_rotations = 0
       @child_watchdog_state = {}
       @last_health_check_at = 0.0
+      @inherited_listeners = false
+      @inherited_primary_fd = nil
+      @inherited_extra_binds = nil
       @phased_restart_requested = false
       @phased_restart_mutex = Mutex.new
       @phased_restart_thread = nil
@@ -579,6 +582,7 @@ module Ferrox
     end
 
     def start
+      adopt_inherited_listeners!
       ensure_pidfile_available!
       @started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       @stopping = false
@@ -587,7 +591,17 @@ module Ferrox
       if @multiprocess
         start_multiprocess
       else
-        start_single_process(listener_fd: nil, shared_listener: false)
+        inh_fd = @inherited_primary_fd
+        @inherited_primary_fd = nil
+        inh_extras = @inherited_extra_binds
+        @inherited_extra_binds = nil
+        start_single_process(
+          listener_fd: inh_fd,
+          shared_listener: !inh_fd.nil?,
+          extra_binds: (inh_extras && !inh_extras.empty?) ? inh_extras : nil
+        )
+        Native.close_fd(inh_fd) if inh_fd
+        inh_extras&.each { |eb| Native.close_fd(eb[:listener_fd]) if eb[:listener_fd] }
         if @control_bind && !@control_bind.empty?
           @control_id, @control_port = Native.control_start_for_server(
             @server_id,
@@ -600,6 +614,7 @@ module Ferrox
         start_single_scale_poller
         write_pidfile!
         invoke_main_hook(@after_boot, self)
+        notify_hot_restart_ready!
         self
       end
     end
@@ -1937,18 +1952,26 @@ module Ferrox
     end
 
     def start_multiprocess
-      @master_listener_fd, @port = Native.bind_listener(@host, @port, @unix)
-      @master_extra_binds = []
-      extra_ports = []
-      @extra_binds.each do |eb|
-        efd, eport = Native.bind_listener(eb[:host] || "127.0.0.1", eb[:port] || 0, eb[:unix])
-        @master_extra_binds << {
-          host: eb[:host] || "127.0.0.1",
-          port: eport,
-          unix: eb[:unix],
-          listener_fd: efd
-        }.compact
-        extra_ports << eport
+      if @inherited_primary_fd
+        @master_listener_fd = @inherited_primary_fd
+        @inherited_primary_fd = nil
+        @master_extra_binds = @inherited_extra_binds || []
+        @inherited_extra_binds = nil
+        extra_ports = @master_extra_binds.map { |eb| eb[:port] || 0 }
+      else
+        @master_listener_fd, @port = Native.bind_listener(@host, @port, @unix)
+        @master_extra_binds = []
+        extra_ports = []
+        @extra_binds.each do |eb|
+          efd, eport = Native.bind_listener(eb[:host] || "127.0.0.1", eb[:port] || 0, eb[:unix])
+          @master_extra_binds << {
+            host: eb[:host] || "127.0.0.1",
+            port: eport,
+            unix: eb[:unix],
+            listener_fd: efd
+          }.compact
+          extra_ports << eport
+        end
       end
       @ports = [@port, *extra_ports]
       @cluster_metrics_id = Native.cluster_metrics_create_with_capacity(@processes, @max_processes)
@@ -1989,6 +2012,7 @@ module Ferrox
       start_multiprocess_supervisor
       write_pidfile!
       invoke_main_hook(@after_boot, self)
+      notify_hot_restart_ready!
       self
     rescue StandardError
       stop
@@ -2186,15 +2210,70 @@ module Ferrox
       end
 
       Native.close_fd(listener_fd) unless listener_fd.nil?
-      if @unix && !@unix.empty? && File.exist?(@unix)
-        File.delete(@unix) rescue nil
-      end
-      extra_binds&.each do |eb|
-        Native.close_fd(eb[:listener_fd]) if eb[:listener_fd]
-        if eb[:unix] && !eb[:unix].empty? && File.exist?(eb[:unix])
-          File.delete(eb[:unix]) rescue nil
+      if @inherited_listeners
+        extra_binds&.each { |eb| Native.close_fd(eb[:listener_fd]) if eb[:listener_fd] }
+      else
+        if @unix && !@unix.empty? && File.exist?(@unix)
+          File.delete(@unix) rescue nil
+        end
+        extra_binds&.each do |eb|
+          Native.close_fd(eb[:listener_fd]) if eb[:listener_fd]
+          if eb[:unix] && !eb[:unix].empty? && File.exist?(eb[:unix])
+            File.delete(eb[:unix]) rescue nil
+          end
         end
       end
+    end
+
+    def adopt_inherited_listeners!
+      fds = if (raw = ENV.delete("FERROX_INHERIT_FDS")) && !raw.empty?
+        raw.split(",").filter_map { |s| Integer(s.strip, 10) rescue nil }.select { |fd| fd >= 0 }
+      elsif ENV["LISTEN_PID"].to_i == Process.pid && (n = ENV["LISTEN_FDS"].to_i) > 0
+        ENV.delete("LISTEN_PID")
+        ENV.delete("LISTEN_FDS")
+        ENV.delete("LISTEN_FDNAMES")
+        (3...(3 + n)).to_a
+      else
+        nil
+      end
+      return unless fds && !fds.empty?
+
+      specs = fds.map do |fd|
+        Native.set_fd_cloexec(fd, true)
+        info = Native.inspect_listener_fd(fd)
+        if info[:kind] == :unix
+          { unix: info[:unix], listener_fd: fd }
+        else
+          { host: info[:host], port: info[:port], listener_fd: fd }
+        end
+      end
+
+      primary = specs[0]
+      @inherited_primary_fd = primary[:listener_fd]
+      if primary[:unix]
+        @unix = primary[:unix]
+        @port = 0
+      else
+        @unix = nil
+        @host = primary[:host]
+        @port = primary[:port]
+      end
+      @inherited_extra_binds = specs[1..]
+      @inherited_listeners = true
+    end
+
+    def notify_hot_restart_ready!
+      ENV.delete("FERROX_HOT_RESTART_OLD_PID")
+      raw_fd = ENV.delete("FERROX_READY_FD")
+      return unless raw_fd && !raw_fd.empty?
+
+      fd = Integer(raw_fd, 10)
+      io = IO.for_fd(fd, "wb", autoclose: true)
+      io.write("R")
+      io.flush
+      io.close
+    rescue StandardError
+      nil
     end
 
     def trap_child_signals
@@ -2438,9 +2517,10 @@ module Ferrox
     def ensure_pidfile_available!
       return unless @pidfile && !@pidfile.empty?
 
+      old_hot_pid = ENV["FERROX_HOT_RESTART_OLD_PID"].to_i
       if File.exist?(@pidfile)
         existing_pid = File.read(@pidfile).strip.to_i
-        if existing_pid > 0 && process_alive?(existing_pid)
+        if existing_pid > 0 && existing_pid != old_hot_pid && process_alive?(existing_pid)
           raise Errno::EEXIST, "Pidfile #{@pidfile} already held by live process #{existing_pid}"
         end
       end
