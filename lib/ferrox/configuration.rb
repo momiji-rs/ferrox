@@ -84,23 +84,39 @@ module Ferrox
     def initialize(&block)
       @options = {}
       @cors_rules = []
+      @binds = []
       instance_eval(&block) if block_given?
     end
 
     def bind(host_or_url, port_num = nil)
+      first_bind = @binds.empty?
       if port_num.nil?
         first, second = self.class.parse_bind(host_or_url)
         if first == :unix
-          unix(second)
+          unix(second) if first_bind
+          @binds << { unix: second }
         else
-          host(first)
-          port(second) if second
+          if first_bind
+            host(first)
+            port(second) if second
+          end
+          entry = { host: first }
+          entry[:port] = second if second
+          @binds << entry
         end
       else
-        host(host_or_url)
-        port(port_num)
+        validated_port = self.class.validate_port(port_num)
+        if first_bind
+          host(host_or_url)
+          port(validated_port)
+        end
+        @binds << { host: host_or_url.to_s, port: validated_port }
       end
       self
+    end
+
+    def binds
+      @binds.map(&:dup)
     end
 
     def host(val = UNSET)
@@ -304,6 +320,7 @@ module Ferrox
         result[k] = v.dup if v.is_a?(Array)
       end
       result[:cors] = @cors_rules.map(&:dup) if result.key?(:cors)
+      result[:binds] = @binds.map(&:dup) if @binds.size > 1
       result
     end
 

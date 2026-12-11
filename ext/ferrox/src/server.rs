@@ -20,8 +20,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-const ACCEPT_LISTENER_TOKEN: Token = Token(0);
-const ACCEPT_WAKER_TOKEN: Token = Token(1);
+const ACCEPT_WAKER_TOKEN: Token = Token(usize::MAX - 1);
 const SHARD_WAKER_TOKEN: Token = Token(usize::MAX);
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -62,6 +61,8 @@ pub struct ServerState {
     pub stats: ServerStats,
     pub tls_config: Option<Arc<ServerConfig>>,
     pub unix_path: Option<String>,
+    pub extra_unix_paths: Vec<String>,
+    pub bound_ports: Vec<u16>,
     pub shared_listener: bool,
     pub shutdown: AtomicBool,
     pub buffer_pool: BufferPool,
@@ -507,6 +508,164 @@ fn parse_bool_opt(_ruby: &Ruby, h: RHash, name: &str) -> Result<bool, Error> {
     bool::try_convert(val)
 }
 
+fn bind_one_listener(
+    ruby: &Ruby,
+    host: &str,
+    port: u16,
+    unix_path: Option<&str>,
+    listener_fd: Option<i32>,
+) -> Result<(Listener, u16), Error> {
+    if let Some(fd) = listener_fd {
+        #[cfg(unix)]
+        {
+            let dup_fd = unsafe { libc::dup(fd) };
+            if dup_fd < 0 {
+                return Err(Error::new(
+                    ruby.exception_runtime_error(),
+                    format!(
+                        "dup(listener_fd={fd}) failed: {}",
+                        std::io::Error::last_os_error()
+                    ),
+                ));
+            }
+            if unix_path.is_some() {
+                let std_unix = unsafe { std::os::unix::net::UnixListener::from_raw_fd(dup_fd) };
+                std_unix.set_nonblocking(true).map_err(|e| {
+                    Error::new(
+                        ruby.exception_runtime_error(),
+                        format!("unix set_nonblocking failed: {e}"),
+                    )
+                })?;
+                return Ok((
+                    Listener::Unix(mio::net::UnixListener::from_std(std_unix)),
+                    0u16,
+                ));
+            }
+            let std_listener = unsafe { TcpListener::from_raw_fd(dup_fd) };
+            let bound_port = std_listener
+                .local_addr()
+                .map_err(|e| {
+                    Error::new(
+                        ruby.exception_runtime_error(),
+                        format!("local_addr failed: {e}"),
+                    )
+                })?
+                .port();
+            std_listener.set_nonblocking(true).map_err(|e| {
+                Error::new(
+                    ruby.exception_runtime_error(),
+                    format!("set_nonblocking failed: {e}"),
+                )
+            })?;
+            return Ok((
+                Listener::Tcp(mio::net::TcpListener::from_std(std_listener)),
+                bound_port,
+            ));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fd;
+            return Err(Error::new(
+                ruby.exception_not_imp_error(),
+                "listener_fd is not supported on this platform",
+            ));
+        }
+    }
+
+    if let Some(sock_path) = unix_path {
+        #[cfg(unix)]
+        {
+            if let Ok(meta) = std::fs::symlink_metadata(sock_path) {
+                if meta.file_type().is_socket() {
+                    std::fs::remove_file(sock_path).map_err(|e| {
+                        Error::new(
+                            ruby.exception_runtime_error(),
+                            format!("failed to remove stale unix socket {sock_path}: {e}"),
+                        )
+                    })?;
+                } else {
+                    return Err(Error::new(
+                        ruby.exception_runtime_error(),
+                        format!("unix socket path exists and is not a socket: {sock_path}"),
+                    ));
+                }
+            }
+            let std_unix = std::os::unix::net::UnixListener::bind(sock_path).map_err(|e| {
+                Error::new(
+                    ruby.exception_runtime_error(),
+                    format!("unix bind failed ({sock_path}): {e}"),
+                )
+            })?;
+            std_unix.set_nonblocking(true).map_err(|e| {
+                Error::new(
+                    ruby.exception_runtime_error(),
+                    format!("unix set_nonblocking failed: {e}"),
+                )
+            })?;
+            let mio_unix = mio::net::UnixListener::from_std(std_unix);
+            return Ok((Listener::Unix(mio_unix), 0u16));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = sock_path;
+            return Err(Error::new(
+                ruby.exception_not_imp_error(),
+                "Unix domain sockets are not supported on this platform",
+            ));
+        }
+    }
+
+    let addr: SocketAddr = format!("{host}:{port}").parse().map_err(|e| {
+        Error::new(
+            ruby.exception_arg_error(),
+            format!("Invalid bind address {host}:{port}: {e}"),
+        )
+    })?;
+
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))
+        .map_err(|e| {
+            Error::new(
+                ruby.exception_runtime_error(),
+                format!("socket failed: {e}"),
+            )
+        })?;
+    socket.set_reuse_address(true).map_err(|e| {
+        Error::new(
+            ruby.exception_runtime_error(),
+            format!("reuseaddr failed: {e}"),
+        )
+    })?;
+    socket
+        .bind(&addr.into())
+        .map_err(|e| Error::new(ruby.exception_runtime_error(), format!("bind failed: {e}")))?;
+    socket.listen(1024).map_err(|e| {
+        Error::new(
+            ruby.exception_runtime_error(),
+            format!("listen failed: {e}"),
+        )
+    })?;
+
+    let std_listener: TcpListener = socket.into();
+    let local_addr = std_listener.local_addr().map_err(|e| {
+        Error::new(
+            ruby.exception_runtime_error(),
+            format!("local_addr failed: {e}"),
+        )
+    })?;
+    let bound_port = local_addr.port();
+
+    std_listener.set_nonblocking(true).map_err(|e| {
+        Error::new(
+            ruby.exception_runtime_error(),
+            format!("set_nonblocking failed: {e}"),
+        )
+    })?;
+    Ok((
+        Listener::Tcp(mio::net::TcpListener::from_std(std_listener)),
+        bound_port,
+    ))
+}
+
 #[cfg(unix)]
 pub fn bind_listener(
     ruby: &Ruby,
@@ -666,8 +825,9 @@ pub fn server_start(
         cluster_metrics_id,
         child_index,
         metrics_slot,
+        extra_binds_val,
     ) = if options.is_nil() {
-        (None, None, None, None, false, None, None, None)
+        (None, None, None, None, false, None, None, None, None)
     } else {
         let h = RHash::from_value(options)
             .ok_or_else(|| Error::new(ruby.exception_type_error(), "options must be a Hash"))?;
@@ -684,6 +844,7 @@ pub fn server_start(
             hash_opt(ruby, h, "metrics_slot")
                 .map(|_| parse_usize_opt(ruby, h, "metrics_slot"))
                 .transpose()?,
+            hash_opt(ruby, h, "extra_binds"),
         )
     };
     let shared_slot = match (cluster_metrics_id, metrics_slot, child_index) {
@@ -712,154 +873,40 @@ pub fn server_start(
     let cors = CorsEngine::from_configs(configs)
         .map_err(|msg| Error::new(ruby.exception_arg_error(), msg))?;
 
-    let (mut listener, actual_port) = if let Some(fd) = listener_fd {
-        #[cfg(unix)]
-        {
-            let dup_fd = unsafe { libc::dup(fd) };
-            if dup_fd < 0 {
-                return Err(Error::new(
-                    ruby.exception_runtime_error(),
-                    format!(
-                        "dup(listener_fd={fd}) failed: {}",
-                        std::io::Error::last_os_error()
-                    ),
-                ));
-            }
-            if unix_path.is_some() {
-                let std_unix = unsafe { std::os::unix::net::UnixListener::from_raw_fd(dup_fd) };
-                std_unix.set_nonblocking(true).map_err(|e| {
-                    Error::new(
-                        ruby.exception_runtime_error(),
-                        format!("unix set_nonblocking failed: {e}"),
-                    )
-                })?;
-                (
-                    Listener::Unix(mio::net::UnixListener::from_std(std_unix)),
-                    0u16,
-                )
-            } else {
-                let std_listener = unsafe { TcpListener::from_raw_fd(dup_fd) };
-                let bound_port = std_listener
-                    .local_addr()
-                    .map_err(|e| {
-                        Error::new(
-                            ruby.exception_runtime_error(),
-                            format!("local_addr failed: {e}"),
-                        )
-                    })?
-                    .port();
-                std_listener.set_nonblocking(true).map_err(|e| {
-                    Error::new(
-                        ruby.exception_runtime_error(),
-                        format!("set_nonblocking failed: {e}"),
-                    )
-                })?;
-                (
-                    Listener::Tcp(mio::net::TcpListener::from_std(std_listener)),
-                    bound_port,
-                )
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = fd;
-            return Err(Error::new(
-                ruby.exception_not_imp_error(),
-                "listener_fd is not supported on this platform",
-            ));
-        }
-    } else if let Some(ref sock_path) = unix_path {
-        #[cfg(unix)]
-        {
-            if let Ok(meta) = std::fs::symlink_metadata(sock_path) {
-                if meta.file_type().is_socket() {
-                    std::fs::remove_file(sock_path).map_err(|e| {
-                        Error::new(
-                            ruby.exception_runtime_error(),
-                            format!("failed to remove stale unix socket {sock_path}: {e}"),
-                        )
-                    })?;
-                } else {
-                    return Err(Error::new(
-                        ruby.exception_runtime_error(),
-                        format!("unix socket path exists and is not a socket: {sock_path}"),
-                    ));
-                }
-            }
-            let std_unix = std::os::unix::net::UnixListener::bind(sock_path).map_err(|e| {
+    let (primary_listener, actual_port) =
+        bind_one_listener(ruby, &host, port, unix_path.as_deref(), listener_fd)?;
+    let mut listeners = vec![primary_listener];
+    let mut bound_ports = vec![actual_port];
+    let mut extra_unix_paths = Vec::new();
+
+    if let Some(val) = extra_binds_val {
+        let arr = RArray::from_value(val).ok_or_else(|| {
+            Error::new(ruby.exception_type_error(), "extra_binds must be an Array")
+        })?;
+        for item in arr.into_iter() {
+            let bh = RHash::from_value(item).ok_or_else(|| {
                 Error::new(
-                    ruby.exception_runtime_error(),
-                    format!("unix bind failed ({sock_path}): {e}"),
+                    ruby.exception_type_error(),
+                    "each extra_bind entry must be a Hash",
                 )
             })?;
-            std_unix.set_nonblocking(true).map_err(|e| {
-                Error::new(
-                    ruby.exception_runtime_error(),
-                    format!("unix set_nonblocking failed: {e}"),
-                )
-            })?;
-            let mio_unix = mio::net::UnixListener::from_std(std_unix);
-            (Listener::Unix(mio_unix), 0u16)
+            let b_unix = parse_string_opt(ruby, bh, "unix")?;
+            let b_host =
+                parse_string_opt(ruby, bh, "host")?.unwrap_or_else(|| "127.0.0.1".to_string());
+            let b_port_raw = hash_opt(ruby, bh, "port")
+                .map(u16::try_convert)
+                .transpose()?
+                .unwrap_or(0);
+            let b_fd = parse_i32_opt(ruby, bh, "listener_fd")?;
+            let (extra_listener, extra_port) =
+                bind_one_listener(ruby, &b_host, b_port_raw, b_unix.as_deref(), b_fd)?;
+            listeners.push(extra_listener);
+            bound_ports.push(extra_port);
+            if let Some(u_path) = b_unix {
+                extra_unix_paths.push(u_path);
+            }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = sock_path;
-            return Err(Error::new(
-                ruby.exception_not_imp_error(),
-                "Unix domain sockets are not supported on this platform",
-            ));
-        }
-    } else {
-        let addr: SocketAddr = format!("{host}:{port}").parse().map_err(|e| {
-            Error::new(
-                ruby.exception_arg_error(),
-                format!("Invalid bind address {host}:{port}: {e}"),
-            )
-        })?;
-
-        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))
-            .map_err(|e| {
-                Error::new(
-                    ruby.exception_runtime_error(),
-                    format!("socket failed: {e}"),
-                )
-            })?;
-        socket.set_reuse_address(true).map_err(|e| {
-            Error::new(
-                ruby.exception_runtime_error(),
-                format!("reuseaddr failed: {e}"),
-            )
-        })?;
-        socket
-            .bind(&addr.into())
-            .map_err(|e| Error::new(ruby.exception_runtime_error(), format!("bind failed: {e}")))?;
-        socket.listen(1024).map_err(|e| {
-            Error::new(
-                ruby.exception_runtime_error(),
-                format!("listen failed: {e}"),
-            )
-        })?;
-
-        let std_listener: TcpListener = socket.into();
-        let local_addr = std_listener.local_addr().map_err(|e| {
-            Error::new(
-                ruby.exception_runtime_error(),
-                format!("local_addr failed: {e}"),
-            )
-        })?;
-        let bound_port = local_addr.port();
-
-        std_listener.set_nonblocking(true).map_err(|e| {
-            Error::new(
-                ruby.exception_runtime_error(),
-                format!("set_nonblocking failed: {e}"),
-            )
-        })?;
-        (
-            Listener::Tcp(mio::net::TcpListener::from_std(std_listener)),
-            bound_port,
-        )
-    };
+    }
 
     let mut accept_poll = Poll::new().map_err(|e| {
         Error::new(
@@ -867,15 +914,17 @@ pub fn server_start(
             format!("acceptor Poll::new failed: {e}"),
         )
     })?;
-    accept_poll
-        .registry()
-        .register(&mut listener, ACCEPT_LISTENER_TOKEN, Interest::READABLE)
-        .map_err(|e| {
-            Error::new(
-                ruby.exception_runtime_error(),
-                format!("acceptor register failed: {e}"),
-            )
-        })?;
+    for (idx, listener) in listeners.iter_mut().enumerate() {
+        accept_poll
+            .registry()
+            .register(listener, Token(idx), Interest::READABLE)
+            .map_err(|e| {
+                Error::new(
+                    ruby.exception_runtime_error(),
+                    format!("acceptor register failed: {e}"),
+                )
+            })?;
+    }
     let acceptor_waker = Mutex::new(Some(
         Waker::new(accept_poll.registry(), ACCEPT_WAKER_TOKEN).map_err(|e| {
             Error::new(
@@ -919,6 +968,8 @@ pub fn server_start(
         stats: ServerStats::default(),
         tls_config,
         unix_path,
+        extra_unix_paths,
+        bound_ports,
         shared_listener,
         shutdown: AtomicBool::new(false),
         buffer_pool: BufferPool::default(),
@@ -955,8 +1006,9 @@ pub fn server_start(
         .spawn(move || {
             let mut events = Events::with_capacity(64);
             let mut next = 0usize;
-            let mut pending_accept = false;
+            let mut pending = vec![false; listeners.len()];
             let mut pending_pause_us: u64 = 0;
+            let mut rr_start = 0usize;
             let max_burst = if acceptor_state.shared_listener {
                 1
             } else {
@@ -966,7 +1018,8 @@ pub fn server_start(
                 if acceptor_state.shutdown.load(Ordering::Relaxed) {
                     break;
                 }
-                let poll_timeout = if pending_accept {
+                let any_pending_before = pending.iter().any(|&p| p);
+                let poll_timeout = if any_pending_before {
                     if pending_pause_us > 0 {
                         std::thread::sleep(std::time::Duration::from_micros(pending_pause_us));
                     }
@@ -985,30 +1038,30 @@ pub fn server_start(
                 if acceptor_state.shutdown.load(Ordering::Relaxed) {
                     break;
                 }
-                let mut saw_listener = false;
                 for event in events.iter() {
-                    if event.token() == ACCEPT_WAKER_TOKEN {
+                    let tok = event.token();
+                    if tok == ACCEPT_WAKER_TOKEN {
                         if acceptor_state.shutdown.load(Ordering::Relaxed) {
                             return;
                         }
-                    } else if event.token() == ACCEPT_LISTENER_TOKEN {
-                        saw_listener = true;
+                    } else if tok.0 < listeners.len() {
+                        pending[tok.0] = true;
                     }
                 }
-                if saw_listener || pending_accept {
+                let mut any_hit_burst = false;
+                let num_listeners = listeners.len();
+                for off in 0..num_listeners {
+                    let lidx = (rr_start + off) % num_listeners;
+                    if !pending[lidx] {
+                        continue;
+                    }
                     let mut accepted_in_burst = 0usize;
                     loop {
                         if accepted_in_burst >= max_burst {
-                            let active: usize = acceptor_state
-                                .io_shards
-                                .iter()
-                                .map(|s| s.active_conns.load(Ordering::Relaxed))
-                                .sum();
-                            pending_pause_us = ((active as u64) + 1).min(8) * 150;
-                            pending_accept = true;
+                            any_hit_burst = true;
                             break;
                         }
-                        match listener.accept() {
+                        match listeners[lidx].accept() {
                             Ok(raw_stream) => {
                                 accepted_in_burst += 1;
                                 if acceptor_state.shutdown.load(Ordering::Relaxed) {
@@ -1070,19 +1123,28 @@ pub fn server_start(
                                 acceptor_state.io_shards[best_idx].push_new_conn(conn_stream);
                             }
                             Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                                pending_accept = false;
-                                pending_pause_us = 0;
+                                pending[lidx] = false;
                                 break;
                             }
                             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                             Err(_) => {
-                                pending_accept = false;
-                                pending_pause_us = 0;
+                                pending[lidx] = false;
                                 break;
                             }
                         }
                     }
                 }
+                rr_start = (rr_start + 1) % num_listeners;
+                pending_pause_us = if any_hit_burst {
+                    let active: usize = acceptor_state
+                        .io_shards
+                        .iter()
+                        .map(|s| s.active_conns.load(Ordering::Relaxed))
+                        .sum();
+                    ((active as u64) + 1).min(8) * 150
+                } else {
+                    0
+                };
             }
         })
         .map_err(|e| {
@@ -1231,8 +1293,22 @@ pub fn server_stop(server_id: u64) -> Value {
             if let Some(ref sock_path) = state.unix_path {
                 let _ = std::fs::remove_file(sock_path);
             }
+            for sock_path in &state.extra_unix_paths {
+                let _ = std::fs::remove_file(sock_path);
+            }
         }
         registry().lock().remove(&server_id);
     }
     Ruby::get().unwrap().qnil().as_value()
+}
+
+pub fn server_bound_ports(ruby: &Ruby, server_id: u64) -> Result<RArray, Error> {
+    let Some(state) = get_server(server_id) else {
+        return Ok(ruby.ary_new());
+    };
+    let ary = ruby.ary_new_capa(state.bound_ports.len());
+    for &p in &state.bound_ports {
+        ary.push(u64::from(p))?;
+    }
+    Ok(ary)
 }

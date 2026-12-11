@@ -325,6 +325,7 @@ module Ferrox
       on_worker_exit: nil,
       log_requests: false,
       unix: nil,
+      binds: nil,
       tls_cert: nil,
       tls_key: nil,
       before_fork: nil,
@@ -333,7 +334,7 @@ module Ferrox
       after_phased_restart: nil
     }.freeze
 
-    attr_reader :host, :port, :processes, :workers, :mode, :pidfile, :unix, :tls_cert, :tls_key,
+    attr_reader :host, :port, :ports, :processes, :workers, :mode, :pidfile, :unix, :tls_cert, :tls_key,
                 :child_pids, :control_bind, :control_port, :preload_app, :directory, :phased_restarts
 
     def initialize(
@@ -368,6 +369,7 @@ module Ferrox
       on_worker_exit: UNSET,
       log_requests: UNSET,
       unix: UNSET,
+      binds: UNSET,
       tls_cert: UNSET,
       tls_key: UNSET,
       before_fork: UNSET,
@@ -441,6 +443,7 @@ module Ferrox
       @on_worker_exit = normalize_hooks(resolve.call(on_worker_exit, :on_worker_exit))
 
       @unix = resolve.call(unix, :unix)
+      raw_binds = resolve.call(binds, :binds)
       @tls_cert = resolve.call(tls_cert, :tls_cert)
       @tls_key = resolve.call(tls_key, :tls_key)
       if @tls_cert.nil? ^ @tls_key.nil?
@@ -451,6 +454,31 @@ module Ferrox
       @after_fork = normalize_hooks(resolve.call(after_fork, :after_fork))
       @before_phased_restart = normalize_hooks(resolve.call(before_phased_restart, :before_phased_restart))
       @after_phased_restart = normalize_hooks(resolve.call(after_phased_restart, :after_phased_restart))
+
+      host = resolve.call(host, :host)
+      port = resolve.call(port, :port)
+      @host = host.to_s
+      @port = Integer(port)
+      @extra_binds = []
+      if raw_binds && !raw_binds.empty?
+        parsed_binds = normalize_binds(raw_binds)
+        primary = parsed_binds[0]
+        if primary[:unix]
+          @unix = primary[:unix]
+          @port = 0
+        else
+          @unix = nil
+          @host = primary[:host] || @host
+          @port = primary.key?(:port) ? Integer(primary[:port]) : DEFAULTS[:port]
+        end
+        @extra_binds = parsed_binds[1..].map do |spec|
+          if spec[:unix]
+            { unix: spec[:unix] }
+          else
+            { host: spec[:host] || DEFAULTS[:host], port: spec.key?(:port) ? Integer(spec[:port]) : DEFAULTS[:port] }
+          end
+        end
+      end
 
       @native_options = {
         max_connections: @max_connections,
@@ -465,13 +493,10 @@ module Ferrox
       @pidfile_owned = false
       @started_at = nil
 
-      host = resolve.call(host, :host)
-      port = resolve.call(port, :port)
       workers = resolve.call(workers, :workers)
       fiber_scheduler = resolve.call(fiber_scheduler, :fiber_scheduler)
       cors = resolve.call(cors, :cors)
-      @host = host.to_s
-      @port = Integer(port)
+      @ports = []
       @workers = Integer(workers)
       @fiber_scheduler = !!fiber_scheduler
       @cors_rules = normalize_cors_rules(cors)
@@ -480,6 +505,7 @@ module Ferrox
       @control_id = nil
       @control_port = nil
       @master_listener_fd = nil
+      @master_extra_binds = []
       @child_pids = []
       @draining_pids = {}
       @ractors = []
@@ -594,6 +620,7 @@ module Ferrox
       if @processes > 1 && @child_pids
         pids = nil
         listener_fd = nil
+        extra_binds = nil
         ctrl_id = nil
         cm_id = nil
         sup_thread = nil
@@ -616,6 +643,8 @@ module Ferrox
           @phased_restart_thread = nil
           listener_fd = @master_listener_fd
           @master_listener_fd = nil
+          extra_binds = @master_extra_binds.dup
+          @master_extra_binds.clear
           remove_pidfile!
         end
 
@@ -633,7 +662,7 @@ module Ferrox
           @child_pids.clear
           copy
         end
-        stop_multiprocess_children(pids, listener_fd) if !pids.empty? || !listener_fd.nil?
+        stop_multiprocess_children(pids, listener_fd, extra_binds) if !pids.empty? || !listener_fd.nil? || !extra_binds.empty?
         Native.control_stop(ctrl_id) if ctrl_id
         Native.cluster_metrics_destroy(cm_id) if cm_id
         invoke_main_hook(@after_stopped, self) if do_shutdown_hook
@@ -724,6 +753,7 @@ module Ferrox
               @master_listener_fd,
               @control_id,
               @cluster_metrics_id,
+              extra_binds: @master_extra_binds,
               metrics_slot: shadow_slot
             )
 
@@ -1516,12 +1546,14 @@ module Ferrox
       end
     end
 
-    def start_single_process(listener_fd:, shared_listener:, cluster_metrics_id: nil, child_index: nil, metrics_slot: nil)
+    def start_single_process(listener_fd:, shared_listener:, extra_binds: nil, cluster_metrics_id: nil, child_index: nil, metrics_slot: nil)
       opts = @native_options.dup
       if listener_fd
         opts[:listener_fd] = listener_fd
         opts[:shared_listener] = shared_listener
       end
+      effective_extra = extra_binds || (@extra_binds.empty? ? nil : @extra_binds)
+      opts[:extra_binds] = effective_extra if effective_extra && !effective_extra.empty?
       if cluster_metrics_id && !child_index.nil?
         opts[:cluster_metrics_id] = cluster_metrics_id
         opts[:child_index] = child_index
@@ -1529,6 +1561,7 @@ module Ferrox
       end
 
       @server_id, @port = Native.server_start(@host, @port, @workers, @cors_rules, opts)
+      @ports = Native.server_bound_ports(@server_id)
       Native.init_env_cache(
         @host,
         @port.to_s,
@@ -1549,7 +1582,7 @@ module Ferrox
       Native.wait_workers_ready(@server_id)
     end
 
-    def fork_child_process(idx, fd_for_child, ctrl_id, cm_id, metrics_slot: nil)
+    def fork_child_process(idx, fd_for_child, ctrl_id, cm_id, extra_binds: nil, metrics_slot: nil)
       ready_r, ready_w = IO.pipe
       pid = Process.fork do
         ready_r.close
@@ -1561,6 +1594,7 @@ module Ferrox
         @child_pids = nil
         @draining_pids = nil
         @master_listener_fd = nil
+        @master_extra_binds = nil
         @pidfile = nil
         @pidfile_owned = false
         @after_boot = nil
@@ -1576,11 +1610,13 @@ module Ferrox
         start_single_process(
           listener_fd: fd_for_child,
           shared_listener: true,
+          extra_binds: extra_binds,
           cluster_metrics_id: cm_id,
           child_index: idx,
           metrics_slot: metrics_slot
         )
         Native.close_fd(fd_for_child)
+        extra_binds&.each { |eb| Native.close_fd(eb[:listener_fd]) if eb[:listener_fd] }
         ready_w.write("R")
         ready_w.close
         wait
@@ -1682,7 +1718,13 @@ module Ferrox
             break if @stopping
 
             begin
-              new_pid = fork_child_process(idx, @master_listener_fd, @control_id, @cluster_metrics_id)
+              new_pid = fork_child_process(
+                idx,
+                @master_listener_fd,
+                @control_id,
+                @cluster_metrics_id,
+                extra_binds: @master_extra_binds
+              )
               @workers_mutex.synchronize { @child_pids[idx] = new_pid if @child_pids }
               if @control_id
                 live = @workers_mutex.synchronize { @child_pids.compact }
@@ -1698,6 +1740,19 @@ module Ferrox
 
     def start_multiprocess
       @master_listener_fd, @port = Native.bind_listener(@host, @port, @unix)
+      @master_extra_binds = []
+      extra_ports = []
+      @extra_binds.each do |eb|
+        efd, eport = Native.bind_listener(eb[:host] || "127.0.0.1", eb[:port] || 0, eb[:unix])
+        @master_extra_binds << {
+          host: eb[:host] || "127.0.0.1",
+          port: eport,
+          unix: eb[:unix],
+          listener_fd: efd
+        }.compact
+        extra_ports << eport
+      end
+      @ports = [@port, *extra_ports]
       @cluster_metrics_id = Native.cluster_metrics_create(@processes)
       if @control_bind && !@control_bind.empty?
         @control_id, @control_port = Native.control_start_master(
@@ -1719,7 +1774,13 @@ module Ferrox
       cm_id = @cluster_metrics_id
 
       @processes.times do |idx|
-        @child_pids[idx] = fork_child_process(idx, fd_for_child, ctrl_id, cm_id)
+        @child_pids[idx] = fork_child_process(
+          idx,
+          fd_for_child,
+          ctrl_id,
+          cm_id,
+          extra_binds: @master_extra_binds
+        )
         @child_backoff.record_boot(idx)
       end
 
@@ -1735,7 +1796,7 @@ module Ferrox
       raise
     end
 
-    def stop_multiprocess_children(pids, listener_fd)
+    def stop_multiprocess_children(pids, listener_fd, extra_binds = [])
       pids.each do |pid|
         Process.kill("TERM", pid)
       rescue Errno::ESRCH, Errno::ECHILD
@@ -1767,6 +1828,12 @@ module Ferrox
       Native.close_fd(listener_fd) unless listener_fd.nil?
       if @unix && !@unix.empty? && File.exist?(@unix)
         File.delete(@unix) rescue nil
+      end
+      extra_binds&.each do |eb|
+        Native.close_fd(eb[:listener_fd]) if eb[:listener_fd]
+        if eb[:unix] && !eb[:unix].empty? && File.exist?(eb[:unix])
+          File.delete(eb[:unix]) rescue nil
+        end
       end
     end
 
@@ -1892,6 +1959,33 @@ module Ferrox
         ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000.0).round(2)
         $stderr.puts("[ferrox] #{env['REQUEST_METHOD']} #{env['PATH_INFO']} -> #{res[0]} (#{ms}ms)")
         res
+      end
+    end
+
+    def normalize_binds(raw_binds)
+      Array(raw_binds).map do |entry|
+        case entry
+        when String
+          first, second = Ferrox::Configuration.parse_bind(entry)
+          if first == :unix
+            { unix: second }
+          else
+            h = { host: first }
+            h[:port] = second if second
+            h
+          end
+        when Hash
+          sym = entry.transform_keys(&:to_sym)
+          if sym[:unix] && !sym[:unix].to_s.empty?
+            { unix: sym[:unix].to_s }
+          else
+            h = { host: (sym[:host] || DEFAULTS[:host]).to_s }
+            h[:port] = Integer(sym[:port]) if sym.key?(:port) && !sym[:port].nil?
+            h
+          end
+        else
+          raise ArgumentError, "invalid bind specification: #{entry.inspect}"
+        end
       end
     end
 

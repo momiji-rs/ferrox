@@ -9,6 +9,7 @@ module Ferrox
       host
       port
       unix
+      binds
       tls_cert
       tls_key
       processes
@@ -94,6 +95,7 @@ module Ferrox
     def self.parse(argv, env = ENV)
       options = {}
       positional = []
+      binds_acc = []
       i = 0
 
       while i < argv.length
@@ -146,8 +148,10 @@ module Ferrox
         end
 
         flag, val, i = extract_flag_and_value(arg, argv, i)
-        apply_option(options, flag, val)
+        apply_option(options, flag, val, binds_acc)
       end
+
+      options[:binds] = binds_acc if binds_acc.size > 1
 
       options[:help_text] = HELP_TEXT if options[:action] == :help
 
@@ -195,15 +199,21 @@ module Ferrox
     end
     private_class_method :extract_flag_and_value
 
-    def self.apply_option(options, flag, val)
+    def self.apply_option(options, flag, val, binds_acc = [])
       case flag
       when "--bind"
         first, second = Ferrox::Configuration.parse_bind(val)
         if first == :unix
-          options[:unix] = second
+          options[:unix] = second if binds_acc.empty?
+          binds_acc << { unix: second }
         else
-          options[:host] = first
-          options[:port] = second if second
+          if binds_acc.empty?
+            options[:host] = first
+            options[:port] = second if second
+          end
+          entry = { host: first }
+          entry[:port] = second if second
+          binds_acc << entry
         end
       when "--unix"
         options[:unix] = val

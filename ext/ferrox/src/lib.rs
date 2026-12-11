@@ -30,6 +30,10 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
         function!(server::wait_workers_ready, 1),
     )?;
     native.define_singleton_method("server_stats", function!(server::server_stats, 1))?;
+    native.define_singleton_method(
+        "server_bound_ports",
+        function!(server::server_bound_ports, 1),
+    )?;
     native.define_singleton_method("server_stop", function!(server::server_stop, 1))?;
     native.define_singleton_method("record_respawn", function!(server::record_respawn, 1))?;
     native.define_singleton_method("mark_draining", function!(server::mark_draining, 1))?;
