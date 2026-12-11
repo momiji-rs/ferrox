@@ -96,6 +96,9 @@ class ControlPlaneTest < Minitest::Test
     stats_json = JSON.parse(stats_res.body)
     assert_equal "running", stats_json["state"]
     assert_equal "threaded", stats_json["mode"]
+    assert_operator stats_json["rss_bytes"], :>=, 0
+    assert_equal 0, stats_json["responses_aborted"]
+    assert_operator stats_json["max_worker_busy_ms"], :>, 0.0
     assert_equal 2, stats_json["workers"]
     assert_operator stats_json["requests_total"], :>=, 7
     assert_operator stats_json["queue_wait_count"], :>=, 7
@@ -106,9 +109,14 @@ class ControlPlaneTest < Minitest::Test
     metrics_res = control_request(cport, "/metrics", headers: { "Authorization" => "Bearer top-secret" })
     assert_equal "200", metrics_res.code
     assert_includes metrics_res["content-type"], "text/plain"
+    assert_includes metrics_res.body, "# HELP ferrox_up"
+    assert_includes metrics_res.body, "# HELP ferrox_request_queue_seconds"
     assert_includes metrics_res.body, "ferrox_up 1"
     assert_includes metrics_res.body, "ferrox_ready 1"
+    assert_includes metrics_res.body, "ferrox_uptime_seconds"
+    assert_includes metrics_res.body, "ferrox_process_resident_memory_bytes"
     assert_includes metrics_res.body, "ferrox_requests_total"
+    assert_includes metrics_res.body, "ferrox_responses_aborted_total"
     assert_includes metrics_res.body, 'ferrox_request_queue_seconds_bucket{le="0.00005"}'
     assert_includes metrics_res.body, 'ferrox_request_queue_seconds_bucket{le="+Inf"}'
     assert_includes metrics_res.body, "ferrox_request_queue_seconds_sum"
@@ -203,6 +211,15 @@ class ControlPlaneTest < Minitest::Test
     assert_equal "200", ready.code
     assert_equal({ "status" => "ready" }, JSON.parse(ready.body))
 
+    # Exercise requests across both children and verify shared-memory cluster aggregation
+    threads = 30.times.map do
+      Thread.new do
+        r = Net::HTTP.get_response(URI("http://127.0.0.1:#{server.port}/"))
+        assert_equal "200", r.code
+      end
+    end
+    threads.each(&:join)
+
     assert_equal "401", control_request(cport, "/stats").code
     stats_res = control_request(cport, "/stats", headers: { "Authorization" => "Bearer mp-secret" })
     assert_equal "200", stats_res.code
@@ -214,14 +231,138 @@ class ControlPlaneTest < Minitest::Test
     assert_equal 2, stats_json["alive_children"]
     assert_equal 0, stats_json["respawns"]
     assert_equal server.child_pids.sort, stats_json["pids"].sort
+    assert_operator stats_json["requests_total"], :>=, 30
+    assert_operator stats_json["queue_wait_count"], :>=, 30
+    assert_equal 2, stats_json["children"].size
+    assert_equal stats_json["requests_total"], stats_json["children"].sum { |c| c["requests_total"] }
+
+    rb_stats = server.stats
+    assert_operator rb_stats[:requests_total], :>=, 30
+    assert_equal 2, rb_stats[:children].size
 
     metrics_res = control_request(cport, "/metrics", headers: { "Authorization" => "Bearer mp-secret" })
     assert_equal "200", metrics_res.code
+    assert_includes metrics_res.body, "# HELP ferrox_child_requests_total"
     assert_includes metrics_res.body, "ferrox_processes 2"
     assert_includes metrics_res.body, "ferrox_alive_children 2"
     assert_includes metrics_res.body, "ferrox_workers 2"
     assert_includes metrics_res.body, "ferrox_respawns_total 0"
+    assert_includes metrics_res.body, 'ferrox_child_requests_total{child="0"}'
+    assert_includes metrics_res.body, 'ferrox_child_requests_total{child="1"}'
+    assert_includes metrics_res.body, 'ferrox_request_queue_seconds_bucket{le="+Inf"}'
+
+    # Verify strict counter monotonicity when a child process is killed and respawned
+    before_total = stats_json["requests_total"]
+    doomed = server.child_pids.first
+    Process.kill("KILL", doomed)
+
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+    while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+      cur = server.stats
+      break if cur[:respawns] >= 1 && cur[:alive_children] == 2 && !cur[:pids].include?(doomed)
+
+      sleep 0.02
+    end
+
+    threads2 = 20.times.map do
+      Thread.new do
+        r = Net::HTTP.get_response(URI("http://127.0.0.1:#{server.port}/"))
+        assert_equal "200", r.code
+      end
+    end
+    threads2.each(&:join)
+
+    after_json = JSON.parse(control_request(cport, "/stats", headers: { "Authorization" => "Bearer mp-secret" }).body)
+    assert_operator after_json["respawns"], :>=, 1
+    assert_operator after_json["requests_total"], :>=, before_total + 20
   ensure
     server&.stop
+  end
+
+  def test_control_plane_stalled_clients_do_not_block_probes
+    app = Ractor.shareable_proc { |_env| [200, { "content-type" => "text/plain" }, ["ok"]] }
+    server = Ferrox::Server.new(
+      app,
+      host: "127.0.0.1",
+      port: 0,
+      workers: 1,
+      mode: :ractor,
+      control_bind: "127.0.0.1:0"
+    ).start
+
+    cport = server.control_port
+    stalled = []
+    3.times { stalled << TCPSocket.new("127.0.0.1", cport) }
+    partial = TCPSocket.new("127.0.0.1", cport)
+    partial.write("GET /sta")
+    stalled << partial
+
+    # With 4 stalled/partial clients open, non-blocking mio control plane must answer immediately
+    assert_equal "200", control_request(cport, "/live").code
+    assert_equal "200", control_request(cport, "/ready").code
+    assert_equal "200", control_request(cport, "/stats").code
+    assert_equal "200", control_request(cport, "/metrics").code
+  ensure
+    stalled&.each { |s| s.close rescue nil }
+    server&.stop
+  end
+
+  def test_exe_ferrox_cli_with_control_bind_and_token
+    root_dir = File.expand_path("..", __dir__)
+    exe_path = File.join(root_dir, "exe", "ferrox")
+
+    probe = TCPServer.new("127.0.0.1", 0)
+    app_port = probe.addr[1]
+    probe.close
+    probe_ctl = TCPServer.new("127.0.0.1", 0)
+    ctl_port = probe_ctl.addr[1]
+    probe_ctl.close
+
+    Dir.mktmpdir do |dir|
+      ru_path = File.join(dir, "config.ru")
+      File.write(ru_path, <<~RUBY)
+        run Ractor.shareable_proc { |_env| [200, { "content-type" => "text/plain" }, ["cli ctl ok"]] }
+      RUBY
+
+      pid = Process.spawn(
+        RbConfig.ruby, "-I#{File.join(root_dir, 'lib')}", exe_path,
+        "-o", "127.0.0.1", "-p", app_port.to_s, "-n", "2", "-w", "1", "-m", "ractor",
+        "--control-bind", "127.0.0.1:#{ctl_port}", "--control-token", "cli-secret",
+        ru_path,
+        out: File::NULL, err: File::NULL
+      )
+
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10.0
+      loop do
+        break if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+
+        begin
+          r = control_request(ctl_port, "/ready")
+          break if r.code == "200"
+        rescue SystemCallError, EOFError
+          sleep 0.03
+        end
+      end
+
+      assert_equal "200", control_request(ctl_port, "/live").code
+      assert_equal "200", control_request(ctl_port, "/ready").code
+      assert_equal "401", control_request(ctl_port, "/stats").code
+
+      10.times do
+        assert_equal "cli ctl ok", Net::HTTP.get(URI("http://127.0.0.1:#{app_port}/"))
+      end
+
+      s = JSON.parse(control_request(ctl_port, "/stats", headers: { "Authorization" => "Bearer cli-secret" }).body)
+      assert_equal 2, s["processes"]
+      assert_operator s["requests_total"], :>=, 10
+
+      m = control_request(ctl_port, "/metrics", headers: { "Authorization" => "Bearer cli-secret" })
+      assert_equal "200", m.code
+      assert_includes m.body, "ferrox_requests_total"
+
+      Process.kill("TERM", pid)
+      _, status = Process.wait2(pid)
+      assert status.success?, "expected clean CLI exit, got #{status.inspect}"
+    end
   end
 end

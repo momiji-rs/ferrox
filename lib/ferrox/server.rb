@@ -452,6 +452,7 @@ module Ferrox
       @fiber_scheduler = !!fiber_scheduler
       @cors_rules = normalize_cors_rules(cors)
       @server_id = nil
+      @cluster_metrics_id = nil
       @control_id = nil
       @control_port = nil
       @master_listener_fd = nil
@@ -502,7 +503,7 @@ module Ferrox
       uptime = @started_at ? (Process.clock_gettime(Process::CLOCK_MONOTONIC) - @started_at).round(3) : 0.0
       if @processes > 1 && @child_pids
         live_pids = @workers_mutex.synchronize { @child_pids.compact }
-        return {
+        base = {
           processes: @processes,
           workers: @workers,
           total_workers: @processes * @workers,
@@ -514,6 +515,11 @@ module Ferrox
           mode: @mode,
           uptime: uptime
         }
+        if @cluster_metrics_id
+          snap = Native.cluster_metrics_snapshot(@cluster_metrics_id)
+          return snap.merge(base)
+        end
+        return base
       end
 
       base = if @server_id
@@ -529,6 +535,8 @@ module Ferrox
           workers: @workers,
           ready_workers: 0,
           respawns: @respawns,
+          responses_aborted: 0,
+          max_worker_busy_ms: 0.0,
           queue_wait_count: 0,
           queue_wait_seconds_sum: 0.0,
           worker_status: []
@@ -542,7 +550,8 @@ module Ferrox
       if s.key?(:processes)
         return "[ferrox] master pid=#{Process.pid} mode=#{s[:mode]} processes=#{s[:processes]} " \
                "workers_per_process=#{s[:workers]} total_workers=#{s[:total_workers]} " \
-               "respawns=#{s[:respawns]} uptime=#{s[:uptime]}s"
+               "conns=#{s[:active_connections].to_i} in_flight=#{s[:in_flight_requests].to_i} " \
+               "total=#{s[:requests_total].to_i} respawns=#{s[:respawns]} uptime=#{s[:uptime]}s"
       end
 
       "[ferrox] pid=#{Process.pid} mode=#{s[:mode]} workers=#{s[:ready_workers]}/#{s[:workers]} " \
@@ -556,15 +565,18 @@ module Ferrox
         pids = nil
         listener_fd = nil
         ctrl_id = nil
+        cm_id = nil
         sup_thread = nil
         do_shutdown_hook = false
         @stop_mutex.synchronize do
-          return if @stopping && @child_pids.empty? && @master_listener_fd.nil? && @control_id.nil?
+          return if @stopping && @child_pids.empty? && @master_listener_fd.nil? && @control_id.nil? && @cluster_metrics_id.nil?
 
           @stopping = true
           ctrl_id = @control_id
           @control_id = nil
           @control_port = nil
+          cm_id = @cluster_metrics_id
+          @cluster_metrics_id = nil
           Native.control_set_draining(ctrl_id) if ctrl_id
           do_shutdown_hook = true
           sup_thread = @supervisor_thread
@@ -587,6 +599,7 @@ module Ferrox
         end
         stop_multiprocess_children(pids, listener_fd) if !pids.empty? || !listener_fd.nil?
         Native.control_stop(ctrl_id) if ctrl_id
+        Native.cluster_metrics_destroy(cm_id) if cm_id
         return
       end
 
@@ -1189,11 +1202,15 @@ module Ferrox
       end
     end
 
-    def start_single_process(listener_fd:, shared_listener:)
+    def start_single_process(listener_fd:, shared_listener:, cluster_metrics_id: nil, child_index: nil)
       opts = @native_options.dup
       if listener_fd
         opts[:listener_fd] = listener_fd
         opts[:shared_listener] = shared_listener
+      end
+      if cluster_metrics_id && !child_index.nil?
+        opts[:cluster_metrics_id] = cluster_metrics_id
+        opts[:child_index] = child_index
       end
 
       @server_id, @port = Native.server_start(@host, @port, @workers, @cors_rules, opts)
@@ -1217,13 +1234,14 @@ module Ferrox
       Native.wait_workers_ready(@server_id)
     end
 
-    def fork_child_process(idx, fd_for_child, ctrl_id)
+    def fork_child_process(idx, fd_for_child, ctrl_id, cm_id)
       ready_r, ready_w = IO.pipe
       pid = Process.fork do
         ready_r.close
         Native.control_detach_in_child(ctrl_id) if ctrl_id
         @control_id = nil
         @control_port = nil
+        @cluster_metrics_id = nil
         @processes = 1
         @child_pids = nil
         @master_listener_fd = nil
@@ -1236,7 +1254,12 @@ module Ferrox
         if @after_fork
           @after_fork.arity.zero? ? @after_fork.call : @after_fork.call(idx)
         end
-        start_single_process(listener_fd: fd_for_child, shared_listener: true)
+        start_single_process(
+          listener_fd: fd_for_child,
+          shared_listener: true,
+          cluster_metrics_id: cm_id,
+          child_index: idx
+        )
         Native.close_fd(fd_for_child)
         ready_w.write("R")
         ready_w.close
@@ -1295,6 +1318,7 @@ module Ferrox
               @child_pids[idx] = nil if @child_pids
               @respawns += 1
             end
+            Native.cluster_metrics_bank_slot(@cluster_metrics_id, idx) if @cluster_metrics_id
             if @control_id
               live = @workers_mutex.synchronize { @child_pids.compact }
               Native.control_update_master(@control_id, true, false, @respawns, live)
@@ -1310,7 +1334,7 @@ module Ferrox
             break if @stopping
 
             begin
-              new_pid = fork_child_process(idx, @master_listener_fd, @control_id)
+              new_pid = fork_child_process(idx, @master_listener_fd, @control_id, @cluster_metrics_id)
               @workers_mutex.synchronize { @child_pids[idx] = new_pid if @child_pids }
               if @control_id
                 live = @workers_mutex.synchronize { @child_pids.compact }
@@ -1326,6 +1350,7 @@ module Ferrox
 
     def start_multiprocess
       @master_listener_fd, @port = Native.bind_listener(@host, @port, @unix)
+      @cluster_metrics_id = Native.cluster_metrics_create(@processes)
       if @control_bind && !@control_bind.empty?
         @control_id, @control_port = Native.control_start_master(
           @control_bind,
@@ -1333,7 +1358,8 @@ module Ferrox
           @mode.to_s,
           @port,
           @processes,
-          @workers
+          @workers,
+          @cluster_metrics_id
         )
       end
 
@@ -1342,9 +1368,10 @@ module Ferrox
       @child_pids = Array.new(@processes)
       fd_for_child = @master_listener_fd
       ctrl_id = @control_id
+      cm_id = @cluster_metrics_id
 
       @processes.times do |idx|
-        @child_pids[idx] = fork_child_process(idx, fd_for_child, ctrl_id)
+        @child_pids[idx] = fork_child_process(idx, fd_for_child, ctrl_id, cm_id)
         @child_backoff.record_boot(idx)
       end
 
