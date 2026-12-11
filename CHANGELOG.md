@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **`ferroxctl` / `ferrox ctl` CLI & `state_path` Lifecycle**: Added `state_path` (`-S` / `--state`, `0600` JSON metadata with resolved ephemeral control ports, tokens, binds, and PID lifecycle ownership), `Server#halt`, Control Plane `POST /stop` & `POST /halt`, and the standalone `ferroxctl` / `ferrox ctl` operational CLI (`status`, `stats`, `metrics`, `phased-restart`, `hot-restart`, `refork`, `scale`, `add-worker`, `remove-worker`, `stop`, `halt`).
+- **Hardened TLS & HTTP/2 Per-Stream Timeouts**: Added independent `tls_handshake_timeout` (`--tls-handshake-timeout`, silent close on stalled/incomplete TLS handshakes before `header_timeout`) and HTTP/2 per-stream `header_timeout`, activity-reset `body_timeout`, and `request_timeout` deadlines (`RST_STREAM` / `GOAWAY`).
+- **`out_of_band` Idle GC Hook**: Added repeatable `out_of_band` callbacks across both `:threaded` and `:ractor` workers, serialized and triggered once after all in-flight work drains before blocking idle waits.
+- **`nakayoshi_fork` & Zero-Downtime `fork_worker` Refork**: Added `nakayoshi_fork` (4-pass CoW heap compaction before fork/refork) and `fork_worker` (`--fork-worker[=N]`, `before_refork`/`after_refork`, `Server#refork`, Control Plane `POST /refork`, `ferroxctl refork`, `SIGURG`, and monotonic `ferrox_reforks_total` cluster metrics).
+- **Native Rust HAProxy PROXY Protocol v1 & v2**: Added `crates/ferrox-core/src/proxy_protocol.rs` supporting `v1`, `v2`, `auto`, and per-listener overrides (`-b tcp://host:port?proxy_protocol=v2|off`) transparently across HTTP/1.1, `h2c`, TLS, and ALPN `h2` (`REMOTE_ADDR` population and silent malformed/stalled close).
+- **`ferrox init`, `Ferrox::Railtie` & `rails g ferrox:install`**: Added `ferrox init` config/systemd/Kamal template generator (auto-detecting Rails vs Rack), lazy `Ferrox::Railtie` registering `Rackup::Handler::Ferrox` for `bin/rails server -u ferrox`, and `Ferrox::Generators::InstallGenerator`.
+- **Fiber Scheduler Hardening & Mixed-Protocol Chaos Soak Harness**: Fixed an `unblock` vs timer-expiry wakeup race on recycled Fibers in `Ferrox::Scheduler`, and added `script/soak.rb` (`rake soak` / `test/soak_smoke_test.rb`) verifying H1, h2c, TLS ALPN h2, SSE, WebSocket, tempfile-spilling uploads, `413` rejections, and PROXY v2 across live `phased_restart` / `refork` / `scale` chaos with FD, tempfile, RSS, and orphan checks.
+
 ## [0.5.0] - 2026-12-11
 
 - **Streaming Backpressure across HTTP/1.1 & HTTP/2 (`#9`)**: Added bounded streaming flow control (`StreamControl` with 512 KiB high / 256 KiB low watermarks), GVL release during blocking backpressure waits, non-blocking Fiber wake-pipe parking when `Fiber.scheduler` is active, 128 KiB HTTP/2 outbound framing caps, and `IOError` wakeups on client disconnect or `RST_STREAM`.
