@@ -262,7 +262,8 @@ shutdown_timeout 30.0
 # worker_timeout 30.0
 # max_worker_rss "512MB"
 pidfile "tmp/pids/ferrox.pid"
-control_bind "127.0.0.1:9293"   # or "unix:///tmp/ferrox-ctl.sock"; serves /live /ready /stats /metrics & POST /phased-restart /hot-restart /scale
+state_path "tmp/pids/ferrox.state"
+control_bind "127.0.0.1:9293"   # or "unix:///tmp/ferrox-ctl.sock"; serves /live /ready /stats /metrics & POST /stop /halt /phased-restart /hot-restart /scale
 control_token ENV["FERROX_CONTROL_TOKEN"]
 log_requests false
 # Error reporting & full lifecycle hooks (repeatable; multiple registrations chain in order)
@@ -315,7 +316,9 @@ Send `SIGUSR1` to inspect live metrics (`total`, `rejected`, `timed_out`, `in_fl
 - **`/stats`**: JSON server & per-worker/per-child saturation snapshot (`worker_status`, `children`, `rss_bytes`, `responses_aborted`, `respawns`, `phased_restarts`, `queue_wait_count`, `max_worker_busy_ms`). Multi-process clusters aggregate live metrics across double-buffered `mmap` shadow slots for strictly monotonic totals without double-counting during phased restarts.
 - **`/metrics`**: Full Prometheus exposition (`# HELP` / `# TYPE`) including `ferrox_request_queue_seconds` latency histogram, `ferrox_process_resident_memory_bytes`, `ferrox_phased_restarts_total`, `ferrox_worker_*`, and `ferrox_child_*` cluster metrics.
 - **`POST /phased-restart`**: Authenticated (`control_token` Bearer) trigger for zero-downtime rolling worker replacement (`202 Accepted {"status":"restarting"}`, `400` in single-process mode).
+- **`POST /hot-restart`**, **`POST /stop`**, **`POST /halt`**: Authenticated triggers for zero-downtime master `exec` hot upgrades, graceful shutdown, and immediate halt (`Server#halt` / `SIGQUIT`).
 - **`POST /scale?workers=N`** / **`POST /scale?processes=N`**: Authenticated (`control_token` Bearer) live elastic scaling endpoint (`202 Accepted {"status":"scaling",...}`, validating `1..max_workers` in single-process mode or `1..max_processes` in multiprocess mode).
+- **`ferroxctl` / `ferrox ctl` CLI & `state_path`**: Set `--state` (`-S`) / `state_path "tmp/pids/ferrox.state"` to write a `0600` JSON state file (including resolved ephemeral control port, token, binds, and PID), then control any server directly via `ferroxctl status`, `stats`, `metrics`, `phased-restart`, `hot-restart`, `scale workers N`, `add-worker`, `remove-worker`, `stop`, or `halt` (with automatic `config/ferrox.rb` / `tmp/pids/ferrox.state` discovery and PID signal fallbacks).
 
 ```ruby
 # Ractor-shareable async batching logger (logrotate-ready via #reopen):

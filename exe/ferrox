@@ -1,6 +1,11 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
+if ARGV.first == "ctl"
+  require "ferrox/control_cli"
+  exit Ferrox::ControlCLI.run(ARGV[1..])
+end
+
 require "ferrox/cli"
 
 exit Ferrox::CLI.run(ARGV)

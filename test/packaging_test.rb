@@ -22,6 +22,8 @@ class PackagingTest < Minitest::Test
     assert spec.required_ruby_version.satisfied_by?(Gem::Version.new("4.0.0"))
 
     assert_includes spec.files, "exe/ferrox"
+    assert_includes spec.files, "exe/ferroxctl"
+    assert_equal %w[ferrox ferroxctl], spec.executables
     assert spec.files.any? { |f| f.start_with?("crates/ferrox-core/src/") && f.end_with?(".rs") }
     assert spec.files.any? { |f| f.start_with?("ext/ferrox/src/") && f.end_with?(".rs") }
     refute spec.files.any? { |f| /\.(?:so|bundle|dll)\z/.match?(f) }

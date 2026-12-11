@@ -464,4 +464,44 @@ class CliAndRackupTest < Minitest::Test
     h[:on_error] << -> { :extra }
     assert_equal 2, cfg.on_error.size
   end
+
+  def test_state_path_cli_dsl_rackup_and_ctl_delegation
+    opts = Ferrox::CLI.parse(["-S", "tmp/pids/custom.state", "config.ru"])
+    assert_equal "tmp/pids/custom.state", opts[:state_path]
+
+    opts_long = Ferrox::CLI.parse(["--state=tmp/pids/long.state", "config.ru"])
+    assert_equal "tmp/pids/long.state", opts_long[:state_path]
+
+    help_opts = Ferrox::CLI.parse(["--help"])
+    assert_includes help_opts[:help_text], "--state"
+    assert_includes help_opts[:help_text], "ferrox ctl"
+
+    cfg = Ferrox::Configuration.new do
+      state_path "tmp/pids/dsl.state"
+    end
+    assert_equal "tmp/pids/dsl.state", cfg.state_path
+    assert_equal "tmp/pids/dsl.state", cfg.to_h[:state_path]
+
+    valid = Rackup::Handler::Ferrox.valid_options
+    assert valid.key?("state_path=PATH")
+    assert valid.key?("control_bind=ADDRESS")
+    assert valid.key?("control_token=TOKEN")
+
+    mapped = Rackup::Handler::Ferrox.send(
+      :map_options,
+      state_path: "tmp/pids/rackup.state",
+      control_bind: "127.0.0.1:9299",
+      control_token: "rackup-tok"
+    )
+    assert_equal "tmp/pids/rackup.state", mapped[:state_path]
+    assert_equal "127.0.0.1:9299", mapped[:control_bind]
+    assert_equal "rackup-tok", mapped[:control_token]
+
+    out = StringIO.new
+    err = StringIO.new
+    code = Ferrox::CLI.run(["ctl", "--version"], {}, stdout: out, stderr: err)
+    assert_equal 0, code
+    assert_equal "ferroxctl #{Ferrox::VERSION}\n", out.string
+    assert_equal "", err.string
+  end
 end

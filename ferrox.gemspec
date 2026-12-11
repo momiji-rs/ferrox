@@ -30,7 +30,7 @@ Gem::Specification.new do |spec|
     "LICENSE.txt"
   ]
   spec.bindir = "exe"
-  spec.executables = ["ferrox"]
+  spec.executables = ["ferrox", "ferroxctl"]
   spec.require_paths = ["lib"]
   spec.extensions = ["ext/ferrox/extconf.rb"]
 
