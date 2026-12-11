@@ -1,6 +1,6 @@
 # Ferrox
 
-Ractor-native Rack 3 HTTP/1.1 server for Ruby 4.0+ backed by Rust (`mio` + `httparse` + `mimalloc`), featuring a built-in per-Ractor Fiber Scheduler, zero-Ruby pre-Rack CORS engine, and native Ractor-shareable in-memory cache.
+Ractor-native Rack 3 HTTP/1.1 & HTTP/2 server for Ruby 4.0+ backed by Rust (`mio` + `httparse` + `mimalloc`), featuring a built-in per-Ractor Fiber Scheduler, zero-Ruby pre-Rack CORS engine, and native Ractor-shareable in-memory cache.
 
 [![RubyGems Version](https://img.shields.io/gem/v/ferrox?logo=rubygems&color=e9573f)](https://rubygems.org/gems/ferrox)
 [![RubyGems Downloads](https://img.shields.io/gem/dt/ferrox?logo=rubygems&color=blue)](https://rubygems.org/gems/ferrox)
@@ -8,7 +8,7 @@ Ractor-native Rack 3 HTTP/1.1 server for Ruby 4.0+ backed by Rust (`mio` + `http
 [![Ruby](https://img.shields.io/badge/ruby-%3E%3D%204.0-CC342D?logo=ruby&logoColor=white)](https://www.ruby-lang.org/)
 [![Rust](https://img.shields.io/badge/rust-stable-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Rack 3](https://img.shields.io/badge/rack-3.0%2B%20Lint%20passing-brightgreen)](test/rack_lint_test.rb)
-[![Rust Coverage](https://img.shields.io/badge/rust%20cov-96.5%25-brightgreen)](#testing--coverage)
+[![Rust Coverage](https://img.shields.io/badge/rust%20cov-90.1%25-brightgreen)](#testing--coverage)
 [![Ruby Coverage](https://img.shields.io/badge/ruby%20cov-91.6%25-brightgreen)](#testing--coverage)
 [![License: MIT](https://img.shields.io/github/license/momiji-rs/ferrox?color=blue)](LICENSE.txt)
 
@@ -18,7 +18,7 @@ Ractor-native Rack 3 HTTP/1.1 server for Ruby 4.0+ backed by Rust (`mio` + `http
 
 - **Single-process Ractor parallelism (`:ractor` & `:threaded`)**: True multi-core Ruby parallelism across worker Ractors in one process with a fraction of multi-process cluster RSS memory, plus a `:threaded` mode (with 1 ms GVL fairness yielding) for legacy non-Ractor-safe Rack/Rails apps.
 - **High-throughput Rust I/O & Dispatch Architecture**:
-  - Dedicated `mio` (`kqueue` / `epoll`) I/O shards handle non-blocking reads/writes and HTTP/1.1 framing.
+  - Dedicated `mio` (`kqueue` / `epoll`) I/O shards handle non-blocking reads/writes and HTTP/1.1 + HTTP/2 framing.
   - Strict FIFO global request queue + LIFO idle-worker wakeup stack to keep L1/L2 caches warm while preventing tail-latency starvation.
   - Lock-free shard-local and worker-local buffer recycling, unboxed inline header storage (`<= 16` headers), and fused `respond_and_take_one` FFI crossing.
 - **Built-in Per-Ractor `Fiber::Scheduler`**: Cooperative Fiber concurrency inside each worker Ractor (`io_wait`, `kernel_sleep`, `block` / `unblock`, `fiber`) backed by a reusable Fiber pool and microsecond-precision wakeups.
@@ -28,7 +28,10 @@ Ractor-native Rack 3 HTTP/1.1 server for Ruby 4.0+ backed by Rust (`mio` + `http
   - True incremental Rack 3 response streaming (`#each` enumerables and callable `#call(stream)` SSE bodies) with HTTP/1.1 `Transfer-Encoding: chunked` framing, client disconnect detection (`IOError`), and explicit `Content-Length` passthrough, keeping the `Array` hot path zero-overhead.
   - Zero-copy kernel `sendfile(2)` file serving for `body.to_path` (`Rack::Files`) on macOS & Linux TCP sockets, with non-blocking chunked fallback over TLS and Unix domain sockets.
   - Full & partial `rack.hijack` (`101 Switching Protocols` / WebSockets via `TCPSocket.for_fd` / `UNIXSocket.for_fd` with pipelined leftover preservation, plus `rack.hijack` response header streaming across TCP, UDS, and TLS).
-  - Built-in non-blocking TLS termination backed by Rust `rustls` (`ring` crypto provider, PEM cert/key loading, `rack.url_scheme = "https"`) and Unix domain sockets (`unix:///path`, `--unix`).
+  - Built-in non-blocking TLS termination backed by Rust `rustls` (`ring` crypto provider, PEM cert/key loading, ALPN `["h2", "http/1.1"]` negotiation, `rack.url_scheme = "https"`) and Unix domain sockets (`unix:///path`, `--unix`).
+- **HTTP/2 (`h2` + `h2c`) Multiplexed Framing**:
+  - RFC 9113 sans-I/O HTTP/2 state machine (`crates/ferrox-core/src/h2.rs`) with `fluke-hpack` HPACK header compression, supporting both `h2` (TLS ALPN) and `h2c` (cleartext prior knowledge).
+  - Concurrent multiplexed request streams per connection (`SERVER_PROTOCOL = "HTTP/2"`), per-stream & connection `WINDOW_UPDATE` flow control, streaming response bodies, `SETTINGS` / `PING` / `RST_STREAM` / `GOAWAY` frame handling, and `Rack::Lint` compliance across `:ractor` and `:threaded` modes.
 - **Production Hardening, CLI & Observability**:
   - Bounded dispatch queue backpressure (`queue_depth` -> `503 Service Unavailable`), `max_connections` cap (`503`), Slowloris/idle/execution timeouts (`header_timeout` -> `408`, `keepalive_timeout` -> clean close, `request_timeout` -> `504`), safe `pidfile` management, and automatic `mode: :auto` fallback (`:ractor` -> `:threaded`).
   - Live atomic metrics via `Ferrox::Server#stats` and `SIGUSR1`, optional access logging (`log_requests`), `ferrox` CLI (`exe/ferrox`), `Ferrox::Configuration` DSL (`-C`/`config_file`), and `Rackup::Handler::Ferrox`.
@@ -49,7 +52,7 @@ Ractor-native Rack 3 HTTP/1.1 server for Ruby 4.0+ backed by Rust (`mio` + `http
                +----------------------+----------------------+
                v                      v                      v
         mio I/O Shard 0        mio I/O Shard 1      ...  mio I/O Shard N
-        - httparse + chunked decoder + smuggling guards
+        - httparse + HTTP/2 (h2 / h2c) + chunked decoder + smuggling guards
         - Zero-Ruby CORS preflight (204) directly on socket
         - Local buffer pool + span-based ParsedRequest
                |
@@ -248,17 +251,16 @@ COVERAGE=1 bundle exec ruby --yjit -Ilib:test -rtest_helper -e 'Dir["test/*_test
 ```
 
 Verified baseline coverage:
-- **`ferrox-core` (Rust)**: **96.46% line coverage** (1,172 / 1,215), **100.00% function coverage** (92 / 92), **97.28% region coverage** across 57 tests (including `proptest` property tests).
-- **`lib/ferrox` (Ruby)**: **91.6% line coverage** (722 / 788) across 95 test runs and 1,891 assertions (`Rack::Lint`, streaming chunked responses, zero-copy `to_path` `sendfile`, full/partial `rack.hijack` & WebSockets, Unix domain sockets, native `rustls` TLS, production hardening/timeouts, CLI/Configuration/Rackup, raw TCP pipelining, HTTP smuggling defense, Fiber Scheduler, CacheStore, and graceful shutdown).
+- **`ferrox-core` (Rust)**: **90.07% line coverage** (1,760 / 1,954), **96.77% function coverage** (120 / 124), **90.50% region coverage** across 67 tests (including `proptest` property tests).
+- **`lib/ferrox` (Ruby)**: **91.6% line coverage** (722 / 788) across 100 test runs and 1,936 assertions (`Rack::Lint`, HTTP/2 `h2` & `h2c` ALPN, streaming chunked responses, zero-copy `to_path` `sendfile`, full/partial `rack.hijack` & WebSockets, Unix domain sockets, native `rustls` TLS, production hardening/timeouts, CLI/Configuration/Rackup, raw TCP pipelining, HTTP smuggling defense, Fiber Scheduler, CacheStore, and graceful shutdown).
 
 ---
 
 ## Project Status & Roadmap
 
-> Ferrox (`0.1.0`) is ready for early production adopters with full Rack 3 streaming, zero-copy `sendfile`, full/partial `rack.hijack` & WebSockets, native `rustls` TLS, Unix domain sockets, bounded queue/timeout hardening, CLI/Rackup integration, and CI coverage across Linux & macOS.
+> Ferrox (`0.1.0` + `main` HTTP/2) is ready for early production adopters with full Rack 3 streaming, HTTP/2 (`h2` + `h2c` + ALPN), zero-copy `sendfile`, full/partial `rack.hijack` & WebSockets, native `rustls` TLS, Unix domain sockets, bounded queue/timeout hardening, CLI/Rackup integration, and CI coverage across Linux & macOS.
 
 Planned upcoming milestones:
-- HTTP/2 support (`h2`) & ALPN negotiation
 - Precompiled native gem packages
 
 ---

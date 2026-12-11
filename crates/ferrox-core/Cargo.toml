@@ -8,6 +8,7 @@ httparse = "1.10"
 parking_lot = "0.12"
 httpdate = "1.0"
 itoa = "1.0"
+fluke-hpack = "0.3"
 
 [dev-dependencies]
 proptest = "1"

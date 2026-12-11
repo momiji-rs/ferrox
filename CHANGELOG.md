@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- HTTP/2 (`h2` over TLS ALPN `["h2", "http/1.1"]` and `h2c` cleartext prior-knowledge) support via pure-Rust RFC 9113 sans-I/O state machine (`crates/ferrox-core/src/h2.rs`) and `fluke-hpack` header compression, including concurrent multiplexed request streams, `WINDOW_UPDATE` flow control, streaming bodies, `to_path` response fallback, `SETTINGS` / `PING` / `RST_STREAM` / `GOAWAY` handling, `in_flight_requests` tracking, and `Rack::Lint` compliance across `:ractor` and `:threaded` modes.
+- Fix a race condition in `test/sendfile_and_hijack_test.rb` where hijacked echo assertions could inspect buffered socket data before the echoed bytes arrived.
 - Zero-copy `to_path` static file serving via kernel `sendfile(2)` on macOS/Linux TCP sockets (`Ferrox::Native::Worker#respond_file`, `ReadyResponse::file`) with non-blocking chunked fallback over TLS and Unix domain sockets, plus `206` / `Content-Range` fallback and `body.close` lifecycle handling.
 - Full and partial Rack 3 `rack.hijack` support (`rack.hijack? = true`, `101 Switching Protocols` status line, WebSocket upgrades via `Ferrox::Hijack` + `TCPSocket.for_fd`/`UNIXSocket.for_fd` with pipelined leftover byte restoration, and streaming partial hijack via `headers["rack.hijack"]` across TCP, UDS, and TLS).
 

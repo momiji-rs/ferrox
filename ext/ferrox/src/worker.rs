@@ -5,8 +5,9 @@ use crate::server::{get_server, ServerState};
 use ferrox_core::cors::PendingCors;
 use ferrox_core::date::current_http_date;
 use ferrox_core::dispatch::{
-    unpack_req_id, HeaderKeyKind, MethodKind, ParsedRequest, ReadyResponse,
+    unpack_req_id, H2Head, HeaderKeyKind, MethodKind, ParsedRequest, ReadyResponse,
 };
+use ferrox_core::h2::is_hop_by_hop_lower;
 use ferrox_core::http::{write_chunk_frame, write_merged_vary, write_status_line, FINAL_CHUNK};
 use magnus::r_hash::ForEach;
 use magnus::{prelude::*, Error, RArray, RHash, RString, Ruby, Value};
@@ -19,6 +20,8 @@ const MAX_WORKER_BUFS: usize = 16;
 const MAX_RETAINED_CAP: usize = 64 * 1024;
 
 struct RequestMeta {
+    req_id: u64,
+    h2_stream_id: u32,
     keep_alive: bool,
     http11: bool,
     is_head: bool,
@@ -29,6 +32,7 @@ struct RequestMeta {
 
 struct WorkerInner {
     gvl_since: Instant,
+    next_token: u64,
     in_flight_meta: Vec<(u64, RequestMeta)>,
     local_bufs: Vec<Vec<u8>>,
 }
@@ -91,6 +95,7 @@ impl NativeWorker {
             threaded,
             inner: RefCell::new(WorkerInner {
                 gvl_since: Instant::now(),
+                next_token: 1,
                 in_flight_meta: Vec::with_capacity(32),
                 local_bufs: Vec::with_capacity(MAX_WORKER_BUFS),
             }),
@@ -147,6 +152,8 @@ impl NativeWorker {
 
         let req_id = req.req_id;
         let meta = RequestMeta {
+            req_id,
+            h2_stream_id: req.h2_stream_id,
             keep_alive: req.keep_alive,
             http11: req.http11,
             is_head: req.is_head,
@@ -156,16 +163,19 @@ impl NativeWorker {
         };
 
         let env_res = build_rack_env(ruby, &req, self.server.tls_config.is_some());
-        {
+        let token = {
             let mut inner = self.inner.borrow_mut();
             inner.put_buf(&self.server, req.raw_buf);
+            let tok = inner.next_token;
             if env_res.is_ok() {
-                inner.in_flight_meta.push((req_id, meta));
+                inner.next_token = tok.wrapping_add(1).max(1);
+                inner.in_flight_meta.push((tok, meta));
             }
-        }
+            tok
+        };
 
         let env = env_res?;
-        out_slot.store(0, ruby.integer_from_u64(req_id))?;
+        out_slot.store(0, ruby.integer_from_u64(token))?;
         out_slot.store(1, env)?;
         Ok(1)
     }
@@ -192,6 +202,71 @@ impl NativeWorker {
             (meta, buf)
         };
         write_buf.clear();
+
+        if meta.h2_stream_id != 0 {
+            let h2_headers = match collect_h2_headers(headers, &meta) {
+                Ok(h) => h,
+                Err(e) => {
+                    self.inner.borrow_mut().put_buf(&self.server, write_buf);
+                    return Err(e);
+                }
+            };
+            if !(status == 204 || status == 304 || meta.is_head) {
+                if let Some(s) = RString::from_value(body) {
+                    write_buf.extend_from_slice(unsafe { s.as_slice() });
+                } else if let Some(ary) = RArray::from_value(body) {
+                    let slice = unsafe { ary.as_slice() };
+                    for item in slice {
+                        if let Some(s) = RString::from_value(*item) {
+                            write_buf.extend_from_slice(unsafe { s.as_slice() });
+                        } else {
+                            let s = item.to_r_string()?;
+                            write_buf.extend_from_slice(unsafe { s.as_slice() });
+                        }
+                    }
+                } else {
+                    let collected = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+                    let collected_cb = Arc::clone(&collected);
+                    let proc = ruby.proc_from_fn(move |_ruby, args, _block| {
+                        let mut guard = collected_cb.lock();
+                        for v in args {
+                            if let Some(s) = RString::from_value(*v) {
+                                guard.extend_from_slice(unsafe { s.as_slice() });
+                            }
+                        }
+                        Ok(())
+                    });
+                    body.funcall_with_block::<_, _, Value>("each", (), proc)?;
+                    if body.respond_to("close", false)? {
+                        let _ = body.funcall::<_, _, Value>("close", ());
+                    }
+                    let data = collected.lock();
+                    write_buf.extend_from_slice(&data);
+                }
+            }
+
+            let (shard_id, gen, conn_id) = unpack_req_id(meta.req_id);
+            if let Some(shard) = self.server.io_shards.get(shard_id) {
+                shard.push_response(ReadyResponse {
+                    conn_id,
+                    gen,
+                    keep_alive: true,
+                    is_final: true,
+                    abort: false,
+                    stream_closed: None,
+                    buf: write_buf,
+                    file: None,
+                    h2_stream_id: meta.h2_stream_id,
+                    h2_head: Some(H2Head {
+                        status,
+                        headers: h2_headers,
+                    }),
+                });
+            } else {
+                self.inner.borrow_mut().put_buf(&self.server, write_buf);
+            }
+            return Ok(());
+        }
 
         let (saw_content_length, _) =
             write_response_head(status, headers, &meta, false, &mut write_buf)?;
@@ -263,7 +338,7 @@ impl NativeWorker {
             write_buf.extend_from_slice(&data);
         }
 
-        let (shard_id, gen, conn_id) = unpack_req_id(req_id);
+        let (shard_id, gen, conn_id) = unpack_req_id(meta.req_id);
         if let Some(shard) = self.server.io_shards.get(shard_id) {
             shard.push_response(ReadyResponse::single(
                 conn_id,
@@ -294,6 +369,8 @@ impl NativeWorker {
             };
             let m = &inner.in_flight_meta[idx].1;
             let snapshot = RequestMeta {
+                req_id: m.req_id,
+                h2_stream_id: m.h2_stream_id,
                 keep_alive: m.keep_alive,
                 http11: m.http11,
                 is_head: m.is_head,
@@ -305,6 +382,59 @@ impl NativeWorker {
             (snapshot, buf)
         };
         write_buf.clear();
+
+        if meta_snapshot.h2_stream_id != 0 {
+            let h2_headers = match collect_h2_headers(headers, &meta_snapshot) {
+                Ok(h) => h,
+                Err(e) => {
+                    rb_self
+                        .inner
+                        .borrow_mut()
+                        .put_buf(&rb_self.server, write_buf);
+                    return Err(e);
+                }
+            };
+            let closed_flag = Arc::new(AtomicBool::new(false));
+            {
+                let mut inner = rb_self.inner.borrow_mut();
+                if let Some((_, m)) = inner
+                    .in_flight_meta
+                    .iter_mut()
+                    .find(|(id, _)| *id == req_id)
+                {
+                    m.chunked = false;
+                    m.keep_alive = true;
+                    m.stream_closed = Some(Arc::clone(&closed_flag));
+                } else {
+                    inner.put_buf(&rb_self.server, write_buf);
+                    return Ok(false);
+                }
+            }
+            let (shard_id, gen, conn_id) = unpack_req_id(meta_snapshot.req_id);
+            if let Some(shard) = rb_self.server.io_shards.get(shard_id) {
+                shard.push_response(ReadyResponse {
+                    conn_id,
+                    gen,
+                    keep_alive: true,
+                    is_final: false,
+                    abort: false,
+                    stream_closed: Some(closed_flag),
+                    buf: write_buf,
+                    file: None,
+                    h2_stream_id: meta_snapshot.h2_stream_id,
+                    h2_head: Some(H2Head {
+                        status,
+                        headers: h2_headers,
+                    }),
+                });
+                return Ok(true);
+            }
+            rb_self
+                .inner
+                .borrow_mut()
+                .put_buf(&rb_self.server, write_buf);
+            return Ok(false);
+        }
 
         let (saw_content_length, effective_keep_alive) =
             match write_response_head(status, headers, &meta_snapshot, true, &mut write_buf) {
@@ -341,7 +471,7 @@ impl NativeWorker {
             }
         }
 
-        let (shard_id, gen, conn_id) = unpack_req_id(req_id);
+        let (shard_id, gen, conn_id) = unpack_req_id(meta_snapshot.req_id);
         if let Some(shard) = rb_self.server.io_shards.get(shard_id) {
             shard.push_response(ReadyResponse {
                 conn_id,
@@ -352,6 +482,8 @@ impl NativeWorker {
                 stream_closed: Some(closed_flag),
                 buf: write_buf,
                 file: None,
+                h2_stream_id: 0,
+                h2_head: None,
             });
             Ok(true)
         } else {
@@ -364,7 +496,7 @@ impl NativeWorker {
     }
 
     pub fn stream_write(rb_self: &Self, req_id: u64, chunk: RString) -> Result<bool, Error> {
-        let (_chunked, keep_alive, write_buf) = {
+        let (wire_req_id, h2_stream_id, keep_alive, write_buf) = {
             let mut inner = rb_self.inner.borrow_mut();
             let Some((_, meta)) = inner.in_flight_meta.iter().find(|(id, _)| *id == req_id) else {
                 return Ok(false);
@@ -376,8 +508,10 @@ impl NativeWorker {
             {
                 return Ok(false);
             }
-            let chunked = meta.chunked;
+            let chunked = meta.h2_stream_id == 0 && meta.chunked;
             let keep_alive = meta.keep_alive;
+            let wire_req_id = meta.req_id;
+            let h2_stream_id = meta.h2_stream_id;
             let slice = unsafe { chunk.as_slice() };
             if slice.is_empty() {
                 return Ok(true);
@@ -389,10 +523,10 @@ impl NativeWorker {
             } else {
                 buf.extend_from_slice(slice);
             }
-            (chunked, keep_alive, buf)
+            (wire_req_id, h2_stream_id, keep_alive, buf)
         };
 
-        let (shard_id, gen, conn_id) = unpack_req_id(req_id);
+        let (shard_id, gen, conn_id) = unpack_req_id(wire_req_id);
         if let Some(shard) = rb_self.server.io_shards.get(shard_id) {
             shard.push_response(ReadyResponse {
                 conn_id,
@@ -403,6 +537,8 @@ impl NativeWorker {
                 stream_closed: None,
                 buf: write_buf,
                 file: None,
+                h2_stream_id,
+                h2_head: None,
             });
             Ok(true)
         } else {
@@ -427,13 +563,13 @@ impl NativeWorker {
             let meta = inner.in_flight_meta.swap_remove(idx).1;
             let mut buf = inner.take_buf(&rb_self.server);
             buf.clear();
-            if clean && meta.chunked {
+            if clean && meta.h2_stream_id == 0 && meta.chunked {
                 buf.extend_from_slice(FINAL_CHUNK);
             }
             (meta, buf)
         };
 
-        let (shard_id, gen, conn_id) = unpack_req_id(req_id);
+        let (shard_id, gen, conn_id) = unpack_req_id(meta.req_id);
         if let Some(shard) = rb_self.server.io_shards.get(shard_id) {
             shard.push_response(ReadyResponse {
                 conn_id,
@@ -444,6 +580,8 @@ impl NativeWorker {
                 stream_closed: None,
                 buf: write_buf,
                 file: None,
+                h2_stream_id: meta.h2_stream_id,
+                h2_head: None,
             });
         } else {
             rb_self
@@ -462,6 +600,16 @@ impl NativeWorker {
         path: String,
     ) -> Result<bool, Error> {
         if status == 206 {
+            return Ok(false);
+        }
+        if rb_self
+            .inner
+            .borrow()
+            .in_flight_meta
+            .iter()
+            .find(|(id, _)| *id == req_id)
+            .is_some_and(|(_, m)| m.h2_stream_id != 0)
+        {
             return Ok(false);
         }
         let Ok(file) = std::fs::File::open(&path) else {
@@ -538,7 +686,7 @@ impl NativeWorker {
         }
         write_buf.extend_from_slice(b"\r\n");
 
-        let (shard_id, gen, conn_id) = unpack_req_id(req_id);
+        let (shard_id, gen, conn_id) = unpack_req_id(meta.req_id);
         if let Some(shard) = rb_self.server.io_shards.get(shard_id) {
             shard.push_response(ReadyResponse::file(
                 conn_id,
@@ -564,24 +712,25 @@ impl NativeWorker {
                 "full rack.hijack is not supported on TLS connections",
             ));
         }
-        let existed = {
+        let wire_req_id = {
             let mut inner = rb_self.inner.borrow_mut();
             let pos = inner
                 .in_flight_meta
                 .iter()
                 .position(|(id, _)| *id == req_id);
-            if let Some(idx) = pos {
-                inner.in_flight_meta.swap_remove(idx);
-                true
-            } else {
-                false
+            let Some(idx) = pos else {
+                return Ok(ruby.qnil().as_value());
+            };
+            if inner.in_flight_meta[idx].1.h2_stream_id != 0 {
+                return Err(Error::new(
+                    ruby.exception_not_imp_error(),
+                    "full rack.hijack is not supported on HTTP/2 connections",
+                ));
             }
+            inner.in_flight_meta.swap_remove(idx).1.req_id
         };
-        if !existed {
-            return Ok(ruby.qnil().as_value());
-        }
 
-        let (shard_id, gen, conn_id) = unpack_req_id(req_id);
+        let (shard_id, gen, conn_id) = unpack_req_id(wire_req_id);
         let Some(shard) = rb_self.server.io_shards.get(shard_id) else {
             return Ok(ruby.qnil().as_value());
         };
@@ -662,6 +811,101 @@ impl NativeWorker {
         rb_self.do_respond(ruby, req_id, status, headers, body)?;
         rb_self.do_take_one_us(ruby, timeout_us, out_slot)
     }
+}
+
+fn collect_h2_headers(headers: RHash, meta: &RequestMeta) -> Result<Vec<(String, String)>, Error> {
+    let mut out: Vec<(String, String)> = Vec::with_capacity(12);
+    current_http_date(|date_str| {
+        out.push(("date".to_string(), date_str.to_string()));
+    });
+
+    let mut saw_acao = false;
+    let mut saw_acac = false;
+    let mut saw_aceh = false;
+    let mut existing_vary: Option<String> = None;
+    let has_cors = meta.pending_cors.is_some();
+
+    headers.foreach(|key: RString, val: Value| -> Result<ForEach, Error> {
+        if val.is_nil() {
+            return Ok(ForEach::Continue);
+        }
+        let kbytes = unsafe { key.as_slice() };
+        let klower = std::str::from_utf8(kbytes)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if klower.is_empty() || is_hop_by_hop_lower(klower.as_bytes()) {
+            return Ok(ForEach::Continue);
+        }
+        if klower == "access-control-allow-origin" {
+            saw_acao = true;
+        } else if klower == "access-control-allow-credentials" {
+            saw_acac = true;
+        } else if klower == "access-control-expose-headers" {
+            saw_aceh = true;
+        } else if klower == "vary" && has_cors {
+            if let Some(vs) = RString::from_value(val) {
+                let s = unsafe { std::str::from_utf8(vs.as_slice()) }
+                    .unwrap_or("")
+                    .to_string();
+                existing_vary = Some(s);
+                return Ok(ForEach::Continue);
+            }
+        }
+
+        if let Some(vs) = RString::from_value(val) {
+            let vbytes = unsafe { vs.as_slice() };
+            let vstr = std::str::from_utf8(vbytes).unwrap_or("");
+            if !vstr.contains('\n') {
+                out.push((klower, vstr.to_string()));
+            } else {
+                for line in vstr.split('\n') {
+                    out.push((klower.clone(), line.to_string()));
+                }
+            }
+        } else if let Some(arr) = RArray::from_value(val) {
+            for elem in unsafe { arr.as_slice() } {
+                if let Some(vs) = RString::from_value(*elem) {
+                    let vstr = unsafe { std::str::from_utf8(vs.as_slice()) }.unwrap_or("");
+                    out.push((klower.clone(), vstr.to_string()));
+                }
+            }
+        } else {
+            let vs = val.to_r_string()?;
+            let vstr = unsafe { std::str::from_utf8(vs.as_slice()) }.unwrap_or("");
+            out.push((klower, vstr.to_string()));
+        }
+        Ok(ForEach::Continue)
+    })?;
+
+    if let Some(ref cors) = meta.pending_cors {
+        if let Some(ref acao) = cors.allow_origin {
+            if !saw_acao {
+                out.push(("access-control-allow-origin".to_string(), acao.clone()));
+            }
+            if cors.credentials && !saw_acac {
+                out.push((
+                    "access-control-allow-credentials".to_string(),
+                    "true".to_string(),
+                ));
+            }
+            if let Some(ref expose) = cors.expose_header {
+                if !saw_aceh {
+                    out.push(("access-control-expose-headers".to_string(), expose.clone()));
+                }
+            }
+        }
+        if let Some(existing) = existing_vary {
+            let mut merged = Vec::with_capacity(existing.len() + cors.vary.len() + 2);
+            write_merged_vary(&existing, &cors.vary, &mut merged);
+            if let Ok(s) = String::from_utf8(merged) {
+                out.push(("vary".to_string(), s));
+            }
+        } else {
+            out.push(("vary".to_string(), cors.vary.clone()));
+        }
+    }
+
+    Ok(out)
 }
 
 #[inline]
@@ -876,7 +1120,9 @@ fn build_rack_env(ruby: &Ruby, req: &ParsedRequest, is_tls: bool) -> Result<RHas
     )?;
     env.aset(
         ruby.get_inner(es.k_server_protocol),
-        if req.http11 {
+        if req.h2_stream_id != 0 {
+            ruby.get_inner(es.v_http2)
+        } else if req.http11 {
             ruby.get_inner(es.v_http11)
         } else {
             ruby.get_inner(es.v_http10)

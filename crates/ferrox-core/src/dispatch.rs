@@ -113,6 +113,7 @@ impl ParsedHeaders {
 
 pub struct ParsedRequest {
     pub req_id: u64,
+    pub h2_stream_id: u32,
     pub raw_buf: Vec<u8>,
     pub method: MethodKind,
     pub path_info: Span,
@@ -126,6 +127,11 @@ pub struct ParsedRequest {
     pub pending_cors: Option<PendingCors>,
 }
 
+pub struct H2Head {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+}
+
 pub struct ReadyResponse {
     pub conn_id: usize,
     pub gen: u16,
@@ -135,6 +141,8 @@ pub struct ReadyResponse {
     pub stream_closed: Option<Arc<AtomicBool>>,
     pub buf: Vec<u8>,
     pub file: Option<(std::fs::File, u64)>,
+    pub h2_stream_id: u32,
+    pub h2_head: Option<H2Head>,
 }
 
 impl ReadyResponse {
@@ -149,6 +157,8 @@ impl ReadyResponse {
             stream_closed: None,
             buf,
             file: None,
+            h2_stream_id: 0,
+            h2_head: None,
         }
     }
 
@@ -170,6 +180,8 @@ impl ReadyResponse {
             stream_closed: None,
             buf,
             file: Some((file, len)),
+            h2_stream_id: 0,
+            h2_head: None,
         }
     }
 }

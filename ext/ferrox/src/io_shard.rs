@@ -2,6 +2,9 @@ use crate::server::ServerState;
 use crate::transport::ConnStream;
 use ferrox_core::date::current_http_date;
 use ferrox_core::dispatch::{pack_req_id, ParsedRequest, ReadyResponse};
+use ferrox_core::h2::{
+    h2_request_to_parsed, H2Conn, H2Event, CLIENT_PREFACE, ERR_INTERNAL_ERROR, ERR_NO_ERROR,
+};
 use ferrox_core::http::{
     parse_http_frame, write_error_response, FrameParseResult, ParseError, MAX_REQUEST_BYTES,
 };
@@ -96,6 +99,7 @@ enum ConnState {
     InFlight,
     Writing,
     Streaming,
+    H2,
 }
 
 struct PendingFile {
@@ -120,6 +124,7 @@ struct Conn {
     pending_read: bool,
     stream_done: bool,
     stream_closed: Option<Arc<AtomicBool>>,
+    h2: Option<Box<H2Conn>>,
 }
 
 impl Conn {
@@ -140,6 +145,7 @@ impl Conn {
             pending_read: false,
             stream_done: false,
             stream_closed: None,
+            h2: None,
         }
     }
 }
@@ -392,11 +398,23 @@ impl ShardRunner {
         }
         self.ready_queue.clear();
         for conn_id in 0..self.conns.len() {
-            let is_reading = matches!(
-                self.conns[conn_id].as_ref().map(|c| c.state),
-                Some(ConnState::Reading)
-            );
-            if is_reading {
+            let close_h2 = match self.conns[conn_id].as_mut() {
+                Some(c) if c.state == ConnState::Reading => true,
+                Some(c) if c.state == ConnState::H2 => {
+                    if let Some(ref mut h2) = c.h2 {
+                        if h2.in_flight_count() == 0 {
+                            h2.send_goaway(ERR_NO_ERROR);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                }
+                _ => false,
+            };
+            if close_h2 {
                 self.close_conn(conn_id);
             }
         }
@@ -478,6 +496,57 @@ impl ShardRunner {
                     .map(|c| c.state);
 
                 match state_opt {
+                    Some(ConnState::H2) if resp.h2_stream_id != 0 => {
+                        let sid = resp.h2_stream_id;
+                        let resp_buf = resp.buf;
+                        let is_abort = resp.abort;
+                        let is_final = resp.is_final;
+                        let h2_head = resp.h2_head;
+                        let stream_closed = resp.stream_closed;
+                        let finished_in_flight =
+                            if let Some(conn) = self.conns[resp.conn_id].as_mut() {
+                                conn.state_since = Instant::now();
+                                if let Some(ref mut h2) = conn.h2 {
+                                    if is_abort {
+                                        h2.send_rst_stream(sid, ERR_INTERNAL_ERROR);
+                                        h2.mark_stream_done(sid)
+                                    } else if let Some(head) = h2_head {
+                                        h2.send_response(
+                                            sid,
+                                            head.status,
+                                            &head.headers,
+                                            &resp_buf,
+                                            is_final,
+                                            stream_closed,
+                                        );
+                                        if is_final {
+                                            h2.mark_stream_done(sid)
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        h2.send_data(sid, &resp_buf, is_final);
+                                        if is_final {
+                                            h2.mark_stream_done(sid)
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                        if finished_in_flight {
+                            self.server
+                                .stats
+                                .in_flight_requests
+                                .fetch_sub(1, Ordering::Relaxed);
+                        }
+                        self.put_buf(resp_buf);
+                        self.flush_h2_conn(resp.conn_id);
+                    }
                     Some(ConnState::InFlight) if resp.abort => {
                         self.put_buf(resp.buf);
                         self.close_conn(resp.conn_id);
@@ -593,12 +662,13 @@ impl ShardRunner {
             if (event.is_writable() || event.is_write_closed())
                 && (conn.state == ConnState::Writing
                     || conn.state == ConnState::Streaming
+                    || conn.state == ConnState::H2
                     || conn.stream.wants_write())
             {
                 self.to_write.push(conn_id);
             }
             if event.is_readable() || event.is_read_closed() {
-                if conn.state == ConnState::Reading {
+                if conn.state == ConnState::Reading || conn.state == ConnState::H2 {
                     self.to_read.push(conn_id);
                 } else {
                     // Preserve edge-triggered (EPOLLET) readability while InFlight or Writing.
@@ -633,6 +703,16 @@ impl ShardRunner {
     fn close_conn(&mut self, conn_id: usize) {
         if let Some(slot) = self.conns.get_mut(conn_id) {
             if let Some(mut conn) = slot.take() {
+                if let Some(mut h2) = conn.h2.take() {
+                    let h2_in_flight = h2.in_flight_count();
+                    h2.signal_all_closed();
+                    if h2_in_flight > 0 {
+                        self.server
+                            .stats
+                            .in_flight_requests
+                            .fetch_sub(h2_in_flight, Ordering::Relaxed);
+                    }
+                }
                 if conn.state == ConnState::InFlight || conn.state == ConnState::Streaming {
                     self.server
                         .stats
@@ -697,6 +777,12 @@ impl ShardRunner {
                             .stats
                             .requests_timed_out
                             .fetch_add(1, Ordering::Relaxed);
+                        self.to_close.push(conn_id);
+                    }
+                }
+                ConnState::H2 => {
+                    let idle = conn.h2.as_ref().is_some_and(|h| h.in_flight_count() == 0);
+                    if idle && keepalive_ms > 0 && elapsed_ms >= keepalive_ms {
                         self.to_close.push(conn_id);
                     }
                 }
@@ -820,6 +906,10 @@ impl ShardRunner {
             self.flush_streaming_conn(conn_id);
             return;
         }
+        if state == ConnState::H2 {
+            self.flush_h2_conn(conn_id);
+            return;
+        }
         let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) else {
             return;
         };
@@ -921,12 +1011,18 @@ impl ShardRunner {
     }
 
     fn handle_readable(&mut self, conn_id: usize) {
-        let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) else {
-            return;
+        let state = match self.conns.get(conn_id).and_then(|c| c.as_ref()) {
+            Some(c) => c.state,
+            None => return,
         };
-        if conn.state != ConnState::Reading {
+        if state == ConnState::H2 {
+            self.handle_h2_readable(conn_id);
             return;
         }
+        if state != ConnState::Reading {
+            return;
+        }
+        let conn = self.conns[conn_id].as_mut().unwrap();
         conn.pending_read = false;
         let was_idle_keepalive = conn.served_requests > 0 && conn.read_pos >= conn.read_buf.len();
 
@@ -957,6 +1053,17 @@ impl ShardRunner {
         if was_idle_keepalive && read_any {
             conn.state_since = Instant::now();
         }
+        if conn.served_requests == 0 && conn.h2.is_none() && conn.stream.negotiated_h2() {
+            if conn.read_pos > 0 {
+                conn.read_buf.drain(..conn.read_pos);
+                conn.read_pos = 0;
+            }
+            conn.state = ConnState::H2;
+            conn.state_since = Instant::now();
+            conn.h2 = Some(Box::new(H2Conn::new()));
+            self.feed_and_flush_h2(conn_id, eof);
+            return;
+        }
 
         loop {
             let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) else {
@@ -978,6 +1085,26 @@ impl ShardRunner {
             }
 
             let slice = &conn.read_buf[conn.read_pos..];
+            if conn.served_requests == 0 && conn.h2.is_none() {
+                if slice.starts_with(CLIENT_PREFACE) {
+                    if conn.read_pos > 0 {
+                        conn.read_buf.drain(..conn.read_pos);
+                        conn.read_pos = 0;
+                    }
+                    conn.state = ConnState::H2;
+                    conn.state_since = Instant::now();
+                    conn.h2 = Some(Box::new(H2Conn::new()));
+                    self.feed_and_flush_h2(conn_id, eof);
+                    return;
+                }
+                if !eof && slice.len() < CLIENT_PREFACE.len() && CLIENT_PREFACE.starts_with(slice) {
+                    if conn.read_pos > 0 {
+                        conn.read_buf.drain(..conn.read_pos);
+                        conn.read_pos = 0;
+                    }
+                    return;
+                }
+            }
             let mut frame = match parse_http_frame(slice, MAX_REQUEST_BYTES) {
                 FrameParseResult::Complete(f) => f,
                 FrameParseResult::Partial => {
@@ -1108,6 +1235,7 @@ impl ShardRunner {
 
             let parsed_req = ParsedRequest {
                 req_id: pack_req_id(self.shard_id, conn.gen, conn_id),
+                h2_stream_id: 0,
                 raw_buf,
                 method: frame.method,
                 path_info: frame.path_info,
@@ -1147,6 +1275,220 @@ impl ShardRunner {
                 }
             }
             return;
+        }
+    }
+
+    fn handle_h2_readable(&mut self, conn_id: usize) {
+        let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) else {
+            return;
+        };
+        if conn.state != ConnState::H2 {
+            return;
+        }
+        conn.pending_read = false;
+        let mut eof = false;
+        loop {
+            match conn.stream.read_plain(self.scratch_read_buf.as_mut()) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    if conn.read_buf.len() + n > MAX_REQUEST_BYTES * 2 {
+                        if let Some(ref mut h2) = conn.h2 {
+                            h2.send_goaway(ERR_INTERNAL_ERROR);
+                        }
+                        self.flush_h2_conn(conn_id);
+                        return;
+                    }
+                    conn.read_buf.extend_from_slice(&self.scratch_read_buf[..n]);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.close_conn(conn_id);
+                    return;
+                }
+            }
+        }
+        self.feed_and_flush_h2(conn_id, eof);
+    }
+
+    fn feed_and_flush_h2(&mut self, conn_id: usize, eof: bool) {
+        let mut events = Vec::new();
+        let (feed_res, conn_gen) = {
+            let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) else {
+                return;
+            };
+            let Some(ref mut h2) = conn.h2 else {
+                return;
+            };
+            conn.state_since = Instant::now();
+            (h2.feed(&mut conn.read_buf, &mut events), conn.gen)
+        };
+
+        if let Err(code) = feed_res {
+            if let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) {
+                if let Some(ref mut h2) = conn.h2 {
+                    h2.send_goaway(code);
+                }
+            }
+            self.flush_h2_conn(conn_id);
+            return;
+        }
+
+        let mut accepted_any = false;
+        for ev in events {
+            match ev {
+                H2Event::Request(h2_req) => {
+                    let sid = h2_req.stream_id;
+                    let req_id = pack_req_id(self.shard_id, conn_gen, conn_id);
+                    let raw_buf = self.take_buf();
+                    let parsed = h2_request_to_parsed(h2_req, req_id, &self.server.cors, raw_buf);
+                    match self.server.dispatcher.try_dispatch(parsed) {
+                        Ok(()) => {
+                            accepted_any = true;
+                            if let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut())
+                            {
+                                if let Some(ref mut h2) = conn.h2 {
+                                    h2.mark_stream_in_flight(sid);
+                                }
+                            }
+                            self.server
+                                .stats
+                                .requests_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.server
+                                .stats
+                                .in_flight_requests
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(rejected) => {
+                            self.put_buf(rejected.raw_buf);
+                            self.server
+                                .stats
+                                .requests_rejected
+                                .fetch_add(1, Ordering::Relaxed);
+                            if let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut())
+                            {
+                                if let Some(ref mut h2) = conn.h2 {
+                                    h2.send_response(sid, 503, &[], b"", true, None);
+                                }
+                            }
+                        }
+                    }
+                }
+                H2Event::StreamReset(_) => {
+                    self.server
+                        .stats
+                        .in_flight_requests
+                        .fetch_sub(1, Ordering::Relaxed);
+                }
+                H2Event::GoAway => {}
+            }
+        }
+
+        if let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) {
+            if accepted_any {
+                conn.served_requests += 1;
+            }
+            if eof {
+                let no_pending = conn
+                    .h2
+                    .as_ref()
+                    .is_some_and(|h| h.in_flight_count() == 0 && !h.has_outbound())
+                    && conn.write_buf.is_none()
+                    && conn.write_queue.is_empty();
+                if no_pending {
+                    self.close_conn(conn_id);
+                    return;
+                }
+            }
+        }
+        self.flush_h2_conn(conn_id);
+    }
+
+    fn flush_h2_conn(&mut self, conn_id: usize) {
+        loop {
+            let need_buf = self
+                .conns
+                .get(conn_id)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.h2.as_ref())
+                .is_some_and(|h| h.has_outbound());
+            if need_buf {
+                let mut buf = self.take_buf();
+                buf.clear();
+                let conn = self.conns[conn_id].as_mut().unwrap();
+                if let Some(ref mut h2) = conn.h2 {
+                    h2.take_outbound_into(&mut buf);
+                }
+                if buf.is_empty() {
+                    self.put_buf(buf);
+                } else if conn.write_buf.is_none() {
+                    conn.write_buf = Some(buf);
+                    conn.write_pos = 0;
+                } else {
+                    conn.write_queue.push_back(buf);
+                }
+            }
+
+            let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) else {
+                return;
+            };
+            if conn.state != ConnState::H2 {
+                return;
+            }
+            match flush_conn_write(conn) {
+                Ok(true) => {
+                    let recycled = conn.write_buf.take();
+                    conn.write_pos = 0;
+                    let next = conn.write_queue.pop_front();
+                    if let Some(nb) = next {
+                        conn.write_buf = Some(nb);
+                        if let Some(wb) = recycled {
+                            self.put_buf(wb);
+                        }
+                        continue;
+                    }
+                    if let Some(wb) = recycled {
+                        self.put_buf(wb);
+                    }
+                    let conn = self.conns[conn_id].as_mut().unwrap();
+                    if conn.h2.as_ref().is_some_and(|h| h.has_outbound()) {
+                        continue;
+                    }
+                    let should_close = conn
+                        .h2
+                        .as_ref()
+                        .is_some_and(|h| h.is_closed() && h.in_flight_count() == 0);
+                    if should_close
+                        || self.server.shutdown.load(Ordering::Relaxed)
+                            && conn.h2.as_ref().is_some_and(|h| h.in_flight_count() == 0)
+                    {
+                        self.close_conn(conn_id);
+                        return;
+                    }
+                    let _ = self.poll.registry().reregister(
+                        &mut conn.stream,
+                        Token(conn_id),
+                        Interest::READABLE,
+                    );
+                    return;
+                }
+                Ok(false) => {
+                    let _ = self.poll.registry().reregister(
+                        &mut conn.stream,
+                        Token(conn_id),
+                        Interest::READABLE | Interest::WRITABLE,
+                    );
+                    return;
+                }
+                Err(()) => {
+                    self.close_conn(conn_id);
+                    return;
+                }
+            }
         }
     }
 }

@@ -449,7 +449,7 @@ module Ferrox
 
     def self.dispatch_request(worker, cid, env, app, allow_full_hijack = true)
       hijack = nil
-      if allow_full_hijack
+      if allow_full_hijack && env["SERVER_PROTOCOL"] != "HTTP/2"
         hijack = Hijack.new(worker, cid, env)
         env[RACK_HIJACK] = hijack
       end
@@ -500,7 +500,7 @@ module Ferrox
             env = out_slot[1]
             out_slot[1] = nil
             hijack = nil
-            if allow_full_hijack
+            if allow_full_hijack && env["SERVER_PROTOCOL"] != "HTTP/2"
               hijack = Hijack.new(worker, cid, env)
               env[RACK_HIJACK] = hijack
             end

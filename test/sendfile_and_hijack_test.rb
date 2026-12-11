@@ -529,6 +529,18 @@ class SendfileAndHijackTest < Minitest::Test
     [fin, opcode, masked, payload]
   end
 
+  def wait_for_file_content(path, expected, timeout: 1.0)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+    loop do
+      content = File.exist?(path) ? File.read(path) : nil
+      return if content == expected
+      break if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+
+      sleep 0.005
+    end
+    assert_equal expected, (File.exist?(path) ? File.read(path) : nil)
+  end
+
   def wait_for_zero_in_flight(server, timeout: 2.0)
     deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
     loop do
@@ -691,13 +703,13 @@ class SendfileAndHijackTest < Minitest::Test
           assert_equal "200", res_normal.code, "unexpected response in #{mode}: #{res_normal.body}"
           assert_equal normal_payload.bytesize.to_s, res_normal["content-length"]
           assert_equal normal_sha256, Digest::SHA256.hexdigest(res_normal.body)
-          assert_equal "close\n", File.read(marker_path)
+          wait_for_file_content(marker_path, "close\n")
 
           res_empty = conn.get("/empty")
           assert_equal "200", res_empty.code, "unexpected response in #{mode}: #{res_empty.body}"
           assert_equal "0", res_empty["content-length"]
           assert_equal "", res_empty.body
-          assert_equal "close\n", File.read("#{marker_path}.empty")
+          wait_for_file_content("#{marker_path}.empty", "close\n")
 
           res_ping = conn.get("/ping")
           assert_equal "200", res_ping.code

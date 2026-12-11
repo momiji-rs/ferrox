@@ -167,6 +167,16 @@ impl ConnStream {
     }
 
     #[inline]
+    pub fn negotiated_h2(&self) -> bool {
+        match self {
+            ConnStream::Plain(_) => false,
+            ConnStream::Tls { tls, .. } => {
+                !tls.is_handshaking() && tls.alpn_protocol() == Some(b"h2")
+            }
+        }
+    }
+
+    #[inline]
     fn flush_tls_pair(io: &mut RawStream, tls: &mut ServerConnection) -> io::Result<bool> {
         while tls.wants_write() {
             match tls.write_tls(io) {
@@ -443,12 +453,13 @@ pub fn load_tls_config(cert_path: &str, key_path: &str) -> Result<Arc<ServerConf
         .map_err(|e| format!("Failed to parse tls_key {key_path}: {e}"))?
         .ok_or_else(|| format!("No private key found in tls_key {key_path}"))?;
 
-    let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+    let mut config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS protocol config failed: {e}"))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| format!("TLS certificate/key mismatch: {e}"))?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
     Ok(Arc::new(config))
 }

@@ -12,6 +12,7 @@ use std::time::Duration;
 fn dummy_req_with_buf(req_id: u64, raw_buf: Vec<u8>) -> ParsedRequest {
     ParsedRequest {
         req_id,
+        h2_stream_id: 0,
         raw_buf,
         method: MethodKind::Get,
         path_info: Span::empty(),

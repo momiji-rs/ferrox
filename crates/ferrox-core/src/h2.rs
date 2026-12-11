@@ -1,0 +1,947 @@
+use crate::cors::CorsEngine;
+use crate::dispatch::{
+    HeaderKeyKind, MethodKind, ParsedHeaders, ParsedRequest, Span, INLINE_HEADERS,
+};
+use crate::http::{classify_header, MAX_REQUEST_BYTES};
+use fluke_hpack::{Decoder, Encoder};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+pub const CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+pub const FRAME_DATA: u8 = 0x0;
+pub const FRAME_HEADERS: u8 = 0x1;
+pub const FRAME_PRIORITY: u8 = 0x2;
+pub const FRAME_RST_STREAM: u8 = 0x3;
+pub const FRAME_SETTINGS: u8 = 0x4;
+pub const FRAME_PUSH_PROMISE: u8 = 0x5;
+pub const FRAME_PING: u8 = 0x6;
+pub const FRAME_GOAWAY: u8 = 0x7;
+pub const FRAME_WINDOW_UPDATE: u8 = 0x8;
+pub const FRAME_CONTINUATION: u8 = 0x9;
+
+pub const FLAG_END_STREAM: u8 = 0x1;
+pub const FLAG_ACK: u8 = 0x1;
+pub const FLAG_END_HEADERS: u8 = 0x4;
+pub const FLAG_PADDED: u8 = 0x8;
+pub const FLAG_PRIORITY: u8 = 0x20;
+
+pub const ERR_NO_ERROR: u32 = 0x0;
+pub const ERR_PROTOCOL_ERROR: u32 = 0x1;
+pub const ERR_INTERNAL_ERROR: u32 = 0x2;
+pub const ERR_FLOW_CONTROL_ERROR: u32 = 0x3;
+pub const ERR_FRAME_SIZE_ERROR: u32 = 0x6;
+pub const ERR_COMPRESSION_ERROR: u32 = 0x9;
+
+const DEFAULT_INITIAL_WINDOW: i64 = 65_535;
+const LOCAL_INITIAL_WINDOW: u32 = 262_144;
+const LOCAL_MAX_FRAME_SIZE: usize = 16_384;
+const MAX_CONCURRENT_STREAMS: u32 = 128;
+const WINDOW_REPLENISH_THRESHOLD: u32 = 32_768;
+
+#[derive(Debug, Clone)]
+pub struct H2Request {
+    pub stream_id: u32,
+    pub method: String,
+    pub path: String,
+    pub authority: String,
+    pub scheme: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub enum H2Event {
+    Request(H2Request),
+    StreamReset(u32),
+    GoAway,
+}
+
+struct ContinuingHeaders {
+    stream_id: u32,
+    end_stream: bool,
+    block: Vec<u8>,
+}
+
+struct H2Stream {
+    recv_end_stream: bool,
+    in_flight: bool,
+    pending_req: Option<H2Request>,
+    recv_body: Vec<u8>,
+    recv_consumed: u32,
+    send_window: i64,
+    pending_send: VecDeque<u8>,
+    send_end_stream: bool,
+    end_stream_sent: bool,
+    stream_closed: Option<Arc<AtomicBool>>,
+}
+
+pub struct H2Conn {
+    preface_received: bool,
+    decoder: Decoder<'static>,
+    encoder: Encoder<'static>,
+    peer_max_frame_size: usize,
+    peer_initial_window: u32,
+    conn_send_window: i64,
+    conn_recv_consumed: u32,
+    last_client_stream_id: u32,
+    continuing: Option<ContinuingHeaders>,
+    streams: BTreeMap<u32, H2Stream>,
+    outbound: Vec<u8>,
+    closed: bool,
+    goaway_sent: bool,
+}
+
+impl Default for H2Conn {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl H2Conn {
+    pub fn new() -> Self {
+        let mut conn = Self {
+            preface_received: false,
+            decoder: Decoder::new(),
+            encoder: Encoder::new(),
+            peer_max_frame_size: LOCAL_MAX_FRAME_SIZE,
+            peer_initial_window: DEFAULT_INITIAL_WINDOW as u32,
+            conn_send_window: DEFAULT_INITIAL_WINDOW,
+            conn_recv_consumed: 0,
+            last_client_stream_id: 0,
+            continuing: None,
+            streams: BTreeMap::new(),
+            outbound: Vec::with_capacity(256),
+            closed: false,
+            goaway_sent: false,
+        };
+        // Initial server SETTINGS: MAX_CONCURRENT_STREAMS=128, INITIAL_WINDOW_SIZE=262144, MAX_FRAME_SIZE=16384
+        let mut settings = [0u8; 18];
+        settings[0..2].copy_from_slice(&3u16.to_be_bytes());
+        settings[2..6].copy_from_slice(&MAX_CONCURRENT_STREAMS.to_be_bytes());
+        settings[6..8].copy_from_slice(&4u16.to_be_bytes());
+        settings[8..12].copy_from_slice(&LOCAL_INITIAL_WINDOW.to_be_bytes());
+        settings[12..14].copy_from_slice(&5u16.to_be_bytes());
+        settings[14..18].copy_from_slice(&(LOCAL_MAX_FRAME_SIZE as u32).to_be_bytes());
+        conn.push_frame(FRAME_SETTINGS, 0, 0, &settings);
+
+        let conn_window_delta = LOCAL_INITIAL_WINDOW - DEFAULT_INITIAL_WINDOW as u32;
+        if conn_window_delta > 0 {
+            conn.push_frame(FRAME_WINDOW_UPDATE, 0, 0, &conn_window_delta.to_be_bytes());
+        }
+        conn
+    }
+
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    #[inline]
+    pub fn has_outbound(&self) -> bool {
+        !self.outbound.is_empty()
+    }
+
+    #[inline]
+    pub fn take_outbound_into(&mut self, dst: &mut Vec<u8>) -> bool {
+        if self.outbound.is_empty() {
+            return false;
+        }
+        dst.extend_from_slice(&self.outbound);
+        self.outbound.clear();
+        true
+    }
+
+    #[inline]
+    pub fn mark_stream_in_flight(&mut self, stream_id: u32) {
+        if let Some(st) = self.streams.get_mut(&stream_id) {
+            st.in_flight = true;
+        }
+    }
+
+    #[inline]
+    pub fn mark_stream_done(&mut self, stream_id: u32) -> bool {
+        let was_in_flight = if let Some(st) = self.streams.get_mut(&stream_id) {
+            let prev = st.in_flight;
+            st.in_flight = false;
+            prev
+        } else {
+            false
+        };
+        self.gc_streams();
+        was_in_flight
+    }
+
+    #[inline]
+    pub fn in_flight_count(&self) -> usize {
+        self.streams.values().filter(|s| s.in_flight).count()
+    }
+
+    pub fn signal_all_closed(&mut self) {
+        for st in self.streams.values_mut() {
+            if let Some(flag) = st.stream_closed.take() {
+                flag.store(true, Ordering::Release);
+            }
+            st.in_flight = false;
+        }
+    }
+
+    #[inline]
+    fn push_frame(&mut self, ftype: u8, flags: u8, stream_id: u32, payload: &[u8]) {
+        let len = payload.len();
+        let header = [
+            ((len >> 16) & 0xff) as u8,
+            ((len >> 8) & 0xff) as u8,
+            (len & 0xff) as u8,
+            ftype,
+            flags,
+            ((stream_id >> 24) & 0x7f) as u8,
+            ((stream_id >> 16) & 0xff) as u8,
+            ((stream_id >> 8) & 0xff) as u8,
+            (stream_id & 0xff) as u8,
+        ];
+        self.outbound.extend_from_slice(&header);
+        if !payload.is_empty() {
+            self.outbound.extend_from_slice(payload);
+        }
+    }
+
+    pub fn send_goaway(&mut self, error_code: u32) {
+        if self.goaway_sent {
+            self.closed = true;
+            return;
+        }
+        self.goaway_sent = true;
+        self.closed = true;
+        let mut payload = [0u8; 8];
+        payload[0..4].copy_from_slice(&(self.last_client_stream_id & 0x7fff_ffff).to_be_bytes());
+        payload[4..8].copy_from_slice(&error_code.to_be_bytes());
+        self.push_frame(FRAME_GOAWAY, 0, 0, &payload);
+    }
+
+    pub fn send_rst_stream(&mut self, stream_id: u32, error_code: u32) {
+        if let Some(st) = self.streams.get_mut(&stream_id) {
+            if let Some(flag) = st.stream_closed.take() {
+                flag.store(true, Ordering::Release);
+            }
+            st.pending_send.clear();
+            st.send_end_stream = true;
+            st.end_stream_sent = true;
+            st.recv_end_stream = true;
+        }
+        self.push_frame(FRAME_RST_STREAM, 0, stream_id, &error_code.to_be_bytes());
+        self.gc_streams();
+    }
+
+    pub fn send_response(
+        &mut self,
+        stream_id: u32,
+        status: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+        end_stream: bool,
+        stream_closed: Option<Arc<AtomicBool>>,
+    ) {
+        let Some(st) = self.streams.get_mut(&stream_id) else {
+            return;
+        };
+        st.stream_closed = stream_closed;
+
+        let mut status_buf = itoa::Buffer::new();
+        let status_str = status_buf.format(status);
+        let mut encoded = Vec::with_capacity(256);
+        let mut hdr_refs: Vec<(&[u8], &[u8])> = Vec::with_capacity(headers.len() + 1);
+        hdr_refs.push((b":status", status_str.as_bytes()));
+        for (k, v) in headers {
+            if is_hop_by_hop_lower(k.as_bytes()) {
+                continue;
+            }
+            hdr_refs.push((k.as_bytes(), v.as_bytes()));
+        }
+        let _ = self.encoder.encode_into(hdr_refs, &mut encoded);
+
+        let immediate_end = end_stream && body.is_empty();
+        let max_chunk = self.peer_max_frame_size.max(LOCAL_MAX_FRAME_SIZE);
+        if encoded.len() <= max_chunk {
+            let mut flags = FLAG_END_HEADERS;
+            if immediate_end {
+                flags |= FLAG_END_STREAM;
+            }
+            self.push_frame(FRAME_HEADERS, flags, stream_id, &encoded);
+        } else {
+            let mut off = 0usize;
+            while off < encoded.len() {
+                let end = (off + max_chunk).min(encoded.len());
+                let is_first = off == 0;
+                let is_last = end == encoded.len();
+                let mut flags = if is_last { FLAG_END_HEADERS } else { 0 };
+                if is_first && immediate_end {
+                    flags |= FLAG_END_STREAM;
+                }
+                let ftype = if is_first {
+                    FRAME_HEADERS
+                } else {
+                    FRAME_CONTINUATION
+                };
+                self.push_frame(ftype, flags, stream_id, &encoded[off..end]);
+                off = end;
+            }
+        }
+
+        if let Some(st) = self.streams.get_mut(&stream_id) {
+            if immediate_end {
+                st.send_end_stream = true;
+                st.end_stream_sent = true;
+            } else {
+                if !body.is_empty() {
+                    st.pending_send.extend(body);
+                }
+                if end_stream {
+                    st.send_end_stream = true;
+                }
+            }
+        }
+        self.flush_all_pending_data();
+        self.gc_streams();
+    }
+
+    pub fn send_data(&mut self, stream_id: u32, data: &[u8], end_stream: bool) {
+        if let Some(st) = self.streams.get_mut(&stream_id) {
+            if !data.is_empty() {
+                st.pending_send.extend(data);
+            }
+            if end_stream {
+                st.send_end_stream = true;
+            }
+        } else {
+            return;
+        }
+        self.flush_all_pending_data();
+        self.gc_streams();
+    }
+
+    fn flush_all_pending_data(&mut self) {
+        let max_frame = self.peer_max_frame_size.max(LOCAL_MAX_FRAME_SIZE) as i64;
+        let ids: Vec<u32> = self.streams.keys().copied().collect();
+        for sid in ids {
+            let Some(st) = self.streams.get_mut(&sid) else {
+                continue;
+            };
+            while !st.pending_send.is_empty() {
+                let avail = self.conn_send_window.min(st.send_window).min(max_frame);
+                if avail <= 0 {
+                    break;
+                }
+                let take = (avail as usize).min(st.pending_send.len());
+                let mut chunk = Vec::with_capacity(take);
+                for _ in 0..take {
+                    chunk.push(st.pending_send.pop_front().unwrap());
+                }
+                self.conn_send_window -= take as i64;
+                st.send_window -= take as i64;
+                let finish_here = st.send_end_stream && st.pending_send.is_empty();
+                let flags = if finish_here { FLAG_END_STREAM } else { 0 };
+                let header = [
+                    ((take >> 16) & 0xff) as u8,
+                    ((take >> 8) & 0xff) as u8,
+                    (take & 0xff) as u8,
+                    FRAME_DATA,
+                    flags,
+                    ((sid >> 24) & 0x7f) as u8,
+                    ((sid >> 16) & 0xff) as u8,
+                    ((sid >> 8) & 0xff) as u8,
+                    (sid & 0xff) as u8,
+                ];
+                self.outbound.extend_from_slice(&header);
+                self.outbound.extend_from_slice(&chunk);
+                if finish_here {
+                    st.end_stream_sent = true;
+                }
+            }
+            if st.send_end_stream && st.pending_send.is_empty() && !st.end_stream_sent {
+                let header = [
+                    0,
+                    0,
+                    0,
+                    FRAME_DATA,
+                    FLAG_END_STREAM,
+                    ((sid >> 24) & 0x7f) as u8,
+                    ((sid >> 16) & 0xff) as u8,
+                    ((sid >> 8) & 0xff) as u8,
+                    (sid & 0xff) as u8,
+                ];
+                self.outbound.extend_from_slice(&header);
+                st.end_stream_sent = true;
+            }
+        }
+        self.gc_streams();
+    }
+
+    #[inline]
+    fn gc_streams(&mut self) {
+        self.streams
+            .retain(|_, st| st.in_flight || !st.recv_end_stream || !st.end_stream_sent);
+    }
+
+    pub fn feed(&mut self, buf: &mut Vec<u8>, events: &mut Vec<H2Event>) -> Result<(), u32> {
+        let mut pos = 0usize;
+        if !self.preface_received {
+            if buf.len() < CLIENT_PREFACE.len() {
+                if !CLIENT_PREFACE.starts_with(buf) {
+                    return Err(ERR_PROTOCOL_ERROR);
+                }
+                return Ok(());
+            }
+            if &buf[..CLIENT_PREFACE.len()] != CLIENT_PREFACE {
+                return Err(ERR_PROTOCOL_ERROR);
+            }
+            self.preface_received = true;
+            pos = CLIENT_PREFACE.len();
+        }
+
+        let res = self.feed_frames(buf, &mut pos, events);
+        if pos > 0 {
+            buf.drain(..pos);
+        }
+        res
+    }
+
+    fn feed_frames(
+        &mut self,
+        buf: &[u8],
+        pos: &mut usize,
+        events: &mut Vec<H2Event>,
+    ) -> Result<(), u32> {
+        while buf.len() - *pos >= 9 {
+            let fh = &buf[*pos..*pos + 9];
+            let len = ((fh[0] as usize) << 16) | ((fh[1] as usize) << 8) | (fh[2] as usize);
+            if len > LOCAL_MAX_FRAME_SIZE {
+                return Err(ERR_FRAME_SIZE_ERROR);
+            }
+            if buf.len() - *pos < 9 + len {
+                break;
+            }
+            let ftype = fh[3];
+            let flags = fh[4];
+            let stream_id = u32::from_be_bytes([fh[5], fh[6], fh[7], fh[8]]) & 0x7fff_ffff;
+            let payload = &buf[*pos + 9..*pos + 9 + len];
+            *pos += 9 + len;
+
+            if self.continuing.is_some() {
+                if ftype != FRAME_CONTINUATION {
+                    return Err(ERR_PROTOCOL_ERROR);
+                }
+                self.handle_continuation(stream_id, flags, payload, events)?;
+                continue;
+            }
+
+            match ftype {
+                FRAME_SETTINGS => self.handle_settings(stream_id, flags, payload)?,
+                FRAME_PING => self.handle_ping(stream_id, flags, payload)?,
+                FRAME_WINDOW_UPDATE => self.handle_window_update(stream_id, payload)?,
+                FRAME_HEADERS => self.handle_headers(stream_id, flags, payload, events)?,
+                FRAME_DATA => self.handle_data(stream_id, flags, payload, events)?,
+                FRAME_RST_STREAM => self.handle_rst_stream(stream_id, payload, events)?,
+                FRAME_GOAWAY => {
+                    if stream_id != 0 || payload.len() < 8 {
+                        return Err(ERR_PROTOCOL_ERROR);
+                    }
+                    self.closed = true;
+                    events.push(H2Event::GoAway);
+                }
+                FRAME_PRIORITY => {
+                    if stream_id == 0 || payload.len() != 5 {
+                        return Err(ERR_FRAME_SIZE_ERROR);
+                    }
+                }
+                FRAME_CONTINUATION => return Err(ERR_PROTOCOL_ERROR),
+                FRAME_PUSH_PROMISE => return Err(ERR_PROTOCOL_ERROR),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_settings(&mut self, stream_id: u32, flags: u8, payload: &[u8]) -> Result<(), u32> {
+        if stream_id != 0 {
+            return Err(ERR_PROTOCOL_ERROR);
+        }
+        if (flags & FLAG_ACK) != 0 {
+            if !payload.is_empty() {
+                return Err(ERR_FRAME_SIZE_ERROR);
+            }
+            return Ok(());
+        }
+        if !payload.len().is_multiple_of(6) {
+            return Err(ERR_FRAME_SIZE_ERROR);
+        }
+        let mut flushed = false;
+        for chunk in payload.as_chunks::<6>().0 {
+            let id = u16::from_be_bytes([chunk[0], chunk[1]]);
+            let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+            match id {
+                1 => {
+                    self.encoder.set_max_table_size((val as usize).min(4096));
+                }
+                4 => {
+                    if val > 0x7fff_ffff {
+                        return Err(ERR_FLOW_CONTROL_ERROR);
+                    }
+                    let delta = (val as i64) - (self.peer_initial_window as i64);
+                    self.peer_initial_window = val;
+                    for st in self.streams.values_mut() {
+                        st.send_window += delta;
+                    }
+                    if delta > 0 {
+                        flushed = true;
+                    }
+                }
+                5 => {
+                    if !(16_384..=16_777_215).contains(&val) {
+                        return Err(ERR_FRAME_SIZE_ERROR);
+                    }
+                    self.peer_max_frame_size = val as usize;
+                }
+                _ => {}
+            }
+        }
+        self.push_frame(FRAME_SETTINGS, FLAG_ACK, 0, &[]);
+        if flushed {
+            self.flush_all_pending_data();
+        }
+        Ok(())
+    }
+
+    fn handle_ping(&mut self, stream_id: u32, flags: u8, payload: &[u8]) -> Result<(), u32> {
+        if stream_id != 0 {
+            return Err(ERR_PROTOCOL_ERROR);
+        }
+        if payload.len() != 8 {
+            return Err(ERR_FRAME_SIZE_ERROR);
+        }
+        if (flags & FLAG_ACK) == 0 {
+            self.push_frame(FRAME_PING, FLAG_ACK, 0, payload);
+        }
+        Ok(())
+    }
+
+    fn handle_window_update(&mut self, stream_id: u32, payload: &[u8]) -> Result<(), u32> {
+        if payload.len() != 4 {
+            return Err(ERR_FRAME_SIZE_ERROR);
+        }
+        let inc =
+            u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) & 0x7fff_ffff;
+        if inc == 0 {
+            if stream_id == 0 {
+                return Err(ERR_PROTOCOL_ERROR);
+            }
+            self.send_rst_stream(stream_id, ERR_PROTOCOL_ERROR);
+            return Ok(());
+        }
+        if stream_id == 0 {
+            let next = self.conn_send_window + inc as i64;
+            if next > 0x7fff_ffff {
+                return Err(ERR_FLOW_CONTROL_ERROR);
+            }
+            self.conn_send_window = next;
+        } else if let Some(st) = self.streams.get_mut(&stream_id) {
+            let next = st.send_window + inc as i64;
+            if next > 0x7fff_ffff {
+                self.send_rst_stream(stream_id, ERR_FLOW_CONTROL_ERROR);
+                return Ok(());
+            }
+            st.send_window = next;
+        }
+        self.flush_all_pending_data();
+        Ok(())
+    }
+
+    fn handle_headers(
+        &mut self,
+        stream_id: u32,
+        flags: u8,
+        payload: &[u8],
+        events: &mut Vec<H2Event>,
+    ) -> Result<(), u32> {
+        if stream_id == 0 || stream_id.is_multiple_of(2) || stream_id <= self.last_client_stream_id
+        {
+            return Err(ERR_PROTOCOL_ERROR);
+        }
+        self.last_client_stream_id = stream_id;
+
+        let mut slice = payload;
+        if (flags & FLAG_PADDED) != 0 {
+            if slice.is_empty() {
+                return Err(ERR_PROTOCOL_ERROR);
+            }
+            let pad_len = slice[0] as usize;
+            slice = &slice[1..];
+            if pad_len > slice.len() {
+                return Err(ERR_PROTOCOL_ERROR);
+            }
+            slice = &slice[..slice.len() - pad_len];
+        }
+        if (flags & FLAG_PRIORITY) != 0 {
+            if slice.len() < 5 {
+                return Err(ERR_PROTOCOL_ERROR);
+            }
+            slice = &slice[5..];
+        }
+
+        let end_stream = (flags & FLAG_END_STREAM) != 0;
+        if (flags & FLAG_END_HEADERS) != 0 {
+            self.finish_headers(stream_id, end_stream, slice, events)
+        } else {
+            self.continuing = Some(ContinuingHeaders {
+                stream_id,
+                end_stream,
+                block: slice.to_vec(),
+            });
+            Ok(())
+        }
+    }
+
+    fn handle_continuation(
+        &mut self,
+        stream_id: u32,
+        flags: u8,
+        payload: &[u8],
+        events: &mut Vec<H2Event>,
+    ) -> Result<(), u32> {
+        let Some(mut cont) = self.continuing.take() else {
+            return Err(ERR_PROTOCOL_ERROR);
+        };
+        if stream_id != cont.stream_id {
+            return Err(ERR_PROTOCOL_ERROR);
+        }
+        if cont.block.len() + payload.len() > MAX_REQUEST_BYTES {
+            return Err(ERR_FRAME_SIZE_ERROR);
+        }
+        cont.block.extend_from_slice(payload);
+        if (flags & FLAG_END_HEADERS) != 0 {
+            self.finish_headers(cont.stream_id, cont.end_stream, &cont.block, events)
+        } else {
+            self.continuing = Some(cont);
+            Ok(())
+        }
+    }
+
+    fn finish_headers(
+        &mut self,
+        stream_id: u32,
+        end_stream: bool,
+        block: &[u8],
+        events: &mut Vec<H2Event>,
+    ) -> Result<(), u32> {
+        let decoded = self
+            .decoder
+            .decode(block)
+            .map_err(|_| ERR_COMPRESSION_ERROR)?;
+
+        let mut method = String::new();
+        let mut path = String::new();
+        let mut authority = String::new();
+        let mut scheme = String::new();
+        let mut cookie_parts: Vec<String> = Vec::new();
+        let mut headers: Vec<(String, String)> = Vec::with_capacity(decoded.len());
+        let mut saw_regular = false;
+        let mut saw_host = false;
+
+        for (raw_name, raw_val) in decoded {
+            let name = String::from_utf8(raw_name).map_err(|_| ERR_PROTOCOL_ERROR)?;
+            let val = String::from_utf8(raw_val).map_err(|_| ERR_PROTOCOL_ERROR)?;
+            if name.starts_with(':') {
+                if saw_regular {
+                    return Err(ERR_PROTOCOL_ERROR);
+                }
+                match name.as_str() {
+                    ":method" => {
+                        if !method.is_empty() || val.is_empty() {
+                            return Err(ERR_PROTOCOL_ERROR);
+                        }
+                        method = val;
+                    }
+                    ":path" => {
+                        if !path.is_empty() || val.is_empty() {
+                            return Err(ERR_PROTOCOL_ERROR);
+                        }
+                        path = val;
+                    }
+                    ":authority" => authority = val,
+                    ":scheme" => scheme = val,
+                    _ => return Err(ERR_PROTOCOL_ERROR),
+                }
+            } else {
+                saw_regular = true;
+                if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                    return Err(ERR_PROTOCOL_ERROR);
+                }
+                if name == "cookie" {
+                    cookie_parts.push(val);
+                } else {
+                    if name == "host" {
+                        saw_host = true;
+                    }
+                    headers.push((name, val));
+                }
+            }
+        }
+
+        if method.is_empty() || path.is_empty() {
+            return Err(ERR_PROTOCOL_ERROR);
+        }
+        if !saw_host && !authority.is_empty() {
+            headers.push(("host".to_string(), authority.clone()));
+        }
+        if !cookie_parts.is_empty() {
+            headers.push(("cookie".to_string(), cookie_parts.join("; ")));
+        }
+
+        let req = H2Request {
+            stream_id,
+            method,
+            path,
+            authority,
+            scheme,
+            headers,
+            body: Vec::new(),
+        };
+
+        if end_stream {
+            self.streams.insert(
+                stream_id,
+                H2Stream {
+                    recv_end_stream: true,
+                    in_flight: false,
+                    pending_req: None,
+                    recv_body: Vec::new(),
+                    recv_consumed: 0,
+                    send_window: self.peer_initial_window as i64,
+                    pending_send: VecDeque::new(),
+                    send_end_stream: false,
+                    end_stream_sent: false,
+                    stream_closed: None,
+                },
+            );
+            events.push(H2Event::Request(req));
+        } else {
+            self.streams.insert(
+                stream_id,
+                H2Stream {
+                    recv_end_stream: false,
+                    in_flight: false,
+                    pending_req: Some(req),
+                    recv_body: Vec::new(),
+                    recv_consumed: 0,
+                    send_window: self.peer_initial_window as i64,
+                    pending_send: VecDeque::new(),
+                    send_end_stream: false,
+                    end_stream_sent: false,
+                    stream_closed: None,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn handle_data(
+        &mut self,
+        stream_id: u32,
+        flags: u8,
+        payload: &[u8],
+        events: &mut Vec<H2Event>,
+    ) -> Result<(), u32> {
+        if stream_id == 0 {
+            return Err(ERR_PROTOCOL_ERROR);
+        }
+        let raw_len = payload.len() as u32;
+        let mut slice = payload;
+        if (flags & FLAG_PADDED) != 0 {
+            if slice.is_empty() {
+                return Err(ERR_PROTOCOL_ERROR);
+            }
+            let pad_len = slice[0] as usize;
+            slice = &slice[1..];
+            if pad_len > slice.len() {
+                return Err(ERR_PROTOCOL_ERROR);
+            }
+            slice = &slice[..slice.len() - pad_len];
+        }
+
+        let end_stream = (flags & FLAG_END_STREAM) != 0;
+        let Some(st) = self.streams.get_mut(&stream_id) else {
+            return Ok(());
+        };
+        if st.recv_end_stream {
+            self.send_rst_stream(stream_id, ERR_PROTOCOL_ERROR);
+            return Ok(());
+        }
+        if st.recv_body.len() + slice.len() > MAX_REQUEST_BYTES {
+            self.send_rst_stream(stream_id, ERR_FRAME_SIZE_ERROR);
+            return Ok(());
+        }
+        st.recv_body.extend_from_slice(slice);
+
+        self.conn_recv_consumed = self.conn_recv_consumed.saturating_add(raw_len);
+        let mut conn_update = 0u32;
+        if self.conn_recv_consumed >= WINDOW_REPLENISH_THRESHOLD {
+            conn_update = self.conn_recv_consumed;
+            self.conn_recv_consumed = 0;
+        }
+
+        let mut stream_update = 0u32;
+        if !end_stream {
+            st.recv_consumed = st.recv_consumed.saturating_add(raw_len);
+            if st.recv_consumed >= WINDOW_REPLENISH_THRESHOLD {
+                stream_update = st.recv_consumed;
+                st.recv_consumed = 0;
+            }
+        } else {
+            st.recv_end_stream = true;
+            if let Some(mut req) = st.pending_req.take() {
+                req.body = std::mem::take(&mut st.recv_body);
+                events.push(H2Event::Request(req));
+            }
+        }
+
+        if conn_update > 0 {
+            self.push_frame(FRAME_WINDOW_UPDATE, 0, 0, &conn_update.to_be_bytes());
+        }
+        if stream_update > 0 {
+            self.push_frame(
+                FRAME_WINDOW_UPDATE,
+                0,
+                stream_id,
+                &stream_update.to_be_bytes(),
+            );
+        }
+        Ok(())
+    }
+
+    fn handle_rst_stream(
+        &mut self,
+        stream_id: u32,
+        payload: &[u8],
+        events: &mut Vec<H2Event>,
+    ) -> Result<(), u32> {
+        if stream_id == 0 || payload.len() != 4 {
+            return Err(ERR_FRAME_SIZE_ERROR);
+        }
+        if let Some(mut st) = self.streams.remove(&stream_id) {
+            if let Some(flag) = st.stream_closed.take() {
+                flag.store(true, Ordering::Release);
+            }
+            if st.in_flight {
+                events.push(H2Event::StreamReset(stream_id));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+pub fn is_hop_by_hop_lower(name_lower: &[u8]) -> bool {
+    matches!(
+        name_lower,
+        b"connection"
+            | b"keep-alive"
+            | b"transfer-encoding"
+            | b"upgrade"
+            | b"proxy-connection"
+            | b"rack.hijack"
+    )
+}
+
+#[inline]
+fn push_span(buf: &mut Vec<u8>, bytes: &[u8]) -> Span {
+    let off = buf.len() as u32;
+    buf.extend_from_slice(bytes);
+    Span {
+        start: off,
+        len: bytes.len() as u32,
+    }
+}
+
+pub fn h2_request_to_parsed(
+    req: H2Request,
+    req_id: u64,
+    cors: &CorsEngine,
+    mut buf: Vec<u8>,
+) -> ParsedRequest {
+    buf.clear();
+    let (raw_path, raw_query) = match req.path.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (req.path.as_str(), ""),
+    };
+
+    let method = match req.method.as_str() {
+        "GET" => MethodKind::Get,
+        "POST" => MethodKind::Post,
+        "PUT" => MethodKind::Put,
+        "PATCH" => MethodKind::Patch,
+        "DELETE" => MethodKind::Delete,
+        "OPTIONS" => MethodKind::Options,
+        "HEAD" => MethodKind::Head,
+        "QUERY" => MethodKind::Query,
+        _ => MethodKind::Other(push_span(&mut buf, req.method.as_bytes())),
+    };
+    let is_head = matches!(method, MethodKind::Head);
+    let path_info = push_span(&mut buf, raw_path.as_bytes());
+    let query_string = push_span(&mut buf, raw_query.as_bytes());
+
+    let mut headers = ParsedHeaders::Inline {
+        buf: [(HeaderKeyKind::Host, Span::empty()); INLINE_HEADERS],
+        len: 0,
+    };
+    let mut origin_val: Option<String> = None;
+    for (k, v) in req.headers {
+        if k == "origin" && origin_val.is_none() {
+            origin_val = Some(v.clone());
+        }
+        let k_span = push_span(&mut buf, k.as_bytes());
+        let v_span = push_span(&mut buf, v.as_bytes());
+        let entry = (classify_header(&k, k_span), v_span);
+        match &mut headers {
+            ParsedHeaders::Inline { buf: arr, len } if *len < INLINE_HEADERS => {
+                arr[*len] = entry;
+                *len += 1;
+            }
+            ParsedHeaders::Inline { buf: arr, len } => {
+                let mut vec = Vec::with_capacity(*len + 8);
+                vec.extend_from_slice(&arr[..*len]);
+                vec.push(entry);
+                headers = ParsedHeaders::Heap(vec);
+            }
+            ParsedHeaders::Heap(vec) => vec.push(entry),
+        }
+    }
+
+    let pending_cors = if cors.has_rules() {
+        origin_val.and_then(|orig| cors.evaluate_actual(raw_path.as_bytes(), orig.as_bytes()))
+    } else {
+        None
+    };
+
+    let decoded_body = if req.body.is_empty() {
+        None
+    } else {
+        Some(req.body)
+    };
+
+    ParsedRequest {
+        req_id,
+        h2_stream_id: req.stream_id,
+        raw_buf: buf,
+        method,
+        path_info,
+        query_string,
+        headers,
+        body: Span::empty(),
+        decoded_body,
+        http11: true,
+        keep_alive: true,
+        is_head,
+        pending_cors,
+    }
+}
