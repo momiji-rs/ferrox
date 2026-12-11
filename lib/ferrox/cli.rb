@@ -49,6 +49,7 @@ module Ferrox
               --keepalive-timeout SEC      Keep-alive idle timeout in seconds (default: 30.0)
               --request-timeout SEC        Request execution timeout in seconds (default: 30.0)
               --[no-]log-requests          Log each request to stderr
+              --check                      Check Ractor shareability of the app and exit
           -v, --version                    Print version and exit
           -h, --help                       Show this help message and exit
     HELP
@@ -121,6 +122,11 @@ module Ferrox
 
         if arg == "--no-log-requests"
           options[:log_requests] = false
+          next
+        end
+
+        if arg == "--check"
+          options[:action] = :check
           next
         end
 
@@ -294,6 +300,12 @@ module Ferrox
       end
 
       app = load_rackup(rackup_file)
+      if options[:action] == :check
+        result = Ferrox::Check.analyze(app)
+        stdout.puts(result.to_s)
+        return result.shareable? ? 0 : 1
+      end
+
       server_opts = options.slice(*SERVER_OPTION_KEYS)
       server = Ferrox::Server.new(app, **server_opts)
       server.run

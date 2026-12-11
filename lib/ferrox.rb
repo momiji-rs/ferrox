@@ -15,6 +15,7 @@ module Ferrox
   autoload :Scheduler, File.expand_path("ferrox/scheduler", __dir__)
   autoload :Cache, File.expand_path("ferrox/cache", __dir__)
   autoload :CacheStore, File.expand_path("ferrox/cache_store", __dir__)
+  autoload :Check, File.expand_path("ferrox/check", __dir__)
   autoload :Configuration, File.expand_path("ferrox/configuration", __dir__)
   autoload :Logger, File.expand_path("ferrox/logger", __dir__)
 end
