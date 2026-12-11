@@ -410,6 +410,17 @@ module Ferrox
       @options[:log_requests] = !!val
     end
 
+    def restart_file(val = UNSET)
+      return @options[:restart_file] if val.equal?(UNSET)
+
+      @options[:restart_file] = val&.to_s
+    end
+
+    def tmp_restart(path = "tmp/restart.txt")
+      restart_file(path)
+      self
+    end
+
     def cors(rule = nil, **rule_opts)
       opts = rule ? rule.transform_keys(&:to_sym).merge(rule_opts) : rule_opts
       raise ArgumentError, "cors rule requires :origins" unless opts.key?(:origins)

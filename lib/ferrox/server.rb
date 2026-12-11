@@ -361,14 +361,15 @@ module Ferrox
       before_phased_restart: nil,
       after_phased_restart: nil,
       before_hot_restart: nil,
-      restart_command: nil
+      restart_command: nil,
+      restart_file: nil
     }.freeze
 
     attr_reader :host, :port, :ports, :processes, :max_processes, :workers, :max_workers, :mode,
                 :pidfile, :unix, :tls_cert, :tls_key, :tls_ca, :tls_verify_client, :child_pids,
                 :control_bind, :control_port, :preload_app, :directory, :phased_restarts,
                 :worker_timeout, :max_worker_rss, :watchdog_kills, :rss_rotations,
-                :inherited_listeners, :restart_command
+                :inherited_listeners, :restart_command, :restart_file, :file_restarts
 
     def initialize(
       app = nil,
@@ -418,6 +419,7 @@ module Ferrox
       after_phased_restart: UNSET,
       before_hot_restart: UNSET,
       restart_command: UNSET,
+      restart_file: UNSET,
       config_file: nil
     )
       cfg_opts = if config_file
@@ -524,6 +526,11 @@ module Ferrox
       @after_phased_restart = normalize_hooks(resolve.call(after_phased_restart, :after_phased_restart))
       @before_hot_restart = normalize_hooks(resolve.call(before_hot_restart, :before_hot_restart))
       @restart_command = resolve.call(restart_command, :restart_command)
+      raw_rf = resolve.call(restart_file, :restart_file)
+      @restart_file = raw_rf && !raw_rf.to_s.empty? ? raw_rf.to_s : nil
+      @file_restarts = 0
+      @restart_file_mtime = nil
+      @last_restart_file_check = 0.0
 
       host = resolve.call(host, :host)
       port = resolve.call(port, :port)
@@ -634,6 +641,9 @@ module Ferrox
       @started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       @stopping = false
       @respawns = 0
+      @file_restarts = 0
+      @restart_file_mtime = read_restart_file_mtime
+      @last_restart_file_check = @started_at
       init_scale_wakeup_pipe!
       if @multiprocess
         start_multiprocess
@@ -777,6 +787,7 @@ module Ferrox
           pids: live_pids,
           respawns: @respawns,
           phased_restarts: @phased_restarts,
+          file_restarts: @file_restarts,
           watchdog_kills: @watchdog_kills,
           rss_rotations: @rss_rotations,
           port: @port,
@@ -811,7 +822,7 @@ module Ferrox
           worker_status: []
         }
       end
-      base.merge(port: @port, control_port: @control_port, mode: @mode, uptime: uptime)
+      base.merge(port: @port, control_port: @control_port, mode: @mode, uptime: uptime, file_restarts: @file_restarts)
     end
 
     def format_stats_line
@@ -1957,6 +1968,8 @@ module Ferrox
         @master_extra_binds = nil
         @pidfile = nil
         @pidfile_owned = false
+        @restart_file = nil
+        @file_restarts = 0
         @after_boot = nil
         @before_shutdown = nil
         @after_stopped = nil
@@ -2032,6 +2045,7 @@ module Ferrox
 
           process_pending_scale_events!
           check_child_health!
+          check_restart_file!
 
           if @control_id && Native.control_take_hot_restart(@control_id)
             trigger_hot_restart_async!
@@ -2539,16 +2553,111 @@ module Ferrox
 
       @scale_poller_thread = Thread.new do
         until @stopping
-          timeout = @control_id ? 0.05 : nil
+          timeout = (@control_id || @restart_file) ? 0.05 : nil
           IO.select([@scale_wakeup_r], nil, nil, timeout) rescue nil
           break if @stopping
 
           process_pending_scale_events!
           check_child_health!
+          check_restart_file!
           if @control_id && Native.control_take_hot_restart(@control_id)
             trigger_hot_restart_async!
           end
         end
+      end
+    end
+
+    def resolve_restart_file_path
+      return nil unless @restart_file
+
+      return @restart_file if File.absolute_path?(@restart_file)
+
+      base = (@directory && !@directory.empty?) ? @directory : Dir.pwd
+      File.expand_path(@restart_file, base)
+    end
+
+    def read_restart_file_mtime
+      path = resolve_restart_file_path
+      return nil unless path
+
+      File.mtime(path)
+    rescue Errno::ENOENT, Errno::ENOTDIR, Errno::EACCES
+      nil
+    end
+
+    def check_restart_file!
+      return unless @restart_file && !@stopping
+
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      return if (now - @last_restart_file_check) < 0.15
+
+      @last_restart_file_check = now
+      mtime = read_restart_file_mtime
+      return if mtime.nil? || mtime == @restart_file_mtime
+
+      @restart_file_mtime = mtime
+      if @multiprocess
+        unless @phased_restart_thread&.alive?
+          @phased_restart_thread = Thread.new do
+            if phased_restart
+              @file_restarts += 1
+            end
+          rescue StandardError => e
+            warn("[ferrox] phased_restart on restart_file failed: #{e.class}: #{e.message}")
+          end
+        end
+      elsif @app_loader || (@rackup_file && !@rackup_file.empty?)
+        reload_single_process_workers!
+      elsif @restart_command
+        @file_restarts += 1
+        trigger_hot_restart_async!
+      else
+        warn("[ferrox] restart_file touched but no app_loader, rackup_file, or restart_command configured")
+      end
+    end
+
+    def reload_single_process_workers!
+      raw_app = if @app_loader
+        @app_loader.call
+      else
+        Ferrox::CLI.load_rackup(@rackup_file)
+      end
+
+      new_app = (@mode == :ractor) ? Ractor.make_shareable(raw_app) : raw_app
+      if @log_requests
+        new_app = RequestLogger.new(new_app)
+        new_app = Ractor.make_shareable(new_app) if @mode == :ractor
+      end
+    rescue StandardError, ScriptError => e
+      warn("[ferrox] restart_file reload failed: #{e.class}: #{e.message}")
+      false
+    else
+      @scale_mutex.synchronize do
+        return false if @stopping || @server_id.nil?
+
+        @app = new_app
+        count = @workers
+        (0...count).each do |wid|
+          old_handle = @workers_mutex.synchronize do
+            list = @mode == :ractor ? @ractors : @threads
+            h = list[wid]
+            list[wid] = nil
+            h
+          end
+          Native.server_retire_worker(@server_id, wid)
+          begin
+            old_handle&.join
+          rescue StandardError
+            nil
+          end
+          break if @stopping
+
+          Native.server_unretire_worker(@server_id, wid)
+          spawn_worker_slot(wid)
+        end
+        Native.wait_workers_ready(@server_id) unless @stopping
+        @file_restarts += 1
+        true
       end
     end
 

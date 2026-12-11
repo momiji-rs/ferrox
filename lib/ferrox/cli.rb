@@ -33,6 +33,7 @@ module Ferrox
       control_bind
       control_token
       restart_command
+      restart_file
       log_requests
       config_file
     ].freeze
@@ -64,6 +65,7 @@ module Ferrox
               --worker-timeout SEC         Kill and replace hung child worker processes after SEC seconds
               --max-worker-rss SIZE        Gracefully rotate child worker process above SIZE (e.g. 512MB)
               --[no-]log-requests          Log each request to stderr
+              --restart-file PATH          Touch PATH (e.g. tmp/restart.txt) to trigger automatic reload
               --[no-]early-hints           Enable Rack 103 Early Hints (env["rack.early_hints"])
               --check                      Check Ractor shareability of the app and exit
           -v, --version                    Print version and exit
@@ -105,6 +107,7 @@ module Ferrox
       --request-timeout
       --worker-timeout
       --max-worker-rss
+      --restart-file
     ].freeze
 
     def self.parse(argv, env = ENV)
@@ -284,6 +287,8 @@ module Ferrox
         options[:worker_timeout] = Ferrox::Configuration.validate_positive_float("worker_timeout", Float(val))
       when "--max-worker-rss"
         options[:max_worker_rss] = Ferrox::Configuration.validate_byte_size("max_worker_rss", val)
+      when "--restart-file"
+        options[:restart_file] = val
       end
     end
     private_class_method :apply_option
@@ -375,12 +380,13 @@ module Ferrox
       eff_preload = server_opts.fetch(:preload_app, cfg_opts.fetch(:preload_app, true))
       eff_directory = server_opts.fetch(:directory, cfg_opts[:directory])
 
+      ru_target = (eff_directory && !eff_directory.empty?) ? rackup_file : File.expand_path(rackup_file)
+
       server = if eff_processes > 1 && !eff_preload
-        ru_target = (eff_directory && !eff_directory.empty?) ? rackup_file : File.expand_path(rackup_file)
         Ferrox::Server.new(nil, rackup_file: ru_target, **server_opts)
       else
         app = load_rackup(rackup_file)
-        Ferrox::Server.new(app, **server_opts)
+        Ferrox::Server.new(app, rackup_file: ru_target, **server_opts)
       end
       server.run
       0
