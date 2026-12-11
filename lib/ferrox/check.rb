@@ -144,6 +144,7 @@ module Ferrox
           end
         when Hash
           add_warning(path, :unfrozen_container, "Hash", "unfrozen Hash will be frozen on boot")
+          inspect_value(obj.default_proc, "#{path}.default_proc", depth + 1) if obj.default_proc
           obj.each do |k, v|
             break if @issues.size >= @max_issues
 

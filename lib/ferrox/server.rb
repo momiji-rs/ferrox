@@ -1722,12 +1722,27 @@ module Ferrox
         @app = Ractor.make_shareable(raw_app)
         @mode = :ractor
       when :auto
-        begin
-          @app = Ractor.make_shareable(raw_app)
-          @mode = :ractor
-        rescue Ractor::IsolationError, TypeError
+        check_result = Ferrox::Check.analyze(raw_app, max_depth: 24, max_issues: 1)
+        if !check_result.shareable?
           @app = raw_app
           @mode = :threaded
+        else
+          begin
+            @app = Ractor.make_shareable(raw_app)
+            @mode = :ractor
+          rescue Ractor::Error, TypeError => e
+            if @app_loader
+              @app = @app_loader.call
+              @mode = :threaded
+            elsif @rackup_file && !@rackup_file.empty?
+              @app = Ferrox::CLI.load_rackup(@rackup_file)
+              @mode = :threaded
+            else
+              raise e.class,
+                    "mode :auto could not make app Ractor-shareable (#{e.message}) and cannot safely " \
+                    "fall back without partially frozen state; pass mode: :threaded or configure app_loader/rackup_file"
+            end
+          end
         end
       else
         @app = raw_app
