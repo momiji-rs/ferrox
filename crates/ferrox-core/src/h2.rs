@@ -944,6 +944,7 @@ pub fn h2_request_to_parsed(
         keep_alive: true,
         is_head,
         client_cert_verified: false,
+        remote_addr: None,
         pending_cors,
     }
 }

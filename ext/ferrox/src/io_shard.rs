@@ -36,7 +36,7 @@ pub struct HijackRequest {
 }
 
 pub struct IoShardHandle {
-    pub new_conns: Mutex<VecDeque<ConnStream>>,
+    pub new_conns: Mutex<VecDeque<(ConnStream, Option<Arc<str>>)>>,
     pub resp_inbox: Mutex<VecDeque<ReadyResponse>>,
     pub hijack_inbox: Mutex<VecDeque<HijackRequest>>,
     pub sleeping: AtomicBool,
@@ -85,10 +85,10 @@ impl IoShardHandle {
     }
 
     #[inline]
-    pub fn push_new_conn(&self, stream: ConnStream) {
+    pub fn push_new_conn(&self, stream: ConnStream, remote_addr: Option<Arc<str>>) {
         self.active_conns.fetch_add(1, Ordering::Relaxed);
         {
-            self.new_conns.lock().push_back(stream);
+            self.new_conns.lock().push_back((stream, remote_addr));
         }
         self.pending.fetch_add(1, Ordering::SeqCst);
         if self.sleeping.swap(false, Ordering::SeqCst) {
@@ -125,6 +125,7 @@ struct PendingFile {
 
 struct Conn {
     stream: ConnStream,
+    remote_addr: Option<Arc<str>>,
     gen: u16,
     read_buf: Vec<u8>,
     read_pos: usize,
@@ -143,9 +144,16 @@ struct Conn {
 }
 
 impl Conn {
-    fn new(stream: ConnStream, gen: u16, read_buf: Vec<u8>, now: Instant) -> Self {
+    fn new(
+        stream: ConnStream,
+        remote_addr: Option<Arc<str>>,
+        gen: u16,
+        read_buf: Vec<u8>,
+        now: Instant,
+    ) -> Self {
         Self {
             stream,
+            remote_addr,
             gen,
             read_buf,
             read_pos: 0,
@@ -185,7 +193,7 @@ struct ShardRunner {
     to_mark_readable: Vec<usize>,
     local_bufs: Vec<Vec<u8>>,
     scratch_resps: Vec<ReadyResponse>,
-    scratch_new_conns: Vec<ConnStream>,
+    scratch_new_conns: Vec<(ConnStream, Option<Arc<str>>)>,
     shutdown_deadline: Option<Instant>,
     sweep_interval: Option<Duration>,
     next_sweep: Instant,
@@ -454,7 +462,7 @@ impl ShardRunner {
             self.handle
                 .pending
                 .fetch_sub(drained_count, Ordering::SeqCst);
-            for stream in drained.drain(..) {
+            for (stream, remote_addr) in drained.drain(..) {
                 let (conn_id, gen) = if let Some(id) = self.free_ids.pop() {
                     let g = self.gens[id].wrapping_add(1);
                     self.gens[id] = g;
@@ -466,7 +474,7 @@ impl ShardRunner {
                     (id, 1)
                 };
                 let read_buf = self.take_buf();
-                let mut conn = Conn::new(stream, gen, read_buf, now);
+                let mut conn = Conn::new(stream, remote_addr, gen, read_buf, now);
                 if self
                     .poll
                     .registry()
@@ -1252,6 +1260,7 @@ impl ShardRunner {
             conn.keep_alive = frame.keep_alive;
 
             let client_cert_verified = conn.stream.has_verified_client_cert();
+            let remote_addr = conn.remote_addr.clone();
 
             let parsed_req = ParsedRequest {
                 req_id: pack_req_id(self.shard_id, conn.gen, conn_id),
@@ -1268,6 +1277,7 @@ impl ShardRunner {
                 keep_alive: frame.keep_alive,
                 is_head: frame.is_head,
                 client_cert_verified,
+                remote_addr,
                 pending_cors,
             };
 
@@ -1366,15 +1376,18 @@ impl ShardRunner {
                     let sid = h2_req.stream_id;
                     let req_id = pack_req_id(self.shard_id, conn_gen, conn_id);
                     let raw_buf = self.take_buf();
-                    let client_cert_verified = self
+                    let (client_cert_verified, remote_addr) = self
                         .conns
                         .get(conn_id)
                         .and_then(|c| c.as_ref())
-                        .is_some_and(|c| c.stream.has_verified_client_cert());
+                        .map_or((false, None), |c| {
+                            (c.stream.has_verified_client_cert(), c.remote_addr.clone())
+                        });
                     let mut parsed =
                         h2_request_to_parsed(h2_req, req_id, &self.server.cors, raw_buf);
                     parsed.enqueued_at_ns = self.server.elapsed_ns();
                     parsed.client_cert_verified = client_cert_verified;
+                    parsed.remote_addr = remote_addr;
                     match self.server.dispatcher.try_dispatch(parsed) {
                         Ok(()) => {
                             accepted_any = true;

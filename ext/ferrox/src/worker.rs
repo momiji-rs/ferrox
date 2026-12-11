@@ -1417,10 +1417,11 @@ fn build_rack_env(ruby: &Ruby, req: &ParsedRequest, is_tls: bool) -> Result<RHas
         ruby.get_inner(es.v_errors_stream),
     )?;
     env.aset(ruby.get_inner(es.k_rack_hijack_q), ruby.qtrue())?;
-    env.aset(
-        ruby.get_inner(es.k_remote_addr),
-        ruby.get_inner(es.v_remote_addr),
-    )?;
+    let remote_addr_val = match req.remote_addr {
+        Some(ref addr) => ruby.str_new(addr),
+        None => ruby.get_inner(es.v_remote_addr),
+    };
+    env.aset(ruby.get_inner(es.k_remote_addr), remote_addr_val)?;
     if req.client_cert_verified {
         env.aset(
             ruby.get_inner(es.k_ssl_client_verify),

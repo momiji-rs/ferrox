@@ -702,12 +702,17 @@ fn bind_one_listener(
         }
     }
 
-    let addr: SocketAddr = format!("{host}:{port}").parse().map_err(|e| {
-        Error::new(
-            ruby.exception_arg_error(),
-            format!("Invalid bind address {host}:{port}: {e}"),
-        )
-    })?;
+    let addr: SocketAddr = if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
+    {
+        SocketAddr::new(ip, port)
+    } else {
+        format!("{host}:{port}").parse().map_err(|e| {
+            Error::new(
+                ruby.exception_arg_error(),
+                format!("Invalid bind address {host}:{port}: {e}"),
+            )
+        })?
+    };
 
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))
         .map_err(|e| {
@@ -796,12 +801,17 @@ pub fn bind_listener(
         ]));
     }
 
-    let addr: SocketAddr = format!("{host}:{port}").parse().map_err(|e| {
-        Error::new(
-            ruby.exception_arg_error(),
-            format!("Invalid bind address {host}:{port}: {e}"),
-        )
-    })?;
+    let addr: SocketAddr = if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
+    {
+        SocketAddr::new(ip, port)
+    } else {
+        format!("{host}:{port}").parse().map_err(|e| {
+            Error::new(
+                ruby.exception_arg_error(),
+                format!("Invalid bind address {host}:{port}: {e}"),
+            )
+        })?
+    };
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))
         .map_err(|e| {
             Error::new(
@@ -1353,7 +1363,7 @@ pub fn server_start(
                             break;
                         }
                         match listeners[lidx].accept() {
-                            Ok(raw_stream) => {
+                            Ok((raw_stream, peer_ip)) => {
                                 accepted_in_burst += 1;
                                 let n = acceptor_state.io_shards.len();
                                 let mut total_active = 0usize;
@@ -1406,8 +1416,18 @@ pub fn server_start(
                                 } else {
                                     ConnStream::Plain(raw_stream)
                                 };
+                                let remote_addr: Option<std::sync::Arc<str>> = match peer_ip {
+                                    Some(std::net::IpAddr::V4(v4))
+                                        if v4 == std::net::Ipv4Addr::LOCALHOST =>
+                                    {
+                                        None
+                                    }
+                                    Some(ip) => Some(std::sync::Arc::from(ip.to_string())),
+                                    None => None,
+                                };
                                 next = next.wrapping_add(1);
-                                acceptor_state.io_shards[best_idx].push_new_conn(conn_stream);
+                                acceptor_state.io_shards[best_idx]
+                                    .push_new_conn(conn_stream, remote_addr);
                             }
                             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                                 pending[lidx] = false;

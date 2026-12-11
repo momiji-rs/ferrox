@@ -19,11 +19,13 @@ pub enum Listener {
 }
 
 impl Listener {
-    pub fn accept(&self) -> io::Result<RawStream> {
+    pub fn accept(&self) -> io::Result<(RawStream, Option<std::net::IpAddr>)> {
         match self {
-            Listener::Tcp(l) => l.accept().map(|(s, _)| RawStream::Tcp(s)),
+            Listener::Tcp(l) => l
+                .accept()
+                .map(|(s, addr)| (RawStream::Tcp(s), Some(addr.ip().to_canonical()))),
             #[cfg(unix)]
-            Listener::Unix(l) => l.accept().map(|(s, _)| RawStream::Unix(s)),
+            Listener::Unix(l) => l.accept().map(|(s, _)| (RawStream::Unix(s), None)),
         }
     }
 

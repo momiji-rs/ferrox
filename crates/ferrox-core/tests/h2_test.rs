@@ -722,11 +722,14 @@ fn h2_request_to_parsed_populates_fields_and_cors() {
         headers: many_headers,
         body: Vec::new(),
     };
-    let parsed_head = h2_request_to_parsed(head_req, 100, &cors, Vec::new());
+    let mut parsed_head = h2_request_to_parsed(head_req, 100, &cors, Vec::new());
     assert_eq!(parsed_head.method, MethodKind::Head);
     assert!(parsed_head.is_head);
     assert!(parsed_head.decoded_body.is_none());
     assert!(parsed_head.pending_cors.is_none());
+    assert!(parsed_head.remote_addr.is_none());
+    parsed_head.remote_addr = Some(std::sync::Arc::from("203.0.113.5"));
+    assert_eq!(parsed_head.remote_addr.as_deref(), Some("203.0.113.5"));
     assert_eq!(parsed_head.query_string.slice(&parsed_head.raw_buf), b"");
     assert!(matches!(parsed_head.headers, ParsedHeaders::Heap(ref v) if v.len() == 18));
 
