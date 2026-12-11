@@ -18,6 +18,9 @@ module Ferrox
   autoload :CLI, File.expand_path("ferrox/cli", __dir__)
   autoload :ControlCLI, File.expand_path("ferrox/control_cli", __dir__)
   autoload :Configuration, File.expand_path("ferrox/configuration", __dir__)
+  autoload :Init, File.expand_path("ferrox/init", __dir__)
   autoload :Logger, File.expand_path("ferrox/logger", __dir__)
   autoload :WebSocket, File.expand_path("ferrox/websocket", __dir__)
 end
+
+require_relative "ferrox/railtie" if defined?(::Rails::Railtie)

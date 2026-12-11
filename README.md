@@ -211,10 +211,11 @@ ferrox -b tcp://127.0.0.1:9292 -w 8 -m auto \
   --pidfile tmp/pids/ferrox.pid config.ru
 
 # Or load settings from a Ruby DSL config file (including Unix socket or TLS):
+ferrox init --systemd --kamal   # generate config/ferrox.rb (+ optional systemd/Kamal files)
 ferrox -C config/ferrox.rb config.ru
 
-# Or run with Unix domain socket, multiple listeners, native rustls TLS / mTLS, 103 Early Hints, or h2c:
-ferrox -b tcp://127.0.0.1:9292 -b unix:///tmp/ferrox.sock config.ru
+# Or run with Unix domain socket, multiple listeners, PROXY protocol, native rustls TLS / mTLS, 103 Early Hints, or h2c:
+ferrox -b "tcp://0.0.0.0:3000?proxy_protocol=v2" -b unix:///tmp/ferrox.sock config.ru
 ferrox --tls-cert cert.pem --tls-key key.pem --tls-ca ca.pem --tls-verify-client required config.ru
 ferrox --early-hints --worker-timeout 30 --max-worker-rss 512MB --restart-file tmp/restart.txt config.ru
 curl --http2 -k https://127.0.0.1:9292/
@@ -234,13 +235,16 @@ kill -USR2 <master_pid>   # or curl -X POST http://127.0.0.1:9293/phased-restart
 # set `config.active_support.isolation_level = :fiber` so CurrentAttributes and
 # ActiveRecord connections stay isolated per request.
 bundle exec rackup -s ferrox -p 9292 config.ru
+bin/rails generate ferrox:install   # via Ferrox::Railtie
 bin/rails server -u ferrox
 ```
 
 ```ruby
 # config/ferrox.rb
 bind "tcp://127.0.0.1:9292"
+# bind "tcp://0.0.0.0:3000?proxy_protocol=v2" # per-listener HAProxy PROXY protocol override
 # bind "unix:///tmp/ferrox.sock"  # repeatable: listen on multiple TCP and Unix endpoints at once
+# proxy_protocol :auto # global HAProxy PROXY protocol v1/v2 detection (off, :v1, :v2, :auto)
 # tls cert: "config/cert.pem", key: "config/key.pem", ca: "config/ca.pem", verify_client: :required
 processes 1          # set > 1 (e.g. 8) with workers 1 + mode :threaded for hybrid multi-process clustering
 # max_processes 16   # upper capacity bound for elastic process scaling (default: max(processes, 64))
@@ -374,8 +378,8 @@ COVERAGE=1 bundle exec ruby --yjit -Ilib:test -rtest_helper -e 'Dir["test/*_test
 ```
 
 Verified counts:
-- **Rust (`ferrox-core` + `ext/ferrox`)**: **102 tests** across 14 suites (`cargo test`) + zero-warning `cargo clippy --all-targets -- -D warnings`.
-- **Ruby (`lib/ferrox`)**: **263 runs, 5,100+ assertions** covering `Rack::Lint`, HTTP/2 `h2` & `h2c` ALPN, `100 Continue` & `103 Early Hints` (`rack.early_hints`), streaming chunked responses with HTTP/1.1 & HTTP/2 backpressure, configurable `max_body_size` with 112 KiB tempfile spill (`Ferrox::FileInput`) and lingering `413` close, zero-copy `to_path` `sendfile`, native Rust RFC 6455 WebSocket (`rack.upgrade`), full/partial `rack.hijack`, per-Ractor GC / `RUBY_TYPED_THREAD_SAFE_FREE` audit (`gc_audit_info` + `GC.compact`), idle `out_of_band` GC hook (`GC.start` after request drain), `nakayoshi_fork` CoW GC compaction and zero-downtime `fork_worker` refork (`POST /refork`, `ferroxctl refork`, `SIGURG`, `before_refork`/`after_refork`), elastic scaling (`scale_workers`, `scale_processes`, `SIGTTIN`/`SIGTTOU`, `POST /scale`), Unix domain sockets, multiple simultaneous `bind` listeners, native `rustls` TLS & mutual TLS (`tls_ca`, `tls_verify_client`, `SSL_CLIENT_VERIFY`), independent `tls_handshake_timeout` (silent close), HTTP/1.1 & multiplexed HTTP/2 per-stream timeouts (`header_timeout`, activity-based `body_timeout`, `request_timeout`, `shutdown_timeout`), RFC 9110 `HEAD` / status reason phrases & CGI security (`REMOTE_ADDR`, underscore header filtering), hung-worker watchdog (`worker_timeout`), RSS worker rotation (`max_worker_rss`), `systemd` socket activation (`LISTEN_FDS` / `LISTEN_PID`), master `exec` hot upgrades (`hot_restart` / `POST /hot-restart`), `tmp/restart.txt` automatic reload (`restart_file` / `tmp_restart`), zero-downtime `phased_restart` (`SIGUSR2`, `POST /phased-restart`, `--no-preload`, `--directory`), non-destructive Ractor diagnostic (`Ferrox::Check` & `ferrox --check`), async batching Ractor-safe `Ferrox::Logger`, non-blocking native control plane (`/live`, `/ready`, `/stats`, `/metrics`, `POST /stop`, `POST /halt`), `ferroxctl` / `ferrox ctl` & `state_path`, shadow-slot `mmap` cluster aggregation, crash-backoff respawn, `lowlevel_error_handler`, post-response `on_error` & composable lifecycle hooks, hybrid multi-process clustering, CLI/Configuration/Rackup/Rails ergonomics, HTTP smuggling defense, Fiber Scheduler, CacheStore, graceful shutdown, and native gem packaging.
+- **Rust (`ferrox-core` + `ext/ferrox`)**: **107 tests** across 15 suites (`cargo test`) + zero-warning `cargo clippy --all-targets -- -D warnings`.
+- **Ruby (`lib/ferrox`)**: **273 runs, 5,200+ assertions** covering `Rack::Lint`, HTTP/2 `h2` & `h2c` ALPN, native Rust HAProxy `proxy_protocol` v1/v2/auto (H1, h2c, TLS, ALPN `h2`, per-listener overrides), `100 Continue` & `103 Early Hints` (`rack.early_hints`), streaming chunked responses with HTTP/1.1 & HTTP/2 backpressure, configurable `max_body_size` with 112 KiB tempfile spill (`Ferrox::FileInput`) and lingering `413` close, zero-copy `to_path` `sendfile`, native Rust RFC 6455 WebSocket (`rack.upgrade`), full/partial `rack.hijack`, per-Ractor GC / `RUBY_TYPED_THREAD_SAFE_FREE` audit (`gc_audit_info` + `GC.compact`), idle `out_of_band` GC hook (`GC.start` after request drain), `nakayoshi_fork` CoW GC compaction and zero-downtime `fork_worker` refork (`POST /refork`, `ferroxctl refork`, `SIGURG`, `before_refork`/`after_refork`), elastic scaling (`scale_workers`, `scale_processes`, `SIGTTIN`/`SIGTTOU`, `POST /scale`), Unix domain sockets, multiple simultaneous `bind` listeners, native `rustls` TLS & mutual TLS (`tls_ca`, `tls_verify_client`, `SSL_CLIENT_VERIFY`), independent `tls_handshake_timeout` (silent close), HTTP/1.1 & multiplexed HTTP/2 per-stream timeouts (`header_timeout`, activity-based `body_timeout`, `request_timeout`, `shutdown_timeout`), RFC 9110 `HEAD` / status reason phrases & CGI security (`REMOTE_ADDR`, underscore header filtering), hung-worker watchdog (`worker_timeout`), RSS worker rotation (`max_worker_rss`), `systemd` socket activation (`LISTEN_FDS` / `LISTEN_PID`), master `exec` hot upgrades (`hot_restart` / `POST /hot-restart`), `tmp/restart.txt` automatic reload (`restart_file` / `tmp_restart`), zero-downtime `phased_restart` (`SIGUSR2`, `POST /phased-restart`, `--no-preload`, `--directory`), non-destructive Ractor diagnostic (`Ferrox::Check` & `ferrox --check`), async batching Ractor-safe `Ferrox::Logger`, non-blocking native control plane (`/live`, `/ready`, `/stats`, `/metrics`, `POST /stop`, `POST /halt`), `ferroxctl` / `ferrox ctl` & `state_path`, shadow-slot `mmap` cluster aggregation, crash-backoff respawn, `lowlevel_error_handler`, post-response `on_error` & composable lifecycle hooks, hybrid multi-process clustering, `ferrox init` / `Ferrox::Railtie` / CLI / Configuration / Rackup ergonomics, HTTP smuggling defense, Fiber Scheduler, CacheStore, graceful shutdown, and native gem packaging.
 
 ---
 

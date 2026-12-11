@@ -4,6 +4,9 @@
 if ARGV.first == "ctl"
   require "ferrox/control_cli"
   exit Ferrox::ControlCLI.run(ARGV[1..])
+elsif ARGV.first == "init"
+  require "ferrox/init"
+  exit Ferrox::Init.run(ARGV[1..])
 end
 
 require "ferrox/cli"

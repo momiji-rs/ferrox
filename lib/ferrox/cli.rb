@@ -89,6 +89,7 @@ module Ferrox
           -h, --help                       Show this help message and exit
 
       Subcommands:
+          ferrox init [options]            Generate config/ferrox.rb and optional systemd/Kamal files
           ferrox ctl [options] <command>   Control a running Ferrox server (see `ferrox ctl --help`)
     HELP
 
@@ -429,6 +430,8 @@ module Ferrox
     def self.run(argv = ARGV, env = ENV, stdout: $stdout, stderr: $stderr)
       if argv.first == "ctl"
         return Ferrox::ControlCLI.run(argv[1..], env, stdout: stdout, stderr: stderr)
+      elsif argv.first == "init"
+        return Ferrox::Init.run(argv[1..], env, stdout: stdout, stderr: stderr)
       end
 
       options = parse(argv, env)
