@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-require "ferrox/ferrox"
+require_relative "../ferrox" unless defined?(Ferrox::Native)
 
 module Ferrox
   # Ractor-shareable handle backed by a 32-shard Rust cache in native memory.

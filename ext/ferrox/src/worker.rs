@@ -87,7 +87,7 @@ impl NativeWorker {
             ));
         }
 
-        server.ready_workers.fetch_add(1, Ordering::Release);
+        server.mark_worker_ready();
 
         Ok(Self {
             server,

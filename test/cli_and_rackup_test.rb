@@ -150,6 +150,16 @@ class CliAndRackupTest < Minitest::Test
     bad_opt_err = StringIO.new
     assert_equal 1, Ferrox::CLI.run(["--unknown-flag"], {}, stdout: StringIO.new, stderr: bad_opt_err)
     assert_includes bad_opt_err.string, "invalid option"
+
+    eq_parsed = Ferrox::CLI.parse(%w[--host=0.0.0.0 -p9400 --no-log-requests -- app.ru], {})
+    assert_equal "0.0.0.0", eq_parsed[:host]
+    assert_equal 9400, eq_parsed[:port]
+    assert_equal false, eq_parsed[:log_requests]
+    assert_equal "app.ru", eq_parsed[:rackup_file]
+
+    missing_arg_err = StringIO.new
+    assert_equal 1, Ferrox::CLI.run(["--port"], {}, stdout: StringIO.new, stderr: missing_arg_err)
+    assert_includes missing_arg_err.string, "missing argument"
   end
 
   def test_rackup_handler_ferrox_serves_and_stops

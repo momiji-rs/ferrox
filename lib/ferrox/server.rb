@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 
-require "socket"
 require "stringio"
 
 module Ferrox
@@ -128,6 +127,7 @@ module Ferrox
       raise IOError, "connection is no longer available for hijack" unless res
 
       fd, is_unix, leftover = res
+      require "socket" unless defined?(TCPSocket)
       io = is_unix ? UNIXSocket.for_fd(fd) : TCPSocket.for_fd(fd)
       io.binmode
       io.sync = true
@@ -288,22 +288,22 @@ module Ferrox
         StringIO
       )
 
+      sid = @server_id
       allow_hijack = !tls?
       if @mode == :ractor
         @workers.times do |wid|
-          @ractors << Ractor.new(@server_id, wid, @app, @fiber_scheduler, allow_hijack) do |sid, worker_id, app, use_sched, allow_full|
-            Ferrox::Server.run_worker_loop(sid, worker_id, app, use_sched, false, allow_full)
+          @ractors << Ractor.new(sid, wid, @app, @fiber_scheduler, allow_hijack) do |server_id, worker_id, app, use_sched, allow_full|
+            Ferrox::Server.run_worker_loop(server_id, worker_id, app, use_sched, false, allow_full)
           end
         end
-        sleep 0.001 until Native.workers_ready?(@server_id)
       else
         @workers.times do |wid|
-          @threads << Thread.new(@server_id, wid, @app, @fiber_scheduler, allow_hijack) do |sid, worker_id, app, use_sched, allow_full|
-            Ferrox::Server.run_worker_loop(sid, worker_id, app, use_sched, true, allow_full)
+          @threads << Thread.new(sid, wid, @app, @fiber_scheduler, allow_hijack) do |server_id, worker_id, app, use_sched, allow_full|
+            Ferrox::Server.run_worker_loop(server_id, worker_id, app, use_sched, true, allow_full)
           end
         end
-        sleep 0.001 until Native.workers_ready?(@server_id)
       end
+      Native.wait_workers_ready(sid)
 
       write_pidfile!
       self

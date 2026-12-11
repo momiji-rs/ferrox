@@ -4,7 +4,7 @@ use ferrox_core::cors::{CorsEngine, CorsRuleConfig};
 use ferrox_core::dispatch::{BufferPool, Dispatcher};
 use magnus::{prelude::*, Error, RArray, RHash, Ruby, Value};
 use mio::{Events, Interest, Poll, Token, Waker};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use rustls::{ServerConfig, ServerConnection};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
@@ -49,8 +49,20 @@ pub struct ServerState {
     pub io_shards: Vec<Arc<IoShardHandle>>,
     pub ready_workers: AtomicUsize,
     pub num_workers: usize,
+    ready_mu: Mutex<()>,
+    ready_cv: Condvar,
     acceptor_waker: Arc<Waker>,
     threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl ServerState {
+    pub fn mark_worker_ready(&self) {
+        let prev = self.ready_workers.fetch_add(1, Ordering::Release);
+        if prev + 1 >= self.num_workers {
+            let _guard = self.ready_mu.lock();
+            self.ready_cv.notify_all();
+        }
+    }
 }
 
 static REGISTRY: OnceLock<Mutex<HashMap<u64, Arc<ServerState>>>> = OnceLock::new();
@@ -395,6 +407,8 @@ pub fn server_start(
         io_shards,
         ready_workers: AtomicUsize::new(0),
         num_workers: workers,
+        ready_mu: Mutex::new(()),
+        ready_cv: Condvar::new(),
         acceptor_waker,
         threads: Mutex::new(Vec::with_capacity(num_shards + 1)),
     });
@@ -535,6 +549,26 @@ pub fn workers_ready(server_id: u64) -> bool {
     state.ready_workers.load(Ordering::Acquire) >= state.num_workers
 }
 
+pub fn wait_workers_ready(server_id: u64) -> bool {
+    let Some(state) = get_server(server_id) else {
+        return false;
+    };
+    if state.ready_workers.load(Ordering::Acquire) >= state.num_workers
+        || state.shutdown.load(Ordering::Acquire)
+    {
+        return state.ready_workers.load(Ordering::Acquire) >= state.num_workers;
+    }
+    crate::gvl::without_gvl(|| {
+        let mut guard = state.ready_mu.lock();
+        while state.ready_workers.load(Ordering::Acquire) < state.num_workers
+            && !state.shutdown.load(Ordering::Acquire)
+        {
+            state.ready_cv.wait(&mut guard);
+        }
+    });
+    state.ready_workers.load(Ordering::Acquire) >= state.num_workers
+}
+
 pub fn server_stats(ruby: &Ruby, server_id: u64) -> Result<RHash, Error> {
     let h = ruby.hash_new();
     let Some(state) = get_server(server_id) else {
@@ -574,6 +608,10 @@ pub fn server_stats(ruby: &Ruby, server_id: u64) -> Result<RHash, Error> {
 pub fn server_stop(server_id: u64) -> Value {
     if let Some(state) = get_server(server_id) {
         state.shutdown.store(true, Ordering::SeqCst);
+        {
+            let _guard = state.ready_mu.lock();
+            state.ready_cv.notify_all();
+        }
         let _ = state.acceptor_waker.wake();
         for shard in &state.io_shards {
             let _ = shard.waker.wake();

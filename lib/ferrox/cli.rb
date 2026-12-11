@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 
-require "optparse"
 require_relative "../ferrox"
 
 module Ferrox
@@ -26,103 +25,106 @@ module Ferrox
       config_file
     ].freeze
 
+    HELP_TEXT = <<~HELP
+      Usage: ferrox [options] [rackup_file]
+          -b, --bind HOST_OR_URL           Bind host or URL (tcp://host:port, unix:///path, host:port, or host)
+              --unix PATH                  Unix domain socket path to listen on
+              --tls-cert PATH              Path to PEM TLS certificate chain
+              --tls-key PATH               Path to PEM TLS private key
+          -o, --host HOST                  Host to listen on (default: 127.0.0.1)
+          -p, --port PORT                  Port to listen on (default: 9292)
+          -w, --workers N                  Number of worker Ractors/threads (default: 8)
+          -m, --mode MODE                  Concurrency mode: ractor, threaded, or auto (default: ractor)
+          -C, --config PATH                Path to Ferrox configuration file
+          -P, --pidfile PATH               Path to PID file
+              --max-connections N          Maximum concurrent connections (default: 1024)
+              --queue-depth N              Maximum accept queue depth (default: 1024)
+              --header-timeout SEC         Request header timeout in seconds (default: 5.0)
+              --keepalive-timeout SEC      Keep-alive idle timeout in seconds (default: 30.0)
+              --request-timeout SEC        Request execution timeout in seconds (default: 30.0)
+              --[no-]log-requests          Log each request to stderr
+          -v, --version                    Print version and exit
+          -h, --help                       Show this help message and exit
+    HELP
+
+    SHORT_VALUE_FLAGS = {
+      "-b" => "--bind",
+      "-o" => "--host",
+      "-p" => "--port",
+      "-w" => "--workers",
+      "-m" => "--mode",
+      "-C" => "--config",
+      "-P" => "--pidfile"
+    }.freeze
+
+    VALUE_FLAGS = %w[
+      --bind
+      --unix
+      --tls-cert
+      --tls-key
+      --host
+      --port
+      --workers
+      --mode
+      --config
+      --pidfile
+      --max-connections
+      --queue-depth
+      --header-timeout
+      --keepalive-timeout
+      --request-timeout
+    ].freeze
+
     def self.parse(argv, env = ENV)
-      args = argv.dup
       options = {}
+      positional = []
+      i = 0
 
-      parser = OptionParser.new do |opts|
-        opts.banner = "Usage: ferrox [options] [rackup_file]"
+      while i < argv.length
+        arg = argv[i]
+        i += 1
 
-        opts.on("-b", "--bind HOST_OR_URL", "Bind host or URL (tcp://host:port, unix:///path, host:port, or host)") do |val|
-          first, second = Ferrox::Configuration.parse_bind(val)
-          if first == :unix
-            options[:unix] = second
-          else
-            options[:host] = first
-            options[:port] = second if second
-          end
+        if arg == "--"
+          positional.concat(argv[i..])
+          break
         end
 
-        opts.on("--unix PATH", "Unix domain socket path to listen on") do |val|
-          options[:unix] = val
+        unless arg.start_with?("-") && arg.length > 1
+          positional << arg
+          next
         end
 
-        opts.on("--tls-cert PATH", "Path to PEM TLS certificate chain") do |val|
-          options[:tls_cert] = val
-        end
-
-        opts.on("--tls-key PATH", "Path to PEM TLS private key") do |val|
-          options[:tls_key] = val
-        end
-
-        opts.on("-o", "--host HOST", "Host to listen on (default: 127.0.0.1)") do |val|
-          options[:host] = val
-        end
-
-        opts.on("-p", "--port PORT", Integer, "Port to listen on (default: 9292)") do |val|
-          options[:port] = Ferrox::Configuration.validate_port(val)
-        end
-
-        opts.on("-w", "--workers N", Integer, "Number of worker Ractors/threads (default: 8)") do |val|
-          options[:workers] = Ferrox::Configuration.validate_positive_int("workers", val)
-        end
-
-        opts.on("-m", "--mode MODE", "Concurrency mode: ractor, threaded, or auto (default: ractor)") do |val|
-          options[:mode] = Ferrox::Configuration.validate_mode(val)
-        end
-
-        opts.on("-C", "--config PATH", "Path to Ferrox configuration file") do |val|
-          options[:config_file] = val
-        end
-
-        opts.on("-P", "--pidfile PATH", "Path to PID file") do |val|
-          options[:pidfile] = val
-        end
-
-        opts.on("--max-connections N", Integer, "Maximum concurrent connections (default: 1024)") do |val|
-          options[:max_connections] = Ferrox::Configuration.validate_positive_int("max_connections", val)
-        end
-
-        opts.on("--queue-depth N", Integer, "Maximum accept queue depth (default: 1024)") do |val|
-          options[:queue_depth] = Ferrox::Configuration.validate_positive_int("queue_depth", val)
-        end
-
-        opts.on("--header-timeout SEC", Float, "Request header timeout in seconds (default: 5.0)") do |val|
-          options[:header_timeout] = Ferrox::Configuration.validate_non_negative_float("header_timeout", val)
-        end
-
-        opts.on("--keepalive-timeout SEC", Float, "Keep-alive idle timeout in seconds (default: 30.0)") do |val|
-          options[:keepalive_timeout] = Ferrox::Configuration.validate_non_negative_float("keepalive_timeout", val)
-        end
-
-        opts.on("--request-timeout SEC", Float, "Request execution timeout in seconds (default: 30.0)") do |val|
-          options[:request_timeout] = Ferrox::Configuration.validate_non_negative_float("request_timeout", val)
-        end
-
-        opts.on("--[no-]log-requests", "Log each request to stderr") do |val|
-          options[:log_requests] = val
-        end
-
-        opts.on("-v", "--version", "Print version and exit") do
+        if arg == "-v" || arg == "--version"
           options[:action] = :version
+          next
         end
 
-        opts.on("-h", "--help", "Show this help message and exit") do
+        if arg == "-h" || arg == "--help"
           options[:action] = :help
+          next
         end
+
+        if arg == "--log-requests"
+          options[:log_requests] = true
+          next
+        end
+
+        if arg == "--no-log-requests"
+          options[:log_requests] = false
+          next
+        end
+
+        flag, val, i = extract_flag_and_value(arg, argv, i)
+        apply_option(options, flag, val)
       end
 
-      parser.parse!(args)
+      options[:help_text] = HELP_TEXT if options[:action] == :help
 
-      if options[:action] == :help
-        options[:help_text] = parser.to_s
+      if positional.size > 1
+        raise ArgumentError, "unexpected extra arguments: #{positional[1..].join(' ')}"
       end
 
-      if args.size > 1
-        raise ArgumentError, "unexpected extra arguments: #{args[1..].join(' ')}"
-      end
-
-      options[:rackup_file] = args.first || "config.ru"
+      options[:rackup_file] = positional.first || "config.ru"
       options[:action] ||= :run
 
       if !options.key?(:port) && !options.key?(:config_file) && env && env["PORT"] && !env["PORT"].empty?
@@ -131,6 +133,78 @@ module Ferrox
 
       options
     end
+
+    def self.extract_flag_and_value(arg, argv, idx)
+      if arg.start_with?("--")
+        eq = arg.index("=")
+        if eq
+          flag = arg[0...eq]
+          raise ArgumentError, "invalid option: #{arg}" unless VALUE_FLAGS.include?(flag)
+
+          return [flag, arg[(eq + 1)..], idx]
+        end
+
+        raise ArgumentError, "invalid option: #{arg}" unless VALUE_FLAGS.include?(arg)
+        raise ArgumentError, "missing argument: #{arg}" if idx >= argv.length
+
+        return [arg, argv[idx], idx + 1]
+      end
+
+      short = arg[0, 2]
+      long = SHORT_VALUE_FLAGS[short]
+      raise ArgumentError, "invalid option: #{arg}" unless long
+
+      if arg.length > 2
+        [long, arg[2..], idx]
+      elsif idx < argv.length
+        [long, argv[idx], idx + 1]
+      else
+        raise ArgumentError, "missing argument: #{short}"
+      end
+    end
+    private_class_method :extract_flag_and_value
+
+    def self.apply_option(options, flag, val)
+      case flag
+      when "--bind"
+        first, second = Ferrox::Configuration.parse_bind(val)
+        if first == :unix
+          options[:unix] = second
+        else
+          options[:host] = first
+          options[:port] = second if second
+        end
+      when "--unix"
+        options[:unix] = val
+      when "--tls-cert"
+        options[:tls_cert] = val
+      when "--tls-key"
+        options[:tls_key] = val
+      when "--host"
+        options[:host] = val
+      when "--port"
+        options[:port] = Ferrox::Configuration.validate_port(Integer(val, 10))
+      when "--workers"
+        options[:workers] = Ferrox::Configuration.validate_positive_int("workers", Integer(val, 10))
+      when "--mode"
+        options[:mode] = Ferrox::Configuration.validate_mode(val)
+      when "--config"
+        options[:config_file] = val
+      when "--pidfile"
+        options[:pidfile] = val
+      when "--max-connections"
+        options[:max_connections] = Ferrox::Configuration.validate_positive_int("max_connections", Integer(val, 10))
+      when "--queue-depth"
+        options[:queue_depth] = Ferrox::Configuration.validate_positive_int("queue_depth", Integer(val, 10))
+      when "--header-timeout"
+        options[:header_timeout] = Ferrox::Configuration.validate_non_negative_float("header_timeout", Float(val))
+      when "--keepalive-timeout"
+        options[:keepalive_timeout] = Ferrox::Configuration.validate_non_negative_float("keepalive_timeout", Float(val))
+      when "--request-timeout"
+        options[:request_timeout] = Ferrox::Configuration.validate_non_negative_float("request_timeout", Float(val))
+      end
+    end
+    private_class_method :apply_option
 
     def self.run(argv = ARGV, env = ENV, stdout: $stdout, stderr: $stderr)
       options = parse(argv, env)
@@ -162,7 +236,7 @@ module Ferrox
       server = Ferrox::Server.new(app, **server_opts)
       server.run
       0
-    rescue OptionParser::ParseError, ArgumentError => e
+    rescue ArgumentError => e
       stderr.puts("ferrox: #{e.message}")
       1
     end
