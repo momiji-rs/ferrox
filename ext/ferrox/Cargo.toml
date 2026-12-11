@@ -11,7 +11,7 @@ ferrox-core = { path = "../../crates/ferrox-core" }
 magnus = { version = "0.9", features = ["rb-sys"] }
 rb-sys = "0.9"
 mio = { version = "1", features = ["os-poll", "net"] }
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "0.1", default-features = false, features = ["local_dynamic_tls"] }
 parking_lot = "0.12"
 socket2 = "0.5"
 itoa = "1.0"
