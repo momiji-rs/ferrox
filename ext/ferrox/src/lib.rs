@@ -193,6 +193,18 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
         "control_record_rss_rotation",
         function!(control::control_record_rss_rotation, 1),
     )?;
+    native.define_singleton_method(
+        "control_set_fork_worker",
+        function!(control::control_set_fork_worker, 2),
+    )?;
+    native.define_singleton_method(
+        "control_take_refork",
+        function!(control::control_take_refork, 1),
+    )?;
+    native.define_singleton_method(
+        "control_record_refork",
+        function!(control::control_record_refork, 1),
+    )?;
     native.define_singleton_method("control_stop", function!(control::control_stop, 1))?;
     native.define_singleton_method(
         "control_detach_in_child",

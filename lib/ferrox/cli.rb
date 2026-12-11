@@ -16,6 +16,8 @@ module Ferrox
       tls_verify_client
       processes
       preload_app
+      nakayoshi_fork
+      fork_worker
       directory
       workers
       mode
@@ -55,6 +57,8 @@ module Ferrox
           -p, --port PORT                  Port to listen on (default: 9292)
           -n, --processes N                Number of pre-forked worker processes (default: 1)
               --[no-]preload               Preload app in master before forking (default: true)
+              --[no-]nakayoshi-fork        Compact CoW heap before forking cluster workers
+              --[no-]fork-worker[=N]       Fork siblings from warmed worker 0 (default N=1000, 0=manual)
               --directory PATH             Working directory for worker processes (resolves symlinks)
           -w, --workers N                  Number of worker Ractors/threads per process (default: 8)
           -m, --mode MODE                  Concurrency mode: ractor, threaded, or auto (default: ractor)
@@ -177,6 +181,31 @@ module Ferrox
 
         if arg == "--no-preload"
           options[:preload_app] = false
+          next
+        end
+
+        if arg == "--nakayoshi-fork"
+          options[:nakayoshi_fork] = true
+          next
+        end
+
+        if arg == "--no-nakayoshi-fork"
+          options[:nakayoshi_fork] = false
+          next
+        end
+
+        if arg == "--fork-worker"
+          options[:fork_worker] = Ferrox::Configuration.validate_fork_worker(true)
+          next
+        end
+
+        if arg == "--no-fork-worker"
+          options[:fork_worker] = false
+          next
+        end
+
+        if arg.start_with?("--fork-worker=")
+          options[:fork_worker] = Ferrox::Configuration.validate_fork_worker(arg.split("=", 2)[1])
           next
         end
 

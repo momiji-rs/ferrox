@@ -176,6 +176,9 @@ pub struct MasterControlState {
     pub phased_restart_requested: AtomicBool,
     pub phased_restarting: AtomicBool,
     pub phased_restarts: AtomicU64,
+    pub fork_worker_enabled: AtomicBool,
+    pub refork_requested: AtomicBool,
+    pub reforks: AtomicU64,
     pub watchdog_kills: AtomicU64,
     pub rss_rotations: AtomicU64,
     pub alive_children: AtomicUsize,
@@ -481,6 +484,9 @@ pub fn control_start_master(
         phased_restart_requested: AtomicBool::new(false),
         phased_restarting: AtomicBool::new(false),
         phased_restarts: AtomicU64::new(0),
+        fork_worker_enabled: AtomicBool::new(false),
+        refork_requested: AtomicBool::new(false),
+        reforks: AtomicU64::new(0),
         watchdog_kills: AtomicU64::new(0),
         rss_rotations: AtomicU64::new(0),
         alive_children: AtomicUsize::new(0),
@@ -581,6 +587,33 @@ pub fn control_record_rss_rotation(control_id: u64) -> Value {
     if let Some(state) = control_registry().lock().get(&control_id).cloned() {
         if let ControlTarget::Master(ref master) = state.target {
             master.rss_rotations.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    Ruby::get().unwrap().qnil().as_value()
+}
+
+pub fn control_set_fork_worker(control_id: u64, enabled: bool) -> Value {
+    if let Some(state) = control_registry().lock().get(&control_id).cloned() {
+        if let ControlTarget::Master(ref master) = state.target {
+            master.fork_worker_enabled.store(enabled, Ordering::Release);
+        }
+    }
+    Ruby::get().unwrap().qnil().as_value()
+}
+
+pub fn control_take_refork(control_id: u64) -> bool {
+    if let Some(state) = control_registry().lock().get(&control_id).cloned() {
+        if let ControlTarget::Master(ref master) = state.target {
+            return master.refork_requested.swap(false, Ordering::AcqRel);
+        }
+    }
+    false
+}
+
+pub fn control_record_refork(control_id: u64) -> Value {
+    if let Some(state) = control_registry().lock().get(&control_id).cloned() {
+        if let ControlTarget::Master(ref master) = state.target {
+            master.reforks.fetch_add(1, Ordering::Relaxed);
         }
     }
     Ruby::get().unwrap().qnil().as_value()
@@ -1006,6 +1039,49 @@ fn build_response_for_request(req_bytes: &[u8], state: &ControlState) -> Vec<u8>
         return handle_scale_request(raw_target, state);
     }
 
+    if path == "/refork" {
+        if let Some(err) = require_post_authorized(method, state.token.as_deref(), bearer_token) {
+            return err;
+        }
+        return match &state.target {
+            ControlTarget::Single { .. } => build_http_response(
+                400,
+                "Bad Request",
+                "application/json",
+                "{\"error\":\"refork requires fork_worker mode with processes > 1\"}\n",
+                false,
+            ),
+            ControlTarget::Master(master) => {
+                if !master.fork_worker_enabled.load(Ordering::Acquire) {
+                    build_http_response(
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        "{\"error\":\"refork requires fork_worker mode\"}\n",
+                        false,
+                    )
+                } else if master.draining.load(Ordering::Acquire) {
+                    build_http_response(
+                        503,
+                        "Service Unavailable",
+                        "application/json",
+                        "{\"error\":\"server is draining\"}\n",
+                        false,
+                    )
+                } else {
+                    master.refork_requested.store(true, Ordering::Release);
+                    build_http_response(
+                        202,
+                        "Accepted",
+                        "application/json",
+                        "{\"status\":\"reforking\"}\n",
+                        false,
+                    )
+                }
+            }
+        };
+    }
+
     if path == "/phased-restart" {
         if let Some(err) = require_post_authorized(method, state.token.as_deref(), bearer_token) {
             return err;
@@ -1249,7 +1325,7 @@ fn render_stats_json(target: &ControlTarget) -> String {
             let cur_processes = master.processes.load(Ordering::Acquire);
             let _ = write!(
                 out,
-                ",\"port\":{},\"uptime\":{:.3},\"rss_bytes\":{},\"processes\":{},\"workers\":{},\"total_workers\":{},\"alive_children\":{},\"respawns\":{},\"phased_restarts\":{},\"phased_restarting\":{},\"watchdog_kills\":{},\"rss_rotations\":{}",
+                ",\"port\":{},\"uptime\":{:.3},\"rss_bytes\":{},\"processes\":{},\"workers\":{},\"total_workers\":{},\"alive_children\":{},\"respawns\":{},\"phased_restarts\":{},\"phased_restarting\":{},\"reforks\":{},\"watchdog_kills\":{},\"rss_rotations\":{}",
                 master.port,
                 uptime,
                 rss_bytes,
@@ -1260,6 +1336,7 @@ fn render_stats_json(target: &ControlTarget) -> String {
                 master.respawns.load(Ordering::Relaxed),
                 master.phased_restarts.load(Ordering::Relaxed),
                 master.phased_restarting.load(Ordering::Relaxed),
+                master.reforks.load(Ordering::Relaxed),
                 master.watchdog_kills.load(Ordering::Relaxed),
                 master.rss_rotations.load(Ordering::Relaxed),
             );
@@ -1612,6 +1689,17 @@ fn render_prometheus_metrics(target: &ControlTarget) -> String {
                 out,
                 "ferrox_phased_restarts_total {}",
                 master.phased_restarts.load(Ordering::Relaxed)
+            );
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_reforks_total",
+                "Total completed zero-downtime worker-0 reforks.",
+                "counter",
+            );
+            let _ = writeln!(
+                out,
+                "ferrox_reforks_total {}",
+                master.reforks.load(Ordering::Relaxed)
             );
             write_prom_metric_header(
                 &mut out,

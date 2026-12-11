@@ -495,6 +495,10 @@ module Ferrox
       tls_verify_client: nil,
       before_fork: nil,
       after_fork: nil,
+      nakayoshi_fork: false,
+      fork_worker: false,
+      before_refork: nil,
+      after_refork: nil,
       before_phased_restart: nil,
       after_phased_restart: nil,
       before_hot_restart: nil,
@@ -505,6 +509,7 @@ module Ferrox
     attr_reader :host, :port, :ports, :processes, :max_processes, :workers, :max_workers, :mode,
                 :fiber_scheduler, :pidfile, :state_path, :unix, :tls_cert, :tls_key, :tls_ca, :tls_verify_client,
                 :child_pids, :control_bind, :control_port, :preload_app, :directory, :phased_restarts,
+                :nakayoshi_fork, :fork_worker, :reforks,
                 :worker_timeout, :max_worker_rss, :watchdog_kills, :rss_rotations,
                 :inherited_listeners, :restart_command, :restart_file, :file_restarts,
                 :tls_handshake_timeout, :shutdown_timeout, :body_timeout, :max_body_size
@@ -559,6 +564,10 @@ module Ferrox
       tls_verify_client: UNSET,
       before_fork: UNSET,
       after_fork: UNSET,
+      nakayoshi_fork: UNSET,
+      fork_worker: UNSET,
+      before_refork: UNSET,
+      after_refork: UNSET,
       before_phased_restart: UNSET,
       after_phased_restart: UNSET,
       before_hot_restart: UNSET,
@@ -688,6 +697,11 @@ module Ferrox
 
       @before_fork = normalize_hooks(resolve.call(before_fork, :before_fork))
       @after_fork = normalize_hooks(resolve.call(after_fork, :after_fork))
+      @nakayoshi_fork = !!resolve.call(nakayoshi_fork, :nakayoshi_fork)
+      @fork_worker_requests = Ferrox::Configuration.validate_fork_worker(resolve.call(fork_worker, :fork_worker))
+      @fork_worker = (@fork_worker_requests != false) && @multiprocess
+      @before_refork = normalize_hooks(resolve.call(before_refork, :before_refork))
+      @after_refork = normalize_hooks(resolve.call(after_refork, :after_refork))
       @before_phased_restart = normalize_hooks(resolve.call(before_phased_restart, :before_phased_restart))
       @after_phased_restart = normalize_hooks(resolve.call(after_phased_restart, :after_phased_restart))
       @before_hot_restart = normalize_hooks(resolve.call(before_hot_restart, :before_hot_restart))
@@ -792,6 +806,17 @@ module Ferrox
       @stopping = false
       @respawns = 0
       @phased_restarts = 0
+      @reforks = 0
+      @refork_requested = false
+      @refork_in_progress = false
+      @refork_mutex = Mutex.new
+      @refork_cv = ConditionVariable.new
+      @refork_cmd_r = nil
+      @refork_cmd_w = nil
+      @refork_evt_r = nil
+      @refork_evt_w = nil
+      @refork_evt_buf = +"".b
+      @refork_pausing = false
       @watchdog_kills = 0
       @rss_rotations = 0
       @child_watchdog_state = {}
@@ -967,6 +992,7 @@ module Ferrox
           pids: live_pids,
           respawns: @respawns,
           phased_restarts: @phased_restarts,
+          reforks: @reforks,
           file_restarts: @file_restarts,
           watchdog_kills: @watchdog_kills,
           rss_rotations: @rss_rotations,
@@ -1071,6 +1097,7 @@ module Ferrox
         end
 
         wake_scale_poller!
+        @refork_mutex.synchronize { @refork_cv.broadcast }
         invoke_main_hook(@before_shutdown, self) if do_shutdown_hook
         if ctrl_id
           live = @workers_mutex.synchronize { @child_pids.compact }
@@ -1188,6 +1215,37 @@ module Ferrox
       @stop_thread&.join
       remove_pidfile!
       remove_state_file!
+    end
+
+    def refork(timeout: 30.0)
+      unless @fork_worker
+        raise ArgumentError, "refork requires fork_worker mode with processes > 1"
+      end
+
+      @refork_mutex.synchronize do
+        return false if @stopping || @refork_cmd_w.nil?
+
+        prev = @reforks
+        unless @refork_in_progress
+          @refork_in_progress = true
+          begin
+            @refork_cmd_w.write("REFORK\n")
+            @refork_cmd_w.flush
+          rescue IOError, Errno::EPIPE
+            @refork_in_progress = false
+            return false
+          end
+        end
+
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + Float(timeout)
+        while @reforks <= prev && !@stopping
+          rem = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          break if rem <= 0
+
+          @refork_cv.wait(@refork_mutex, rem)
+        end
+        @reforks > prev
+      end
     end
 
     def phased_restart(grace_timeout: nil)
@@ -2294,10 +2352,11 @@ module Ferrox
       Native.wait_workers_ready(@server_id)
     end
 
-    def fork_child_process(idx, fd_for_child, ctrl_id, cm_id, extra_binds: nil, metrics_slot: nil)
+    def fork_child_process(idx, fd_for_child, ctrl_id, cm_id, extra_binds: nil, metrics_slot: nil, after_refork_hook: false)
       ready_r, ready_w = IO.pipe
       pid = Process.fork do
         ready_r.close
+        close_refork_pipes!
         close_scale_wakeup_pipe!
         Native.control_detach_in_child(ctrl_id) if ctrl_id
         @control_id = nil
@@ -2305,6 +2364,7 @@ module Ferrox
         @cluster_metrics_id = nil
         @processes = 1
         @multiprocess = false
+        @fork_worker = false
         @child_pids = nil
         @draining_pids = nil
         @child_watchdog_state = nil
@@ -2322,11 +2382,13 @@ module Ferrox
         @before_shutdown = nil
         @after_stopped = nil
         @on_worker_exit = nil
+        @before_refork = nil
         @before_phased_restart = nil
         @after_phased_restart = nil
         Dir.chdir(File.realpath(@directory)) if @directory && !@directory.empty?
         load_deferred_app! if @app.nil?
         trap_child_signals
+        invoke_main_hook(@after_refork, idx) if after_refork_hook
         invoke_main_hook(@after_fork, idx)
         init_scale_wakeup_pipe!
         start_single_process(
@@ -2392,6 +2454,7 @@ module Ferrox
           break if @stopping
 
           process_pending_scale_events!
+          process_refork_events! if @fork_worker
           check_child_health!
           check_restart_file!
 
@@ -2402,6 +2465,11 @@ module Ferrox
           end
           if @control_id && Native.control_take_hot_restart(@control_id)
             trigger_hot_restart_async!
+          end
+
+          if @fork_worker && (@refork_requested || (@control_id && Native.control_take_refork(@control_id)))
+            @refork_requested = false
+            request_worker_zero_refork!
           end
 
           if @phased_restart_requested || (@control_id && Native.control_take_phased_restart(@control_id))
@@ -2438,6 +2506,45 @@ module Ferrox
 
             invoke_main_hook(@on_worker_exit, idx, status)
             next if @stopping
+
+            if @fork_worker && idx.zero?
+              stale_siblings = @workers_mutex.synchronize do
+                rem = @child_pids[1..].compact
+                @child_pids.fill(nil)
+                @respawns += 1
+                rem
+              end
+              stale_siblings.each do |spid|
+                Process.kill("KILL", spid) rescue nil
+              end
+              close_refork_pipes!
+              @cluster_metrics_id && @processes.times do |slot_idx|
+                Native.cluster_metrics_bank_slot(@cluster_metrics_id, slot_idx)
+              end
+              if @control_id
+                Native.control_update_master(@control_id, true, false, @respawns, [])
+              end
+              delay = @child_backoff.next_delay(0)
+              if delay > 0
+                deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + delay
+                while !@stopping && (rem = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)) > 0
+                  sleep(rem < 0.02 ? rem : 0.02)
+                end
+              end
+              break if @stopping
+
+              begin
+                @child_pids = boot_fork_worker_cluster!(@master_listener_fd, @control_id, @cluster_metrics_id)
+                if @control_id
+                  live = @workers_mutex.synchronize { @child_pids.compact }
+                  Native.control_update_master(@control_id, true, false, @respawns, live)
+                end
+                write_state_file! if @state_file_owned
+              rescue StandardError => e
+                warn("[ferrox] worker-0 respawn failed: #{e.class}: #{e.message}")
+              end
+              next
+            end
 
             @workers_mutex.synchronize do
               @child_pids[idx] = nil if @child_pids
@@ -2517,21 +2624,27 @@ module Ferrox
       end
 
       invoke_main_hook(@before_fork)
+      perform_nakayoshi_gc! if @nakayoshi_fork && @preload_app
 
       @child_pids = Array.new(@processes)
       fd_for_child = @master_listener_fd
       ctrl_id = @control_id
       cm_id = @cluster_metrics_id
 
-      @processes.times do |idx|
-        @child_pids[idx] = fork_child_process(
-          idx,
-          fd_for_child,
-          ctrl_id,
-          cm_id,
-          extra_binds: @master_extra_binds
-        )
-        @child_backoff.record_boot(idx)
+      if @fork_worker
+        Native.control_set_fork_worker(@control_id, true) if @control_id
+        @child_pids = boot_fork_worker_cluster!(fd_for_child, ctrl_id, cm_id)
+      else
+        @processes.times do |idx|
+          @child_pids[idx] = fork_child_process(
+            idx,
+            fd_for_child,
+            ctrl_id,
+            cm_id,
+            extra_binds: @master_extra_binds
+          )
+          @child_backoff.record_boot(idx)
+        end
       end
 
       write_pidfile!
@@ -2553,9 +2666,9 @@ module Ferrox
 
       hb_interval = [[(@worker_timeout || 2.0) / 4.0, 0.05].max, 0.5].min
       @child_heartbeat_thread = Thread.new do
-        until @stopping
+        until @stopping || @refork_pausing
           IO.select([@scale_wakeup_r], nil, nil, hb_interval) rescue nil
-          break if @stopping || @server_id.nil?
+          break if @stopping || @refork_pausing || @server_id.nil?
 
           Native.server_heartbeat(@server_id)
         end
@@ -2576,6 +2689,8 @@ module Ferrox
 
       children.each do |c|
         idx = c[:index]
+        next if @fork_worker && idx > 0
+
         cur_pid = @workers_mutex.synchronize { idx < @processes ? @child_pids[idx] : nil }
         next unless cur_pid && cur_pid > 0 && c[:pid] == cur_pid
 
@@ -2710,8 +2825,8 @@ module Ferrox
       end
     end
 
-    def stop_multiprocess_children(pids, listener_fd, extra_binds = [], force: false)
-      unless force
+    def stop_direct_children(pids, force: false)
+      if !force
         pids.each do |pid|
           Process.kill("TERM", pid)
         rescue Errno::ESRCH, Errno::ECHILD
@@ -2742,6 +2857,16 @@ module Ferrox
       rescue Errno::ECHILD, Errno::EINTR
         nil
       end
+    end
+
+    def stop_multiprocess_children(pids, listener_fd, extra_binds = [], force: false)
+      if @fork_worker
+        stop_fork_worker_cluster(pids, force: force)
+      else
+        stop_direct_children(pids, force: force)
+      end
+
+      close_refork_pipes! if @fork_worker
 
       Native.close_fd(listener_fd) unless listener_fd.nil?
       if @inherited_listeners
@@ -2827,6 +2952,7 @@ module Ferrox
         end
       end
       Signal.trap("USR2", "IGNORE") if Signal.list.key?("USR2")
+      Signal.trap("URG", "IGNORE") if Signal.list.key?("URG")
       Signal.trap("TTIN", "IGNORE") if Signal.list.key?("TTIN")
       Signal.trap("TTOU", "IGNORE") if Signal.list.key?("TTOU")
     end
@@ -2856,6 +2982,11 @@ module Ferrox
         if Signal.list.key?("USR2")
           Signal.trap("USR2") do
             @phased_restart_requested = true
+          end
+        end
+        if Signal.list.key?("URG")
+          Signal.trap("URG") do
+            @refork_requested = true if @fork_worker
           end
         end
         trap_scale_signals!
@@ -3210,6 +3341,414 @@ module Ferrox
       end
       write_state_file! if @state_file_owned
       target
+    end
+
+    def perform_nakayoshi_gc!
+      3.times { GC.start }
+      GC.compact if GC.respond_to?(:compact)
+    end
+
+    def close_refork_pipes!
+      [@refork_cmd_r, @refork_cmd_w, @refork_evt_r, @refork_evt_w].each do |io|
+        io&.close unless io&.closed?
+      rescue IOError
+        nil
+      end
+      @refork_cmd_r = nil
+      @refork_cmd_w = nil
+      @refork_evt_r = nil
+      @refork_evt_w = nil
+      @refork_evt_buf = +"".b
+    end
+
+    def boot_fork_worker_cluster!(fd_for_child, ctrl_id, cm_id)
+      require "json"
+      @refork_cmd_r, @refork_cmd_w = IO.pipe
+      @refork_evt_r, @refork_evt_w = IO.pipe
+      @refork_evt_buf = +"".b
+      extra_binds = @master_extra_binds
+
+      w0_pid = Process.fork do
+        @refork_cmd_w&.close
+        @refork_cmd_w = nil
+        @refork_evt_r&.close
+        @refork_evt_r = nil
+        close_scale_wakeup_pipe!
+        Native.control_detach_in_child(ctrl_id) if ctrl_id
+        @control_id = nil
+        @control_port = nil
+        @pidfile = nil
+        @pidfile_owned = false
+        @state_path = nil
+        @state_file_owned = false
+        @restart_file = nil
+        @after_boot = nil
+        @before_shutdown = nil
+        @after_stopped = nil
+        @on_worker_exit = nil
+        @before_phased_restart = nil
+        @after_phased_restart = nil
+        run_worker_zero_loop(fd_for_child, cm_id, extra_binds)
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        warn("[ferrox] worker-0 process error: #{e.class}: #{e.message}")
+        exit!(1)
+      end
+
+      @refork_cmd_r&.close
+      @refork_cmd_r = nil
+      @refork_evt_w&.close
+      @refork_evt_w = nil
+
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 30.0
+      line_buf = +"".b
+      loop do
+        rem = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        if rem <= 0
+          Process.kill("KILL", w0_pid) rescue nil
+          Process.waitpid(w0_pid) rescue nil
+          raise "Timed out waiting for ferrox worker-0 cluster boot"
+        end
+        next unless IO.select([@refork_evt_r], nil, nil, rem)
+
+        chunk = @refork_evt_r.readpartial(4096)
+        line_buf << chunk
+        if (nl = line_buf.index("\n"))
+          first_line = line_buf.byteslice(0, nl)
+          rest = line_buf.byteslice((nl + 1)..-1)
+          @refork_evt_buf << rest if rest && !rest.empty?
+          msg = JSON.parse(first_line)
+          pids = msg["pids"].map(&:to_i)
+          @processes.times { |i| @child_backoff.record_boot(i) }
+          return pids
+        end
+      rescue EOFError
+        Process.waitpid(w0_pid) rescue nil
+        raise "ferrox worker-0 failed during startup"
+      end
+    end
+
+    def request_worker_zero_refork!
+      return if @stopping || @refork_cmd_w.nil?
+
+      already = @refork_mutex.synchronize do
+        if @refork_in_progress
+          true
+        else
+          @refork_in_progress = true
+          false
+        end
+      end
+      return if already
+
+      @refork_cmd_w.write("REFORK\n")
+      @refork_cmd_w.flush
+    rescue IOError, Errno::EPIPE => e
+      @refork_mutex.synchronize { @refork_in_progress = false }
+      warn("[ferrox] refork request failed: #{e.class}: #{e.message}")
+    end
+
+    def process_refork_events!
+      return unless @refork_evt_r && !@refork_evt_r.closed?
+
+      require "json"
+      loop do
+        chunk = @refork_evt_r.read_nonblock(4096)
+        @refork_evt_buf << chunk
+      end
+    rescue IO::WaitReadable, EOFError, IOError
+      nil
+    ensure
+      while @refork_evt_buf && (nl = @refork_evt_buf.index("\n"))
+        line = @refork_evt_buf.byteslice(0, nl)
+        rest = @refork_evt_buf.byteslice((nl + 1)..-1)
+        @refork_evt_buf = rest ? +rest : +"".b
+        msg = (JSON.parse(line) rescue nil)
+        next unless msg.is_a?(Hash)
+
+        pids = Array(msg["pids"]).map(&:to_i)
+        case msg["event"]
+        when "reforked"
+          @workers_mutex.synchronize do
+            @child_pids = pids
+            pids.each_index { |i| @child_backoff.record_boot(i) }
+          end
+          @refork_mutex.synchronize do
+            @reforks += 1
+            @refork_in_progress = false
+            @refork_cv.broadcast
+          end
+          Native.control_record_refork(@control_id) if @control_id
+          if @control_id
+            Native.control_update_master(@control_id, true, false, @respawns, pids.compact)
+          end
+          write_state_file! if @state_file_owned
+        when "pids"
+          @workers_mutex.synchronize do
+            @child_pids = pids
+            @respawns += 1 if msg["respawned"]
+          end
+          if @control_id
+            Native.control_update_master(@control_id, true, false, @respawns, pids.compact)
+          end
+        end
+      end
+    end
+
+    def stop_fork_worker_cluster(pids, force:)
+      w0_pid = pids.first
+      if force
+        pids.each do |pid|
+          Process.kill("KILL", pid)
+        rescue Errno::ESRCH, Errno::ECHILD
+          nil
+        end
+        if w0_pid
+          Process.waitpid(w0_pid) rescue nil
+        end
+        return
+      end
+
+      if w0_pid
+        Process.kill("TERM", w0_pid) rescue nil
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @shutdown_timeout + 4.0
+        loop do
+          reaped = begin
+            Process.waitpid(w0_pid, Process::WNOHANG)
+          rescue Errno::ECHILD
+            w0_pid
+          end
+          return if reaped
+          break if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+
+          sleep 0.02
+        end
+      end
+
+      pids.each do |pid|
+        Process.kill("KILL", pid)
+      rescue Errno::ESRCH, Errno::ECHILD
+        nil
+      end
+      if w0_pid
+        Process.waitpid(w0_pid) rescue nil
+      end
+    end
+
+    def emit_worker_zero_event(evt_w, payload)
+      require "json"
+      evt_w.write("#{JSON.generate(payload)}\n")
+      evt_w.flush
+    rescue IOError, Errno::EPIPE
+      nil
+    end
+
+    def stop_worker_zero_runtime!
+      sid = @server_id
+      return unless sid
+
+      @refork_pausing = true
+      @server_id = nil
+      exit_ch = @exit_channel
+      @exit_channel = nil
+      sup_thread = @worker_supervisor_thread
+      @worker_supervisor_thread = nil
+      hb_thread = @child_heartbeat_thread
+      @child_heartbeat_thread = nil
+
+      Native.mark_draining(sid)
+      if @scale_wakeup_w && !@scale_wakeup_w.closed?
+        @scale_wakeup_w.write_nonblock("H") rescue nil
+      end
+      hb_thread&.join
+      if @scale_wakeup_r && !@scale_wakeup_r.closed?
+        loop { @scale_wakeup_r.read_nonblock(64) } rescue nil
+      end
+
+      if exit_ch
+        begin
+          if exit_ch.is_a?(Ractor::Port)
+            exit_ch.send(:stop)
+          else
+            exit_ch.push(:stop)
+          end
+        rescue StandardError
+          nil
+        end
+        exit_ch.close rescue nil
+      end
+      sup_thread&.join
+
+      Native.server_stop(sid)
+      ractor_list, thread_list = @workers_mutex.synchronize do
+        r = @ractors.compact
+        @ractors.clear
+        t = @threads.compact
+        @threads.clear
+        [r, t]
+      end
+      ractor_list.each(&:join)
+      thread_list.each(&:join)
+      @draining_server_id = nil
+      @refork_pausing = false
+    end
+
+    def start_worker_zero_runtime(fd_for_child, cm_id, extra_binds)
+      start_single_process(
+        listener_fd: fd_for_child,
+        shared_listener: true,
+        extra_binds: extra_binds,
+        cluster_metrics_id: cm_id,
+        child_index: 0
+      )
+      Native.server_heartbeat(@server_id)
+      start_child_heartbeat_thread
+    end
+
+    def perform_worker_zero_refork!(sibling_pids, fd_for_child, cm_id, extra_binds, evt_w)
+      stop_worker_zero_runtime!
+      invoke_main_hook(@before_refork)
+      perform_nakayoshi_gc!
+
+      new_siblings = Array.new(sibling_pids.size)
+      old_slots = Array.new(sibling_pids.size)
+
+      (1...@processes).each do |idx|
+        sidx = idx - 1
+        shadow_slot = cm_id ? Native.cluster_metrics_shadow_slot(cm_id, idx) : nil
+        new_siblings[sidx] = fork_child_process(
+          idx,
+          fd_for_child,
+          nil,
+          cm_id,
+          extra_binds: extra_binds,
+          metrics_slot: shadow_slot,
+          after_refork_hook: true
+        )
+        old_slots[sidx] = cm_id ? Native.cluster_metrics_promote_shadow(cm_id, idx) : nil
+      end
+
+      old_siblings = sibling_pids.dup
+      sibling_pids.replace(new_siblings)
+
+      Native.cluster_metrics_bank_slot(cm_id, 0) if cm_id
+      start_worker_zero_runtime(fd_for_child, cm_id, extra_binds)
+      invoke_main_hook(@after_refork, 0)
+
+      emit_worker_zero_event(evt_w, { event: "reforked", pids: [Process.pid, *sibling_pids] })
+
+      old_siblings.each_with_index do |old_pid, sidx|
+        next unless old_pid
+
+        drain_or_kill_pid(old_pid, @shutdown_timeout + 2.0)
+        old_raw = old_slots[sidx]
+        Native.cluster_metrics_bank_raw_slot(cm_id, old_raw) if cm_id && !old_raw.nil?
+      end
+    end
+
+    def run_worker_zero_loop(fd_for_child, cm_id, extra_binds)
+      cmd_r = @refork_cmd_r
+      evt_w = @refork_evt_w
+      Dir.chdir(File.realpath(@directory)) if @directory && !@directory.empty?
+      load_deferred_app! if @app.nil?
+      invoke_main_hook(@after_fork, 0)
+      perform_nakayoshi_gc! if @nakayoshi_fork
+
+      @w0_stop_requested = false
+      @w0_halt_requested = false
+      %w[INT TERM].each do |sig|
+        Signal.trap(sig) { @w0_stop_requested = true }
+      end
+      Signal.trap("QUIT") { @w0_halt_requested = true } if Signal.list.key?("QUIT")
+      if Signal.list.key?("USR1")
+        Signal.trap("USR1") { Thread.new { $stderr.puts(format_stats_line) } }
+      end
+      %w[USR2 URG TTIN TTOU].each do |sig|
+        Signal.trap(sig, "IGNORE") if Signal.list.key?(sig)
+      end
+
+      init_scale_wakeup_pipe!
+      sibling_pids = (1...@processes).map do |idx|
+        fork_child_process(idx, fd_for_child, nil, cm_id, extra_binds: extra_binds)
+      end
+
+      start_worker_zero_runtime(fd_for_child, cm_id, extra_binds)
+      emit_worker_zero_event(evt_w, { event: "ready", pids: [Process.pid, *sibling_pids] })
+
+      auto_reforked = false
+      cmd_buf = +"".b
+
+      until @w0_stop_requested || @w0_halt_requested
+        IO.select([cmd_r], nil, nil, 0.05) rescue nil
+        break if @w0_stop_requested || @w0_halt_requested
+
+        refork_now = false
+        begin
+          loop do
+            chunk = cmd_r.read_nonblock(1024)
+            cmd_buf << chunk
+          end
+        rescue IO::WaitReadable
+          nil
+        rescue EOFError, IOError
+          @w0_stop_requested = true
+          break
+        end
+
+        while (nl = cmd_buf.index("\n"))
+          line = cmd_buf.byteslice(0, nl).strip
+          rest = cmd_buf.byteslice((nl + 1)..-1)
+          cmd_buf = rest ? +rest : +"".b
+          refork_now = true if line == "REFORK"
+        end
+
+        if refork_now
+          perform_worker_zero_refork!(sibling_pids, fd_for_child, cm_id, extra_binds, evt_w)
+          next
+        end
+
+        if @fork_worker_requests.positive? && !auto_reforked && @server_id
+          served = Native.server_stats(@server_id)[:requests_total]
+          if served >= @fork_worker_requests
+            auto_reforked = true
+            perform_worker_zero_refork!(sibling_pids, fd_for_child, cm_id, extra_binds, evt_w)
+            next
+          end
+        end
+
+        respawned_any = false
+        loop do
+          exited_pid, = begin
+            Process.waitpid2(-1, Process::WNOHANG)
+          rescue Errno::ECHILD, Errno::EINTR
+            nil
+          end
+          break unless exited_pid
+
+          sidx = sibling_pids.index(exited_pid)
+          next unless sidx && !@w0_stop_requested && !@w0_halt_requested
+
+          idx = sidx + 1
+          stop_worker_zero_runtime!
+          Native.cluster_metrics_bank_slot(cm_id, idx) if cm_id
+          sibling_pids[sidx] = fork_child_process(idx, fd_for_child, nil, cm_id, extra_binds: extra_binds)
+          Native.cluster_metrics_bank_slot(cm_id, 0) if cm_id
+          start_worker_zero_runtime(fd_for_child, cm_id, extra_binds)
+          respawned_any = true
+        end
+        if respawned_any
+          emit_worker_zero_event(evt_w, { event: "pids", pids: [Process.pid, *sibling_pids], respawned: true })
+        end
+      end
+
+      force = @w0_halt_requested
+      stop_direct_children(sibling_pids.compact, force: force) unless sibling_pids.empty?
+      Native.server_set_immediate_halt(@server_id) if force && @server_id
+      stop_worker_zero_runtime!
+      Native.close_fd(fd_for_child) if fd_for_child
+      extra_binds&.each { |eb| Native.close_fd(eb[:listener_fd]) if eb[:listener_fd] }
+      close_scale_wakeup_pipe!
+      close_refork_pipes!
+      exit!(0)
     end
 
     def ensure_pidfile_available!

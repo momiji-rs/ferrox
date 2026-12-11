@@ -245,6 +245,8 @@ bind "tcp://127.0.0.1:9292"
 processes 1          # set > 1 (e.g. 8) with workers 1 + mode :threaded for hybrid multi-process clustering
 # max_processes 16   # upper capacity bound for elastic process scaling (default: max(processes, 64))
 # preload_app false  # reload disk code per worker child on phased_restart / SIGUSR2
+# nakayoshi_fork true # run 4-pass GC compaction/sweep before fork to maximize CoW page sharing
+# fork_worker 1000   # fork siblings from warmed worker 0 after N requests (0 = manual /refork or SIGURG only)
 # directory "/srv/app/current"
 workers 8
 # max_workers 64     # upper capacity bound for single-process elastic worker scaling (default: max(workers, 64))
@@ -264,7 +266,7 @@ shutdown_timeout 30.0
 # max_worker_rss "512MB"
 pidfile "tmp/pids/ferrox.pid"
 state_path "tmp/pids/ferrox.state"
-control_bind "127.0.0.1:9293"   # or "unix:///tmp/ferrox-ctl.sock"; serves /live /ready /stats /metrics & POST /stop /halt /phased-restart /hot-restart /scale
+control_bind "127.0.0.1:9293"   # or "unix:///tmp/ferrox-ctl.sock"; serves /live /ready /stats /metrics & POST /stop /halt /phased-restart /refork /hot-restart /scale
 control_token ENV["FERROX_CONTROL_TOKEN"]
 log_requests false
 # Error reporting & full lifecycle hooks (repeatable; multiple registrations chain in order)
@@ -274,11 +276,14 @@ log_requests false
 # after_worker_boot { |worker_id| }
 # before_worker_shutdown { |worker_id| }
 # after_request_complete { |env, status| }
+# out_of_band { |_worker_id| GC.start(full_mark: false, immediate_sweep: true) } # runs after request drain before sleep
 # before_shutdown { |server| }
 # after_stopped { |server| }
 # on_worker_exit { |worker_idx, cause| }
 # before_fork { ActiveRecord::Base.connection_handler.clear_all_connections!(:all) }
 # after_fork { |_worker_idx| }
+# before_refork { |*_args| }
+# after_refork { |_worker_idx| }
 # before_phased_restart { |server| }
 # after_phased_restart { |server| }
 # before_hot_restart { |server| }
@@ -312,14 +317,15 @@ ws_app = Ractor.shareable_proc do |env|
 end
 ```
 
-Send `SIGUSR1` to inspect live metrics (`total`, `rejected`, `timed_out`, `in_flight`, `queue`, `conns`, `respawns`), `SIGUSR2` to trigger a rolling **zero-downtime phased restart** (`processes > 1`), `SIGTTIN` / `SIGTTOU` to dynamically scale worker threads/Ractors (single-process) or child processes (cluster) up or down by 1, inspect `server.stats` in Ruby, or enable the non-blocking `mio`-multiplexed native Rust **Control Plane** (`control_bind` / `--control-bind` and optional Bearer `control_token` / `--control-token`):
+Send `SIGUSR1` to inspect live metrics (`total`, `rejected`, `timed_out`, `in_flight`, `queue`, `conns`, `respawns`), `SIGUSR2` to trigger a rolling **zero-downtime phased restart** (`processes > 1`), `SIGURG` to trigger a **zero-downtime `fork_worker` sibling refork** (`fork_worker` mode), `SIGTTIN` / `SIGTTOU` to dynamically scale worker threads/Ractors (single-process) or child processes (cluster) up or down by 1, inspect `server.stats` in Ruby, or enable the non-blocking `mio`-multiplexed native Rust **Control Plane** (`control_bind` / `--control-bind` and optional Bearer `control_token` / `--control-token`):
 - **`/live`** & **`/ready`**: unauthenticated liveness and readiness probes (`503 {"status":"draining"}` immediately upon graceful shutdown, independent of the Ruby GVL or stalled control clients).
-- **`/stats`**: JSON server & per-worker/per-child saturation snapshot (`worker_status`, `children`, `rss_bytes`, `responses_aborted`, `respawns`, `phased_restarts`, `queue_wait_count`, `max_worker_busy_ms`). Multi-process clusters aggregate live metrics across double-buffered `mmap` shadow slots for strictly monotonic totals without double-counting during phased restarts.
-- **`/metrics`**: Full Prometheus exposition (`# HELP` / `# TYPE`) including `ferrox_request_queue_seconds` latency histogram, `ferrox_process_resident_memory_bytes`, `ferrox_phased_restarts_total`, `ferrox_worker_*`, and `ferrox_child_*` cluster metrics.
+- **`/stats`**: JSON server & per-worker/per-child saturation snapshot (`worker_status`, `children`, `rss_bytes`, `responses_aborted`, `respawns`, `phased_restarts`, `reforks`, `queue_wait_count`, `max_worker_busy_ms`). Multi-process clusters aggregate live metrics across double-buffered `mmap` shadow slots for strictly monotonic totals without double-counting during phased restarts or reforks.
+- **`/metrics`**: Full Prometheus exposition (`# HELP` / `# TYPE`) including `ferrox_request_queue_seconds` latency histogram, `ferrox_process_resident_memory_bytes`, `ferrox_phased_restarts_total`, `ferrox_reforks_total`, `ferrox_worker_*`, and `ferrox_child_*` cluster metrics.
 - **`POST /phased-restart`**: Authenticated (`control_token` Bearer) trigger for zero-downtime rolling worker replacement (`202 Accepted {"status":"restarting"}`, `400` in single-process mode).
+- **`POST /refork`**: Authenticated (`control_token` Bearer) trigger for zero-downtime `fork_worker` refork from warmed Worker 0 (`202 Accepted {"status":"reforking"}`, `ferroxctl refork`, `SIGURG`, `Server#refork`, with `nakayoshi_fork` CoW GC compaction and `before_refork`/`after_refork` hooks).
 - **`POST /hot-restart`**, **`POST /stop`**, **`POST /halt`**: Authenticated triggers for zero-downtime master `exec` hot upgrades, graceful shutdown, and immediate halt (`Server#halt` / `SIGQUIT`).
 - **`POST /scale?workers=N`** / **`POST /scale?processes=N`**: Authenticated (`control_token` Bearer) live elastic scaling endpoint (`202 Accepted {"status":"scaling",...}`, validating `1..max_workers` in single-process mode or `1..max_processes` in multiprocess mode).
-- **`ferroxctl` / `ferrox ctl` CLI & `state_path`**: Set `--state` (`-S`) / `state_path "tmp/pids/ferrox.state"` to write a `0600` JSON state file (including resolved ephemeral control port, token, binds, and PID), then control any server directly via `ferroxctl status`, `stats`, `metrics`, `phased-restart`, `hot-restart`, `scale workers N`, `add-worker`, `remove-worker`, `stop`, or `halt` (with automatic `config/ferrox.rb` / `tmp/pids/ferrox.state` discovery and PID signal fallbacks).
+- **`ferroxctl` / `ferrox ctl` CLI & `state_path`**: Set `--state` (`-S`) / `state_path "tmp/pids/ferrox.state"` to write a `0600` JSON state file (including resolved ephemeral control port, token, binds, and PID), then control any server directly via `ferroxctl status`, `stats`, `metrics`, `phased-restart`, `refork`, `hot-restart`, `scale workers N`, `add-worker`, `remove-worker`, `stop`, or `halt` (with automatic `config/ferrox.rb` / `tmp/pids/ferrox.state` discovery and PID signal fallbacks).
 
 ```ruby
 # Ractor-shareable async batching logger (logrotate-ready via #reopen):
@@ -369,7 +375,7 @@ COVERAGE=1 bundle exec ruby --yjit -Ilib:test -rtest_helper -e 'Dir["test/*_test
 
 Verified counts:
 - **Rust (`ferrox-core` + `ext/ferrox`)**: **102 tests** across 14 suites (`cargo test`) + zero-warning `cargo clippy --all-targets -- -D warnings`.
-- **Ruby (`lib/ferrox`)**: **252 runs, 4,700+ assertions** covering `Rack::Lint`, HTTP/2 `h2` & `h2c` ALPN, `100 Continue` & `103 Early Hints` (`rack.early_hints`), streaming chunked responses with HTTP/1.1 & HTTP/2 backpressure, configurable `max_body_size` with 112 KiB tempfile spill (`Ferrox::FileInput`) and lingering `413` close, zero-copy `to_path` `sendfile`, native Rust RFC 6455 WebSocket (`rack.upgrade`), full/partial `rack.hijack`, per-Ractor GC / `RUBY_TYPED_THREAD_SAFE_FREE` audit (`gc_audit_info` + `GC.compact`), elastic scaling (`scale_workers`, `scale_processes`, `SIGTTIN`/`SIGTTOU`, `POST /scale`), Unix domain sockets, multiple simultaneous `bind` listeners, native `rustls` TLS & mutual TLS (`tls_ca`, `tls_verify_client`, `SSL_CLIENT_VERIFY`), independent `tls_handshake_timeout` (silent close), HTTP/1.1 & multiplexed HTTP/2 per-stream timeouts (`header_timeout`, activity-based `body_timeout`, `request_timeout`, `shutdown_timeout`), RFC 9110 `HEAD` / status reason phrases & CGI security (`REMOTE_ADDR`, underscore header filtering), hung-worker watchdog (`worker_timeout`), RSS worker rotation (`max_worker_rss`), `systemd` socket activation (`LISTEN_FDS` / `LISTEN_PID`), master `exec` hot upgrades (`hot_restart` / `POST /hot-restart`), `tmp/restart.txt` automatic reload (`restart_file` / `tmp_restart`), zero-downtime `phased_restart` (`SIGUSR2`, `POST /phased-restart`, `--no-preload`, `--directory`), non-destructive Ractor diagnostic (`Ferrox::Check` & `ferrox --check`), async batching Ractor-safe `Ferrox::Logger`, non-blocking native control plane (`/live`, `/ready`, `/stats`, `/metrics`, `POST /stop`, `POST /halt`), `ferroxctl` / `ferrox ctl` & `state_path`, shadow-slot `mmap` cluster aggregation, crash-backoff respawn, `lowlevel_error_handler`, post-response `on_error` & composable lifecycle hooks, hybrid multi-process clustering, CLI/Configuration/Rackup/Rails ergonomics, HTTP smuggling defense, Fiber Scheduler, CacheStore, graceful shutdown, and native gem packaging.
+- **Ruby (`lib/ferrox`)**: **263 runs, 5,100+ assertions** covering `Rack::Lint`, HTTP/2 `h2` & `h2c` ALPN, `100 Continue` & `103 Early Hints` (`rack.early_hints`), streaming chunked responses with HTTP/1.1 & HTTP/2 backpressure, configurable `max_body_size` with 112 KiB tempfile spill (`Ferrox::FileInput`) and lingering `413` close, zero-copy `to_path` `sendfile`, native Rust RFC 6455 WebSocket (`rack.upgrade`), full/partial `rack.hijack`, per-Ractor GC / `RUBY_TYPED_THREAD_SAFE_FREE` audit (`gc_audit_info` + `GC.compact`), idle `out_of_band` GC hook (`GC.start` after request drain), `nakayoshi_fork` CoW GC compaction and zero-downtime `fork_worker` refork (`POST /refork`, `ferroxctl refork`, `SIGURG`, `before_refork`/`after_refork`), elastic scaling (`scale_workers`, `scale_processes`, `SIGTTIN`/`SIGTTOU`, `POST /scale`), Unix domain sockets, multiple simultaneous `bind` listeners, native `rustls` TLS & mutual TLS (`tls_ca`, `tls_verify_client`, `SSL_CLIENT_VERIFY`), independent `tls_handshake_timeout` (silent close), HTTP/1.1 & multiplexed HTTP/2 per-stream timeouts (`header_timeout`, activity-based `body_timeout`, `request_timeout`, `shutdown_timeout`), RFC 9110 `HEAD` / status reason phrases & CGI security (`REMOTE_ADDR`, underscore header filtering), hung-worker watchdog (`worker_timeout`), RSS worker rotation (`max_worker_rss`), `systemd` socket activation (`LISTEN_FDS` / `LISTEN_PID`), master `exec` hot upgrades (`hot_restart` / `POST /hot-restart`), `tmp/restart.txt` automatic reload (`restart_file` / `tmp_restart`), zero-downtime `phased_restart` (`SIGUSR2`, `POST /phased-restart`, `--no-preload`, `--directory`), non-destructive Ractor diagnostic (`Ferrox::Check` & `ferrox --check`), async batching Ractor-safe `Ferrox::Logger`, non-blocking native control plane (`/live`, `/ready`, `/stats`, `/metrics`, `POST /stop`, `POST /halt`), `ferroxctl` / `ferrox ctl` & `state_path`, shadow-slot `mmap` cluster aggregation, crash-backoff respawn, `lowlevel_error_handler`, post-response `on_error` & composable lifecycle hooks, hybrid multi-process clustering, CLI/Configuration/Rackup/Rails ergonomics, HTTP smuggling defense, Fiber Scheduler, CacheStore, graceful shutdown, and native gem packaging.
 
 ---
 

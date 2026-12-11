@@ -24,6 +24,7 @@ module Ferrox
           stop                             Gracefully stop server (POST /stop or SIGTERM)
           halt                             Immediately halt server (POST /halt or SIGQUIT)
           phased-restart                   Zero-downtime rolling worker restart (POST /phased-restart or SIGUSR2)
+          refork                           Refork sibling workers from warmed worker 0 (POST /refork or SIGURG)
           hot-restart                      Zero-downtime master exec hot upgrade (POST /hot-restart)
           scale <workers|processes> <N>    Scale worker count or child processes to N
           add-worker                       Increment workers or processes by 1 (POST /scale or SIGTTIN)
@@ -67,6 +68,7 @@ module Ferrox
       "halt" => ["/halt", "QUIT", "Sent SIGQUIT"],
       "phased-restart" => ["/phased-restart", "USR2", "Sent SIGUSR2"],
       "phased_restart" => ["/phased-restart", "USR2", "Sent SIGUSR2"],
+      "refork" => ["/refork", "URG", "Sent SIGURG"],
       "hot-restart" => ["/hot-restart", nil, nil],
       "hot_restart" => ["/hot-restart", nil, nil],
       "restart" => ["/hot-restart", nil, nil]

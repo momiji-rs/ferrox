@@ -142,6 +142,21 @@ module Ferrox
       validate_byte_size(name, value)
     end
 
+    def self.validate_fork_worker(value)
+      return false if value.nil? || value == false
+      return 1000 if value == true
+
+      int_val = case value
+      when Integer then value
+      when String then Integer(value, 10)
+      else
+        raise ArgumentError, "invalid fork_worker: #{value.inspect} (expected boolean or non-negative Integer)"
+      end
+      raise ArgumentError, "fork_worker must be >= 0 (got #{int_val})" if int_val < 0
+
+      int_val
+    end
+
     def initialize(&block)
       @options = {}
       @cors_rules = []
@@ -220,6 +235,26 @@ module Ferrox
       return @options[:preload_app] if val.equal?(UNSET)
 
       @options[:preload_app] = !!val
+    end
+
+    def nakayoshi_fork(val = UNSET)
+      return @options[:nakayoshi_fork] if val.equal?(UNSET)
+
+      @options[:nakayoshi_fork] = !!val
+    end
+
+    def fork_worker(val = UNSET)
+      return @options[:fork_worker] if val.equal?(UNSET)
+
+      @options[:fork_worker] = self.class.validate_fork_worker(val)
+    end
+
+    def before_refork(cb = nil, &block)
+      register_hook(:before_refork, cb, block)
+    end
+
+    def after_refork(cb = nil, &block)
+      register_hook(:after_refork, cb, block)
     end
 
     def directory(val = UNSET)
