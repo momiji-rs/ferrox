@@ -23,10 +23,14 @@ end
 RbSys::ExtensionTask.new("ferrox", gemspec) do |ext|
   ext.lib_dir = "lib/ferrox"
   ext.cross_compile = true
-  ext.cross_platform = PLATFORMS
+  ext.cross_platform = ENV["RUBY_TARGET"] ? [ENV["RUBY_TARGET"]] : PLATFORMS
   ext.cross_compiling do |spec|
     spec.files.reject! { |f| f.start_with?("ext/", "crates/") }
   end
+end
+
+if ENV["RUBY_TARGET"] && Rake::Task.task_defined?("native:#{ENV['RUBY_TARGET']}")
+  Rake::Task["native:#{ENV['RUBY_TARGET']}"].prerequisites.unshift("cross")
 end
 
 Rake::TestTask.new(:test) do |t|
