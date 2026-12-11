@@ -22,6 +22,8 @@ module Ferrox
       request_timeout
       queue_depth
       pidfile
+      control_bind
+      control_token
       log_requests
       config_file
     ].freeze
@@ -39,6 +41,8 @@ module Ferrox
           -m, --mode MODE                  Concurrency mode: ractor, threaded, or auto (default: ractor)
           -C, --config PATH                Path to Ferrox configuration file
           -P, --pidfile PATH               Path to PID file
+              --control-bind ADDRESS       Native control plane address (host:port, tcp://..., or unix:///path)
+              --control-token TOKEN        Bearer token for control /stats and /metrics
               --max-connections N          Maximum concurrent connections (default: 1024)
               --queue-depth N              Maximum accept queue depth (default: 1024)
               --header-timeout SEC         Request header timeout in seconds (default: 5.0)
@@ -72,6 +76,8 @@ module Ferrox
       --mode
       --config
       --pidfile
+      --control-bind
+      --control-token
       --max-connections
       --queue-depth
       --header-timeout
@@ -198,6 +204,10 @@ module Ferrox
         options[:config_file] = val
       when "--pidfile"
         options[:pidfile] = val
+      when "--control-bind"
+        options[:control_bind] = val
+      when "--control-token"
+        options[:control_token] = val
       when "--max-connections"
         options[:max_connections] = Ferrox::Configuration.validate_positive_int("max_connections", Integer(val, 10))
       when "--queue-depth"

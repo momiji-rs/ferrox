@@ -385,4 +385,49 @@ class CliAndRackupTest < Minitest::Test
       assert_includes stderr_output, "[ferrox]" if Signal.list.key?("USR1")
     end
   end
+
+  def test_cli_and_configuration_control_plane_and_lifecycle_hooks
+    opts = Ferrox::CLI.parse(["--control-bind", "127.0.0.1:9293", "--control-token=secret", "config.ru"])
+    assert_equal "127.0.0.1:9293", opts[:control_bind]
+    assert_equal "secret", opts[:control_token]
+
+    opts_eq = Ferrox::CLI.parse(["--control-bind=unix:///tmp/ferrox-ctl.sock", "--control-token", "tok", "config.ru"])
+    assert_equal "unix:///tmp/ferrox-ctl.sock", opts_eq[:control_bind]
+    assert_equal "tok", opts_eq[:control_token]
+
+    help_opts = Ferrox::CLI.parse(["--help"])
+    assert_includes help_opts[:help_text], "--control-bind"
+    assert_includes help_opts[:help_text], "--control-token"
+
+    err_cb = ->(_err, _env) { :reported }
+    cfg = Ferrox::Configuration.new do
+      control_bind "127.0.0.1:9393"
+      control_token "abc"
+      on_error err_cb
+      after_boot { :booted }
+      after_worker_boot { |wid| wid }
+      after_request_complete { |env, status| [env, status] }
+      before_shutdown { :shutting_down }
+      on_worker_exit { |wid, cause| [wid, cause] }
+    end
+
+    assert_equal "127.0.0.1:9393", cfg.control_bind
+    assert_equal "abc", cfg.control_token
+    assert_equal err_cb, cfg.on_error
+    assert_equal :booted, cfg.after_boot.call
+    assert_equal 3, cfg.after_worker_boot.call(3)
+    assert_equal [{}, 200], cfg.after_request_complete.call({}, 200)
+    assert_equal :shutting_down, cfg.before_shutdown.call
+    assert_equal [1, :exited], cfg.on_worker_exit.call(1, :exited)
+
+    h = cfg.to_h
+    assert_equal "127.0.0.1:9393", h[:control_bind]
+    assert_equal "abc", h[:control_token]
+    assert_equal err_cb, h[:on_error]
+    assert_kind_of Proc, h[:after_boot]
+    assert_kind_of Proc, h[:after_worker_boot]
+    assert_kind_of Proc, h[:after_request_complete]
+    assert_kind_of Proc, h[:before_shutdown]
+    assert_kind_of Proc, h[:on_worker_exit]
+  end
 end

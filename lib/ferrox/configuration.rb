@@ -187,6 +187,60 @@ module Ferrox
       @options[:pidfile] = val&.to_s
     end
 
+    def control_bind(val = UNSET)
+      return @options[:control_bind] if val.equal?(UNSET)
+
+      @options[:control_bind] = val&.to_s
+    end
+
+    def control_token(val = UNSET)
+      return @options[:control_token] if val.equal?(UNSET)
+
+      @options[:control_token] = val&.to_s
+    end
+
+    def on_error(cb = nil, &block)
+      handler = block || cb
+      return @options[:on_error] unless handler
+
+      @options[:on_error] = handler
+    end
+
+    def after_boot(cb = nil, &block)
+      handler = block || cb
+      return @options[:after_boot] unless handler
+
+      @options[:after_boot] = handler
+    end
+
+    def after_worker_boot(cb = nil, &block)
+      handler = block || cb
+      return @options[:after_worker_boot] unless handler
+
+      @options[:after_worker_boot] = handler
+    end
+
+    def after_request_complete(cb = nil, &block)
+      handler = block || cb
+      return @options[:after_request_complete] unless handler
+
+      @options[:after_request_complete] = handler
+    end
+
+    def before_shutdown(cb = nil, &block)
+      handler = block || cb
+      return @options[:before_shutdown] unless handler
+
+      @options[:before_shutdown] = handler
+    end
+
+    def on_worker_exit(cb = nil, &block)
+      handler = block || cb
+      return @options[:on_worker_exit] unless handler
+
+      @options[:on_worker_exit] = handler
+    end
+
     def unix(val = UNSET)
       return @options[:unix] if val.equal?(UNSET)
 
