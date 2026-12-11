@@ -10,8 +10,10 @@ use ferrox_core::dispatch::{
 use ferrox_core::h2::is_hop_by_hop_lower;
 use ferrox_core::http::{write_chunk_frame, write_merged_vary, write_status_line, FINAL_CHUNK};
 use magnus::r_hash::ForEach;
-use magnus::{prelude::*, Error, RArray, RHash, RString, Ruby, Value};
-use std::cell::RefCell;
+use magnus::{
+    prelude::*, DataTypeFunctions, Error, RArray, RHash, RString, Ruby, TypedData, Value,
+};
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -60,13 +62,33 @@ impl WorkerInner {
     }
 }
 
-#[magnus::wrap(class = "Ferrox::Native::Worker", free_immediately)]
+#[derive(TypedData)]
+#[magnus(class = "Ferrox::Native::Worker", free_immediately, size)]
 pub struct NativeWorker {
     server: Arc<ServerState>,
     worker_id: usize,
     slot_gen: u64,
     threaded: bool,
-    inner: RefCell<WorkerInner>,
+    inner: Mutex<WorkerInner>,
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<NativeWorker>();
+};
+
+impl DataTypeFunctions for NativeWorker {
+    fn size(&self) -> usize {
+        let base = std::mem::size_of::<Self>();
+        if let Some(inner) = self.inner.try_lock() {
+            let meta_bytes =
+                inner.in_flight_meta.capacity() * std::mem::size_of::<(u64, RequestMeta)>();
+            let buf_bytes: usize = inner.local_bufs.iter().map(|b| b.capacity()).sum();
+            base + meta_bytes + buf_bytes
+        } else {
+            base
+        }
+    }
 }
 
 impl Drop for NativeWorker {
@@ -102,7 +124,7 @@ impl NativeWorker {
             worker_id,
             slot_gen,
             threaded,
-            inner: RefCell::new(WorkerInner {
+            inner: Mutex::new(WorkerInner {
                 gvl_since: Instant::now(),
                 next_token: 1,
                 closed: false,
@@ -156,7 +178,7 @@ impl NativeWorker {
 
     pub fn close(&self) {
         let abandoned = {
-            let Ok(mut inner) = self.inner.try_borrow_mut() else {
+            let Some(mut inner) = self.inner.try_lock() else {
                 self.server
                     .mark_worker_exited(self.worker_id, self.slot_gen);
                 return;
@@ -197,12 +219,16 @@ impl NativeWorker {
 
     pub fn fiber_resumed(&self) {}
 
+    pub fn is_shutdown(&self) -> bool {
+        self.server.shutdown.load(Ordering::Acquire)
+    }
+
     fn do_take_one_us(&self, ruby: &Ruby, timeout_us: i64, out_slot: RArray) -> Result<i32, Error> {
         if self.threaded && self.server.num_workers > 1 {
-            let elapsed = self.inner.borrow().gvl_since.elapsed();
+            let elapsed = self.inner.lock().gvl_since.elapsed();
             if elapsed >= Duration::from_millis(1) {
                 thread_schedule();
-                self.inner.borrow_mut().gvl_since = Instant::now();
+                self.inner.lock().gvl_since = Instant::now();
             }
         }
 
@@ -224,7 +250,7 @@ impl NativeWorker {
                         .wait_take(self.worker_id, timeout, &self.server.shutdown)
                 });
                 if self.threaded {
-                    self.inner.borrow_mut().gvl_since = Instant::now();
+                    self.inner.lock().gvl_since = Instant::now();
                 }
             }
         }
@@ -252,7 +278,7 @@ impl NativeWorker {
 
         let env_res = build_rack_env(ruby, &req, self.server.tls_config.is_some());
         let token = {
-            let mut inner = self.inner.borrow_mut();
+            let mut inner = self.inner.lock();
             inner.put_buf(&self.server, req.raw_buf);
             let tok = inner.next_token;
             if env_res.is_ok() {
@@ -278,7 +304,7 @@ impl NativeWorker {
         body: Value,
     ) -> Result<(), Error> {
         let (meta, mut write_buf) = {
-            let mut inner = self.inner.borrow_mut();
+            let mut inner = self.inner.lock();
             let pos = inner
                 .in_flight_meta
                 .iter()
@@ -297,7 +323,7 @@ impl NativeWorker {
             let h2_headers = match collect_h2_headers(headers, &meta) {
                 Ok(h) => h,
                 Err(e) => {
-                    self.inner.borrow_mut().put_buf(&self.server, write_buf);
+                    self.inner.lock().put_buf(&self.server, write_buf);
                     return Err(e);
                 }
             };
@@ -353,7 +379,7 @@ impl NativeWorker {
                     }),
                 });
             } else {
-                self.inner.borrow_mut().put_buf(&self.server, write_buf);
+                self.inner.lock().put_buf(&self.server, write_buf);
             }
             return Ok(());
         }
@@ -437,7 +463,7 @@ impl NativeWorker {
                 write_buf,
             ));
         } else {
-            self.inner.borrow_mut().put_buf(&self.server, write_buf);
+            self.inner.lock().put_buf(&self.server, write_buf);
         }
         Ok(())
     }
@@ -449,7 +475,7 @@ impl NativeWorker {
         headers: RHash,
     ) -> Result<bool, Error> {
         let (meta_snapshot, mut write_buf) = {
-            let mut inner = rb_self.inner.borrow_mut();
+            let mut inner = rb_self.inner.lock();
             let pos = inner
                 .in_flight_meta
                 .iter()
@@ -477,16 +503,13 @@ impl NativeWorker {
             let h2_headers = match collect_h2_headers(headers, &meta_snapshot) {
                 Ok(h) => h,
                 Err(e) => {
-                    rb_self
-                        .inner
-                        .borrow_mut()
-                        .put_buf(&rb_self.server, write_buf);
+                    rb_self.inner.lock().put_buf(&rb_self.server, write_buf);
                     return Err(e);
                 }
             };
             let closed_flag = Arc::new(AtomicBool::new(false));
             {
-                let mut inner = rb_self.inner.borrow_mut();
+                let mut inner = rb_self.inner.lock();
                 if let Some((_, m)) = inner
                     .in_flight_meta
                     .iter_mut()
@@ -519,10 +542,7 @@ impl NativeWorker {
                 });
                 return Ok(true);
             }
-            rb_self
-                .inner
-                .borrow_mut()
-                .put_buf(&rb_self.server, write_buf);
+            rb_self.inner.lock().put_buf(&rb_self.server, write_buf);
             return Ok(false);
         }
 
@@ -530,10 +550,7 @@ impl NativeWorker {
             match write_response_head(status, headers, &meta_snapshot, true, &mut write_buf) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    rb_self
-                        .inner
-                        .borrow_mut()
-                        .put_buf(&rb_self.server, write_buf);
+                    rb_self.inner.lock().put_buf(&rb_self.server, write_buf);
                     return Err(e);
                 }
             };
@@ -546,7 +563,7 @@ impl NativeWorker {
 
         let closed_flag = Arc::new(AtomicBool::new(false));
         {
-            let mut inner = rb_self.inner.borrow_mut();
+            let mut inner = rb_self.inner.lock();
             if let Some((_, m)) = inner
                 .in_flight_meta
                 .iter_mut()
@@ -577,17 +594,14 @@ impl NativeWorker {
             });
             Ok(true)
         } else {
-            rb_self
-                .inner
-                .borrow_mut()
-                .put_buf(&rb_self.server, write_buf);
+            rb_self.inner.lock().put_buf(&rb_self.server, write_buf);
             Ok(false)
         }
     }
 
     pub fn stream_write(rb_self: &Self, req_id: u64, chunk: RString) -> Result<bool, Error> {
         let (wire_req_id, h2_stream_id, keep_alive, write_buf) = {
-            let mut inner = rb_self.inner.borrow_mut();
+            let mut inner = rb_self.inner.lock();
             let Some((_, meta)) = inner.in_flight_meta.iter().find(|(id, _)| *id == req_id) else {
                 return Ok(false);
             };
@@ -632,17 +646,14 @@ impl NativeWorker {
             });
             Ok(true)
         } else {
-            rb_self
-                .inner
-                .borrow_mut()
-                .put_buf(&rb_self.server, write_buf);
+            rb_self.inner.lock().put_buf(&rb_self.server, write_buf);
             Ok(false)
         }
     }
 
     pub fn stream_finish(rb_self: &Self, req_id: u64, clean: bool) -> Result<(), Error> {
         let (meta, write_buf) = {
-            let mut inner = rb_self.inner.borrow_mut();
+            let mut inner = rb_self.inner.lock();
             let pos = inner
                 .in_flight_meta
                 .iter()
@@ -675,10 +686,7 @@ impl NativeWorker {
                 h2_head: None,
             });
         } else {
-            rb_self
-                .inner
-                .borrow_mut()
-                .put_buf(&rb_self.server, write_buf);
+            rb_self.inner.lock().put_buf(&rb_self.server, write_buf);
         }
         Ok(())
     }
@@ -695,7 +703,7 @@ impl NativeWorker {
         }
         if rb_self
             .inner
-            .borrow()
+            .lock()
             .in_flight_meta
             .iter()
             .find(|(id, _)| *id == req_id)
@@ -744,7 +752,7 @@ impl NativeWorker {
         }
 
         let (meta, mut write_buf) = {
-            let mut inner = rb_self.inner.borrow_mut();
+            let mut inner = rb_self.inner.lock();
             let pos = inner
                 .in_flight_meta
                 .iter()
@@ -763,10 +771,7 @@ impl NativeWorker {
             match write_response_head(status, headers, &meta, false, &mut write_buf) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    rb_self
-                        .inner
-                        .borrow_mut()
-                        .put_buf(&rb_self.server, write_buf);
+                    rb_self.inner.lock().put_buf(&rb_self.server, write_buf);
                     return Err(e);
                 }
             };
@@ -789,10 +794,7 @@ impl NativeWorker {
                 file_len,
             ));
         } else {
-            rb_self
-                .inner
-                .borrow_mut()
-                .put_buf(&rb_self.server, write_buf);
+            rb_self.inner.lock().put_buf(&rb_self.server, write_buf);
         }
         Ok(true)
     }
@@ -805,7 +807,7 @@ impl NativeWorker {
             ));
         }
         let wire_req_id = {
-            let mut inner = rb_self.inner.borrow_mut();
+            let mut inner = rb_self.inner.lock();
             let pos = inner
                 .in_flight_meta
                 .iter()

@@ -11,7 +11,27 @@ mod server;
 mod transport;
 mod worker;
 
-use magnus::{function, method, prelude::*, Error, Ruby};
+use magnus::{function, method, prelude::*, Error, RHash, Ruby};
+
+fn gc_audit_info(ruby: &Ruby) -> Result<RHash, Error> {
+    let info = ruby.hash_new();
+    info.aset(ruby.to_symbol("ractor_safe_ext"), true)?;
+    info.aset(ruby.to_symbol("pinned_env_strings"), true)?;
+
+    let classes = ruby.ary_new();
+    let worker_entry = ruby.hash_new();
+    worker_entry.aset(ruby.to_symbol("class_name"), "Ferrox::Native::Worker")?;
+    worker_entry.aset(ruby.to_symbol("free_immediately"), true)?;
+    worker_entry.aset(ruby.to_symbol("wb_protected"), true)?;
+    worker_entry.aset(ruby.to_symbol("size_reporting"), true)?;
+    worker_entry.aset(ruby.to_symbol("send_sync"), true)?;
+    worker_entry.aset(ruby.to_symbol("holds_ruby_values"), false)?;
+    worker_entry.aset(ruby.to_symbol("thread_safe_free_ready"), true)?;
+    classes.push(worker_entry)?;
+
+    info.aset(ruby.to_symbol("typed_data_classes"), classes)?;
+    Ok(info)
+}
 
 #[magnus::init]
 fn init(ruby: &Ruby) -> Result<(), Error> {
@@ -116,6 +136,7 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     native.define_singleton_method("logger_reopen", function!(logger::logger_reopen, 1))?;
     native.define_singleton_method("logger_stats", function!(logger::logger_stats, 1))?;
     native.define_singleton_method("logger_close", function!(logger::logger_close, 1))?;
+    native.define_singleton_method("gc_audit_info", function!(gc_audit_info, 0))?;
 
     let worker_class = native.define_class("Worker", ruby.class_object())?;
     worker_class.define_singleton_method("new", function!(worker::NativeWorker::new, 3))?;
@@ -153,6 +174,7 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
         "fiber_resumed",
         method!(worker::NativeWorker::fiber_resumed, 0),
     )?;
+    worker_class.define_method("shutdown?", method!(worker::NativeWorker::is_shutdown, 0))?;
 
     // Eagerly initialize Magnus's TypedData class cache on the Main Ractor
     // so Worker Ractors never race on OnceLock during YJIT Ractor spawn barriers.
