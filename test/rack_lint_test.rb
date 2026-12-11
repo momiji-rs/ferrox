@@ -581,5 +581,99 @@ class RackLintTest < Minitest::Test
         raw_server&.stop
       end
     end
+
+    define_method("test_rack_input_full_lint_contract_#{tag}") do
+      lint_errors = Ferrox::Cache.new(max_entries: 10)
+      input_app = make_lint_app(lint_errors) do |env|
+        input = env["rack.input"]
+        case env["PATH_INFO"]
+        when "/empty-input"
+          r0 = input.read(0)
+          buf = +"stale"
+          r0_buf = input.read(0, buf)
+          r_all = input.read
+          buf2 = +"stale"
+          r_nil_buf = input.read(nil, buf2)
+          r_eof = input.read(4)
+          buf3 = +"stale"
+          r_eof_buf = input.read(4, buf3)
+          g = input.gets
+          items = []
+          input.each { |line| items << line }
+          input.close
+          summary = [
+            r0 == "" && r0.encoding == Encoding::BINARY,
+            r0_buf.equal?(buf) && buf.empty? && buf.encoding == Encoding::BINARY,
+            r_all == "" && r_all.encoding == Encoding::BINARY,
+            r_nil_buf.equal?(buf2) && buf2.empty? && buf2.encoding == Encoding::BINARY,
+            r_eof.nil?,
+            r_eof_buf.nil? && buf3.empty? && buf3.encoding == Encoding::BINARY,
+            g.nil?,
+            items.empty?
+          ].all?
+          [200, { "content-type" => "text/plain" }, ["empty=#{summary}"]]
+        when "/string-input"
+          r0 = input.read(0)
+          buf0 = +"stale"
+          r0_buf = input.read(0, buf0)
+          first = input.read(5)
+          buf1 = +""
+          second = input.read(6, buf1)
+          g = input.gets
+          lines = []
+          input.each { |line| lines << line }
+          tail = input.read
+          eof_nil = input.read(4)
+          buf_eof = +"stale"
+          eof_buf = input.read(4, buf_eof)
+          input.close
+          ok = [
+            r0 == "" && r0.encoding == Encoding::BINARY,
+            r0_buf.equal?(buf0) && buf0.empty? && buf0.encoding == Encoding::BINARY,
+            first == "line1".b && first.encoding == Encoding::BINARY,
+            second.equal?(buf1) && buf1 == "\nline2".b && buf1.encoding == Encoding::BINARY,
+            g == "\n".b,
+            lines == ["last".b],
+            tail == "".b,
+            eof_nil.nil?,
+            eof_buf.nil? && buf_eof.empty? && buf_eof.encoding == Encoding::BINARY
+          ].all?
+          [200, { "content-type" => "text/plain" }, ["string=#{ok}"]]
+        else
+          [404, { "content-type" => "text/plain" }, ["not-found"]]
+        end
+      end
+
+      server = Ferrox::Server.new(
+        input_app,
+        host: "127.0.0.1",
+        port: 0,
+        workers: 1,
+        mode: mode,
+        fiber_scheduler: fiber_scheduler
+      ).start
+      begin
+        code, headers, body = raw_http_request(
+          server.port,
+          "GET /empty-input HTTP/1.1\r\nHost: 127.0.0.1:#{server.port}\r\nConnection: close\r\n\r\n"
+        )
+        assert_no_lint_500(code, headers, body)
+        assert_equal 200, code
+        assert_equal "empty=true", body
+
+        payload = "line1\nline2\nlast"
+        code2, headers2, body2 = raw_http_request(
+          server.port,
+          "POST /string-input HTTP/1.1\r\nHost: 127.0.0.1:#{server.port}\r\nContent-Length: #{payload.bytesize}\r\nConnection: close\r\n\r\n#{payload}"
+        )
+        assert_no_lint_500(code2, headers2, body2)
+        assert_equal 200, code2
+        assert_equal "string=true", body2
+        assert_equal 0, lint_errors.size
+      ensure
+        server&.stop
+        lint_errors&.destroy
+      end
+    end
   end
 end

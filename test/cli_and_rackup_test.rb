@@ -160,6 +160,22 @@ class CliAndRackupTest < Minitest::Test
     missing_arg_err = StringIO.new
     assert_equal 1, Ferrox::CLI.run(["--port"], {}, stdout: StringIO.new, stderr: missing_arg_err)
     assert_includes missing_arg_err.string, "missing argument"
+
+    short_missing_err = StringIO.new
+    assert_equal 1, Ferrox::CLI.run(["-p"], {}, stdout: StringIO.new, stderr: short_missing_err)
+    assert_includes short_missing_err.string, "missing argument"
+
+    extra_err = StringIO.new
+    assert_equal 1, Ferrox::CLI.run(%w[a.ru b.ru], {}, stdout: StringIO.new, stderr: extra_err)
+    assert_includes extra_err.string, "unexpected extra arguments"
+
+    Dir.mktmpdir do |dir|
+      ru = File.join(dir, "config.ru")
+      File.write(ru, "run ->(_env) { [200, {}, ['ok']] }\n")
+      missing_cfg_err = StringIO.new
+      assert_equal 1, Ferrox::CLI.run(["-C", File.join(dir, "missing.rb"), ru], {}, stdout: StringIO.new, stderr: missing_cfg_err)
+      assert_includes missing_cfg_err.string, "config file not found"
+    end
   end
 
   def test_cli_load_rackup_fast_path_and_fallback
@@ -171,6 +187,18 @@ class CliAndRackupTest < Minitest::Test
 
       middleware_ru = File.join(dir, "middleware.ru")
       File.write(middleware_ru, <<~RUBY)
+        class PositionalMiddleware
+          def initialize(app, prefix)
+            @app = app
+            @prefix = prefix
+          end
+
+          def call(env)
+            status, headers, body = @app.call(env)
+            [status, headers, body.map { |s| @prefix + s }]
+          end
+        end
+
         class UpperMiddleware
           def initialize(app, suffix: "!")
             @app = app
@@ -183,14 +211,19 @@ class CliAndRackupTest < Minitest::Test
           end
         end
 
-        warmed = []
+        warmup { |app| ENV["FERROX_WARMUP_HIT"] = app.call({ "PATH_INFO" => "/warm" }).last.first }
+        use PositionalMiddleware, ">"
         use UpperMiddleware, suffix: "?"
-        warmup { |app| warmed << app }
         run ->(env) { [200, {}, ["ok:" + env["PATH_INFO"]]] }
-        raise "warmup did not execute" if false
       RUBY
+      ENV.delete("FERROX_WARMUP_HIT")
       mw_app = Ferrox::CLI.load_rackup(middleware_ru)
-      assert_equal [200, {}, ["OK:/TEST?"]], mw_app.call({ "PATH_INFO" => "/test" })
+      assert_equal ">OK:/WARM?", ENV.delete("FERROX_WARMUP_HIT")
+      assert_equal [200, {}, [">OK:/TEST?"]], mw_app.call({ "PATH_INFO" => "/test" })
+
+      no_run_ru = File.join(dir, "empty.ru")
+      File.write(no_run_ru, "# missing run\n")
+      assert_raises(ArgumentError) { Ferrox::CLI.load_rackup(no_run_ru) }
 
       map_ru = File.join(dir, "map.ru")
       File.write(map_ru, <<~RUBY)
@@ -203,8 +236,35 @@ class CliAndRackupTest < Minitest::Test
     end
   end
 
-  def test_string_input_rack_lint_contract
+  def test_string_and_empty_input_rack_lint_contract
+    empty = Ferrox::EmptyInput::INSTANCE
+    assert_equal Encoding::BINARY, empty.external_encoding
+    assert_predicate empty, :binmode?
+    assert_equal empty, empty.binmode
+    assert_equal empty, empty.set_encoding(Encoding::UTF_8)
+    assert_equal 0, empty.size
+    assert_equal 0, empty.rewind
+    assert_predicate empty, :eof?
+    assert_nil empty.gets
+    assert_nil empty.each
+    assert_nil empty.close
+    assert_equal (+"").b, empty.read(0)
+    ebuf0 = +"x"
+    assert_equal ebuf0, empty.read(0, ebuf0)
+    assert_equal "", ebuf0
+    assert_equal Encoding::BINARY, ebuf0.encoding
+    ebuf_nil = +"x"
+    assert_equal ebuf_nil, empty.read(nil, ebuf_nil)
+    assert_equal "", ebuf_nil
+    ebuf4 = +"x"
+    assert_nil empty.read(4, ebuf4)
+    assert_equal "", ebuf4
+    assert_raises(ArgumentError) { empty.read(-1) }
+
     io = Ferrox::StringInput.new("hello\nworld")
+    assert_equal Encoding::BINARY, io.external_encoding
+    assert_predicate io, :binmode?
+    assert_equal "hello\nworld".b, io.string
     assert_equal 11, io.size
     assert_equal 0, io.pos
     refute_predicate io, :eof?
@@ -217,14 +277,23 @@ class CliAndRackupTest < Minitest::Test
     assert_predicate io, :eof?
 
     assert_equal 0, io.rewind
+    assert_equal "hel".b, io.read(3)
     out = +""
-    assert_equal out, io.read(5, out)
-    assert_equal "hello", out
+    assert_equal out, io.read(2, out)
+    assert_equal "lo", out
     assert_equal Encoding::BINARY, out.encoding
     assert_equal (+"").b, io.read(0)
+    zout = +"dirty"
+    assert_equal zout, io.read(0, zout)
+    assert_equal "", zout
+    assert_equal Encoding::BINARY, zout.encoding
     assert_equal "\nworld".b, io.read
     assert_equal (+"").b, io.read
     assert_nil io.read(4)
+    eof_out = +"dirty"
+    assert_nil io.read(4, eof_out)
+    assert_equal "", eof_out
+    assert_equal Encoding::BINARY, eof_out.encoding
 
     io.rewind
     assert_equal ["hello\n", "world"], io.each.to_a

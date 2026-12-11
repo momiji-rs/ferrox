@@ -243,7 +243,7 @@ module Ferrox
     def self.load_rackup(rackup_file)
       source = File.read(rackup_file)
       source = source.sub(/\r?\n__END__\b.*\z/m, "")
-      if source.match?(/\bRack\b|\bmap\b/)
+      if source.match?(/\bRack\b|^\s*map\b/)
         require "rack"
         return Rack::Builder.parse_file(rackup_file)
       end

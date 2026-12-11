@@ -5,13 +5,24 @@ module Ferrox
     def gets = nil
 
     def read(length = nil, outbuf = nil)
+      if length.nil?
+        if outbuf
+          outbuf.clear
+          outbuf.force_encoding(Encoding::BINARY)
+          return outbuf
+        end
+        return (+"").b
+      end
+
+      len = Integer(length)
+      raise ArgumentError, "negative length #{len} given" if len.negative?
+
       if outbuf
         outbuf.clear
         outbuf.force_encoding(Encoding::BINARY)
-        length ? nil : outbuf
-      else
-        length ? nil : (+"").b
+        return len.zero? ? outbuf : nil
       end
+      len.zero? ? (+"").b : nil
     end
 
     def each = nil
@@ -19,7 +30,9 @@ module Ferrox
     def size = 0
     def eof? = true
     def binmode = self
+    def binmode? = true
     def set_encoding(*) = self
+    def external_encoding = Encoding::BINARY
     def close = nil
 
     INSTANCE = Ractor.make_shareable(new.freeze)
@@ -122,8 +135,16 @@ module Ferrox
       self
     end
 
+    def binmode?
+      true
+    end
+
     def set_encoding(*)
       self
+    end
+
+    def external_encoding
+      Encoding::BINARY
     end
 
     def close
