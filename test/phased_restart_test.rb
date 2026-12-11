@@ -169,6 +169,7 @@ class PhasedRestartTest < Minitest::Test
             rescue StandardError => e
               load_mu.synchronize { errors << "#{e.class}: #{e.message}" }
             end
+            sleep 0.005
           end
         end
       end
@@ -272,6 +273,7 @@ class PhasedRestartTest < Minitest::Test
             rescue StandardError => e
               mu.synchronize { errors << "#{e.class}: #{e.message}" }
             end
+            sleep 0.005
           end
         end
       end
@@ -413,6 +415,7 @@ class PhasedRestartTest < Minitest::Test
             rescue StandardError => e
               cli_mu.synchronize { cli_errors << "#{e.class}: #{e.message}" }
             end
+            sleep 0.005
           end
         end
 

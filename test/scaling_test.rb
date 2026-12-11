@@ -109,6 +109,7 @@ class ScalingTest < Minitest::Test
             else
               errors << "unexpected #{res.code} #{res.body}"
             end
+            sleep 0.002
           end
         end
       rescue StandardError => e
@@ -179,6 +180,7 @@ class ScalingTest < Minitest::Test
         else
           errors << "unexpected #{res.code}"
         end
+        sleep 0.005
       end
     rescue StandardError => e
       errors << "#{e.class}: #{e.message}" unless stop_load
