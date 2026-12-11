@@ -162,6 +162,79 @@ class CliAndRackupTest < Minitest::Test
     assert_includes missing_arg_err.string, "missing argument"
   end
 
+  def test_cli_load_rackup_fast_path_and_fallback
+    Dir.mktmpdir do |dir|
+      simple_ru = File.join(dir, "simple.ru")
+      File.write(simple_ru, "run Ractor.shareable_proc { |env| [200, {}, [env['PATH_INFO']]] }\n__END__\nignored\n")
+      simple_app = Ferrox::CLI.load_rackup(simple_ru)
+      assert_equal [200, {}, ["/hi"]], simple_app.call({ "PATH_INFO" => "/hi" })
+
+      middleware_ru = File.join(dir, "middleware.ru")
+      File.write(middleware_ru, <<~RUBY)
+        class UpperMiddleware
+          def initialize(app, suffix: "!")
+            @app = app
+            @suffix = suffix
+          end
+
+          def call(env)
+            status, headers, body = @app.call(env)
+            [status, headers, body.map { |s| s.upcase + @suffix }]
+          end
+        end
+
+        warmed = []
+        use UpperMiddleware, suffix: "?"
+        warmup { |app| warmed << app }
+        run ->(env) { [200, {}, ["ok:" + env["PATH_INFO"]]] }
+        raise "warmup did not execute" if false
+      RUBY
+      mw_app = Ferrox::CLI.load_rackup(middleware_ru)
+      assert_equal [200, {}, ["OK:/TEST?"]], mw_app.call({ "PATH_INFO" => "/test" })
+
+      map_ru = File.join(dir, "map.ru")
+      File.write(map_ru, <<~RUBY)
+        map "/ping" do
+          run ->(_env) { [200, {}, ["pong"]] }
+        end
+      RUBY
+      mapped_app = Ferrox::CLI.load_rackup(map_ru)
+      assert_equal [200, {}, ["pong"]], mapped_app.call({ "PATH_INFO" => "/ping", "SCRIPT_NAME" => "" })
+    end
+  end
+
+  def test_string_input_rack_lint_contract
+    io = Ferrox::StringInput.new("hello\nworld")
+    assert_equal 11, io.size
+    assert_equal 0, io.pos
+    refute_predicate io, :eof?
+    assert_equal io, io.binmode
+    assert_equal io, io.set_encoding(Encoding::UTF_8)
+
+    assert_equal "hello\n", io.gets
+    assert_equal "world", io.gets
+    assert_nil io.gets
+    assert_predicate io, :eof?
+
+    assert_equal 0, io.rewind
+    out = +""
+    assert_equal out, io.read(5, out)
+    assert_equal "hello", out
+    assert_equal Encoding::BINARY, out.encoding
+    assert_equal (+"").b, io.read(0)
+    assert_equal "\nworld".b, io.read
+    assert_equal (+"").b, io.read
+    assert_nil io.read(4)
+
+    io.rewind
+    assert_equal ["hello\n", "world"], io.each.to_a
+
+    assert_raises(ArgumentError) { io.read(-1) }
+    refute_predicate io, :closed?
+    assert_nil io.close
+    assert_predicate io, :closed?
+  end
+
   def test_rackup_handler_ferrox_serves_and_stops
     app = Ractor.shareable_proc { |env| [200, { "content-type" => "text/plain" }, ["rackup:#{env['PATH_INFO']}"]] }
     assert_kind_of Hash, Rackup::Handler::Ferrox.valid_options

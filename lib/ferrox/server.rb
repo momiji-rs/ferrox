@@ -1,7 +1,5 @@
 # frozen_string_literal: true
 
-require "stringio"
-
 module Ferrox
   class EmptyInput
     def gets = nil
@@ -25,6 +23,121 @@ module Ferrox
     def close = nil
 
     INSTANCE = Ractor.make_shareable(new.freeze)
+  end
+
+  class StringInput
+    def initialize(str)
+      @buf = str.encoding == Encoding::BINARY ? str : str.b
+      @pos = 0
+      @closed = false
+    end
+
+    def gets
+      return nil if @pos >= @buf.bytesize
+
+      idx = @buf.index("\n", @pos)
+      if idx
+        line = @buf.byteslice(@pos, idx - @pos + 1)
+        @pos = idx + 1
+        line
+      else
+        line = @buf.byteslice(@pos, @buf.bytesize - @pos)
+        @pos = @buf.bytesize
+        line
+      end
+    end
+
+    def read(length = nil, outbuf = nil)
+      if length.nil?
+        rem = @buf.bytesize - @pos
+        chunk = rem.positive? ? @buf.byteslice(@pos, rem) : (+"").b
+        @pos = @buf.bytesize
+        if outbuf
+          outbuf.replace(chunk)
+          outbuf.force_encoding(Encoding::BINARY)
+          return outbuf
+        end
+        return chunk
+      end
+
+      len = Integer(length)
+      raise ArgumentError, "negative length #{len} given" if len.negative?
+
+      if len.zero?
+        if outbuf
+          outbuf.clear
+          outbuf.force_encoding(Encoding::BINARY)
+          return outbuf
+        end
+        return (+"").b
+      end
+
+      rem = @buf.bytesize - @pos
+      if rem <= 0
+        if outbuf
+          outbuf.clear
+          outbuf.force_encoding(Encoding::BINARY)
+        end
+        return nil
+      end
+
+      take = rem < len ? rem : len
+      chunk = @buf.byteslice(@pos, take)
+      @pos += take
+      if outbuf
+        outbuf.replace(chunk)
+        outbuf.force_encoding(Encoding::BINARY)
+        return outbuf
+      end
+      chunk
+    end
+
+    def each
+      return enum_for(:each) unless block_given?
+
+      while (line = gets)
+        yield line
+      end
+      self
+    end
+
+    def rewind
+      @pos = 0
+      0
+    end
+
+    def size
+      @buf.bytesize
+    end
+
+    def pos
+      @pos
+    end
+
+    def eof?
+      @pos >= @buf.bytesize
+    end
+
+    def binmode
+      self
+    end
+
+    def set_encoding(*)
+      self
+    end
+
+    def close
+      @closed = true
+      nil
+    end
+
+    def closed?
+      @closed
+    end
+
+    def string
+      @buf
+    end
   end
 
   class ErrorsStream
@@ -194,7 +307,6 @@ module Ferrox
       config_file: nil
     )
       cfg_opts = if config_file
-        require "ferrox/configuration" unless defined?(Ferrox::Configuration)
         Ferrox::Configuration.load_file(config_file).to_h
       else
         {}
@@ -285,9 +397,10 @@ module Ferrox
         @port.to_s,
         EmptyInput::INSTANCE,
         ErrorsStream::INSTANCE,
-        StringIO
+        StringInput
       )
 
+      Ferrox::Scheduler if @fiber_scheduler
       sid = @server_id
       allow_hijack = !tls?
       if @mode == :ractor

@@ -206,6 +206,53 @@ module Ferrox
     end
     private_class_method :apply_option
 
+    class RackupBuilder
+      def initialize
+        @use = []
+        @run = nil
+        @warmups = []
+      end
+
+      def use(middleware, *args, **kwargs, &block)
+        @use << proc do |app|
+          if kwargs.empty?
+            middleware.new(app, *args, &block)
+          else
+            middleware.new(app, *args, **kwargs, &block)
+          end
+        end
+      end
+
+      def run(app = nil, &block)
+        @run = app || block
+      end
+
+      def warmup(&block)
+        @warmups << block if block
+      end
+
+      def to_app
+        raise ArgumentError, "missing run statement" unless @run
+
+        app = @use.reverse_each.reduce(@run) { |inner, wrapper| wrapper.call(inner) }
+        @warmups.each { |hook| hook.call(app) }
+        app
+      end
+    end
+
+    def self.load_rackup(rackup_file)
+      source = File.read(rackup_file)
+      source = source.sub(/\r?\n__END__\b.*\z/m, "")
+      if source.match?(/\bRack\b|\bmap\b/)
+        require "rack"
+        return Rack::Builder.parse_file(rackup_file)
+      end
+
+      builder = RackupBuilder.new
+      builder.instance_eval(source, rackup_file, 1)
+      builder.to_app
+    end
+
     def self.run(argv = ARGV, env = ENV, stdout: $stdout, stderr: $stderr)
       options = parse(argv, env)
 
@@ -230,8 +277,7 @@ module Ferrox
         return 1
       end
 
-      require "rack"
-      app = Rack::Builder.parse_file(rackup_file)
+      app = load_rackup(rackup_file)
       server_opts = options.slice(*SERVER_OPTION_KEYS)
       server = Ferrox::Server.new(app, **server_opts)
       server.run

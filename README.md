@@ -9,7 +9,7 @@ Ractor-native Rack 3 HTTP/1.1 & HTTP/2 server for Ruby 4.0+ backed by Rust (`mio
 [![Rust](https://img.shields.io/badge/rust-stable-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Rack 3](https://img.shields.io/badge/rack-3.0%2B%20Lint%20passing-brightgreen)](test/rack_lint_test.rb)
 [![Rust Coverage](https://img.shields.io/badge/rust%20cov-90.1%25-brightgreen)](#testing--coverage)
-[![Ruby Coverage](https://img.shields.io/badge/ruby%20cov-91.3%25-brightgreen)](#testing--coverage)
+[![Ruby Coverage](https://img.shields.io/badge/ruby%20cov-93.4%25-brightgreen)](#testing--coverage)
 [![License: MIT](https://img.shields.io/github/license/momiji-rs/ferrox?color=blue)](LICENSE.txt)
 
 ---
@@ -258,7 +258,7 @@ COVERAGE=1 bundle exec ruby --yjit -Ilib:test -rtest_helper -e 'Dir["test/*_test
 
 Verified baseline coverage:
 - **`ferrox-core` (Rust)**: **90.07% line coverage** (1,760 / 1,954), **96.77% function coverage** (120 / 124), **90.50% region coverage** across 67 tests (including `proptest` property tests).
-- **`lib/ferrox` (Ruby)**: **91.3% line coverage** (721 / 790) across 103 test runs and 1,956 assertions (`Rack::Lint`, HTTP/2 `h2` & `h2c` ALPN, streaming chunked responses, zero-copy `to_path` `sendfile`, full/partial `rack.hijack` & WebSockets, Unix domain sockets, native `rustls` TLS, production hardening/timeouts, CLI/Configuration/Rackup, raw TCP pipelining, HTTP smuggling defense, Fiber Scheduler, CacheStore, graceful shutdown, and native gem packaging).
+- **`lib/ferrox` (Ruby)**: **93.4% line coverage** (832 / 891) across 105 test runs and 1,992 assertions (`Rack::Lint`, HTTP/2 `h2` & `h2c` ALPN, streaming chunked responses, zero-copy `to_path` `sendfile`, full/partial `rack.hijack` & WebSockets, Unix domain sockets, native `rustls` TLS, production hardening/timeouts, CLI/Configuration/Rackup, raw TCP pipelining, HTTP smuggling defense, Fiber Scheduler, CacheStore, graceful shutdown, and native gem packaging).
 
 ---
 

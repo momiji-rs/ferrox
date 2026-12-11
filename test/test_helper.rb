@@ -13,6 +13,7 @@ require "ferrox"
 require "rack"
 require "net/http"
 require "socket"
+require "stringio"
 
 if ENV["COVERAGE"] == "1"
   Minitest.after_run do
