@@ -932,6 +932,7 @@ pub fn h2_request_to_parsed(
     ParsedRequest {
         req_id,
         h2_stream_id: req.stream_id,
+        enqueued_at_ns: 0,
         raw_buf: buf,
         method,
         path_info,

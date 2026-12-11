@@ -12,6 +12,7 @@ fn dummy_req(req_id: u64) -> ParsedRequest {
     ParsedRequest {
         req_id,
         h2_stream_id: 0,
+        enqueued_at_ns: 0,
         raw_buf: Vec::new(),
         method: MethodKind::Get,
         path_info: Span::empty(),

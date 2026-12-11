@@ -114,6 +114,7 @@ impl ParsedHeaders {
 pub struct ParsedRequest {
     pub req_id: u64,
     pub h2_stream_id: u32,
+    pub enqueued_at_ns: u64,
     pub raw_buf: Vec<u8>,
     pub method: MethodKind,
     pub path_info: Span,
