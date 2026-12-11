@@ -93,7 +93,7 @@ Measured on Apple Silicon (12-core macOS), Ruby `4.0.10 +YJIT`, `wrk -t8 -c64 -d
 | Kino 0.8 `:ractor+lanes` (8x1) | 124,233 (`p99 4.18ms`) | 114,479 (`p99 4.34ms`) | 3,040 (`p99 221.46ms`) | 965 (`p99 186.26ms`) | 110,462 (`p99 7.10ms`) | 83.7 |
 | Puma 8.2 cluster (8x3) | 96,204 (`p99 14.85ms`) | 93,779 (`p99 2.64ms`) | 46,401 (`p99 3.40ms`) | 4,004 (`p99 18.90ms`) | 32,596 (`p99 75.57ms`) | 488.6 |
 
-### Edge Rails `8.2.0.alpha` + SQLite (`examples/rails-hello/bench.rb`)
+### Edge Rails `8.2.0.alpha` + SQLite ([`ferrox-examples/rails-hello`](https://github.com/momiji-rs/ferrox-examples/tree/main/rails-hello))
 
 | Server | `GET /` | `/` p99 | `GET /posts` | `/posts` p99 | `GET /posts/cached` | `/cached` p99 | RSS (MB) |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -120,7 +120,7 @@ Measured on Apple Silicon (macOS), Ruby `4.0.10`:
 
 In Bundler and Rails comparisons:
 - **Minimal Rack 3 (Bundler)**: Ferrox CLI `:ractor` (8w) **126.1 ms** vs Puma 8.2 single (`-t 3:3`) **164.3 ms** / cluster (`-w 8`) **183.5 ms**.
-- **Edge Rails 8.2 (`examples/rails-hello`)**: Ferrox CLI `:threaded` (1w) **890.1 ms** (8w: **974.8 ms**) vs Puma 8.2 cluster (`--preload -w 8`) **1,031.4 ms** / Puma single **1,468.5 ms**.
+- **Edge Rails 8.2 ([`rails-hello`](https://github.com/momiji-rs/ferrox-examples/tree/main/rails-hello))**: Ferrox CLI `:threaded` (1w) **890.1 ms** (8w: **974.8 ms**) vs Puma 8.2 cluster (`--preload -w 8`) **1,031.4 ms** / Puma single **1,468.5 ms**.
 
 ---
 
@@ -247,22 +247,23 @@ end
 
 Send `SIGUSR1` to inspect live metrics (`total`, `rejected`, `timed_out`, `in_flight`, `queue`, `conns`), or inspect `server.stats` in Ruby.
 
-### Rails 8.2 Ractor App & `Ferrox::CacheStore`
+### Showcase Examples & Edge Rails `Ferrox::CacheStore`
 
-Ferrox ships an edge Rails 8.2 Ractor example in [`examples/rails-hello`](examples/rails-hello):
+Production examples and reproducible benchmarks live in the companion repository [**`momiji-rs/ferrox-examples`**](https://github.com/momiji-rs/ferrox-examples) (including `ai-sse-gateway`, `rails-saas-catalog`, `mixed-ssr-bff`, `realtime-hub`, and [`rails-hello`](https://github.com/momiji-rs/ferrox-examples/tree/main/rails-hello)):
 
 ```ruby
 config.cache_store = Ferrox::CacheStore.new(max_entries: 10_000)
 ```
 
-Run the Rails example or benchmark:
+Run any example from `ferrox-examples`:
 
 ```sh
-cd examples/rails-hello
+git clone https://github.com/momiji-rs/ferrox-examples.git
+cd ferrox-examples/rails-hello
 bundle install
 bundle exec ruby --yjit run_ferrox.rb ractor 9299 8 fiber
 # Or run the full Ferrox vs Kino vs Puma comparison:
-bundle exec ruby bench.rb
+bundle exec ruby --yjit bench.rb
 ```
 
 ---

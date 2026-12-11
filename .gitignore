@@ -8,9 +8,6 @@
 /lib/ferrox/*/*.bundle
 /lib/ferrox/*/*.so
 /Gemfile.lock
-/examples/rails-hello/Gemfile.lock
-/examples/rails-hello/storage/*.sqlite3
-/examples/rails-hello/storage/*.sqlite3-*
 /coverage/
 *.profraw
 *.profdata
