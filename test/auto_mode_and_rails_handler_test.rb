@@ -128,4 +128,120 @@ class AutoModeAndRailsHandlerTest < Minitest::Test
       Ferrox::Server.new(DeepBlockerApp.new, host: "127.0.0.1", port: 0, workers: 1, mode: :auto)
     end
   end
+
+  def with_stubbed_rails
+    had_rails = Object.const_defined?(:Rails, false)
+    old_rails = had_rails ? Object.const_get(:Rails, false) : nil
+    Object.send(:remove_const, :Rails) if had_rails
+    Object.const_set(:Rails, Module.new)
+    yield
+  ensure
+    Object.send(:remove_const, :Rails) if Object.const_defined?(:Rails, false)
+    Object.const_set(:Rails, old_rails) if had_rails
+  end
+
+  def capture_stderr
+    old = $stderr
+    io = StringIO.new
+    $stderr = io
+    yield
+    io.string
+  ensure
+    $stderr = old
+  end
+
+  def test_rackup_handler_defaults_to_threaded_under_rails_and_loads_config_ferrox_rb
+    Dir.mktmpdir("ferrox-rails-handler") do |dir|
+      FileUtils.mkdir_p(File.join(dir, "config"))
+
+      # 1. Under Rails without config/ferrox.rb, non-shareable app boots cleanly in :threaded mode
+      with_stubbed_rails do
+        Dir.chdir(dir) do
+          started_server = nil
+          th = Thread.new do
+            Rackup::Handler::Ferrox.run(MutexHolderApp.new, Host: "127.0.0.1", Port: 0, Workers: 1) do |srv|
+              started_server = srv
+            end
+          end
+
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+          until started_server&.port&.positive? && started_server.stats[:ready_workers] >= 1
+            raise "Rackup handler failed to start under Rails" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+
+            sleep 0.01
+          end
+
+          assert_equal :threaded, started_server.mode
+          assert_equal false, started_server.fiber_scheduler
+          res = Net::HTTP.get_response(URI("http://127.0.0.1:#{started_server.port}/"))
+          assert_equal "200", res.code
+          assert_equal "mutex:1", res.body
+        ensure
+          started_server&.stop
+          th&.join(3)
+        end
+      end
+
+      # 2. config/ferrox.rb is auto-loaded by Rackup::Handler::Ferrox and respected even under Rails
+      File.write(File.join(dir, "config", "ferrox.rb"), <<~RUBY)
+        workers 3
+        mode :ractor
+      RUBY
+      with_stubbed_rails do
+        Dir.chdir(dir) do
+          shareable = Ractor.shareable_proc { |_env| [200, { "content-type" => "text/plain" }, ["cfg-ok"]] }
+          started_server = nil
+          th = Thread.new do
+            Rackup::Handler::Ferrox.run(shareable, Host: "127.0.0.1", Port: 0) do |srv|
+              started_server = srv
+            end
+          end
+
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+          until started_server&.port&.positive? && started_server.stats[:ready_workers] >= 3
+            raise "Rackup handler with config/ferrox.rb failed to start" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+
+            sleep 0.01
+          end
+
+          assert_equal :ractor, started_server.mode
+          assert_equal 3, started_server.workers
+          res = Net::HTTP.get_response(URI("http://127.0.0.1:#{started_server.port}/"))
+          assert_equal "200", res.code
+          assert_equal "cfg-ok", res.body
+        ensure
+          started_server&.stop
+          th&.join(3)
+        end
+      end
+    end
+  end
+
+  def test_cli_and_handler_print_actionable_hint_on_ractor_error
+    Dir.mktmpdir("ferrox-ractor-hint") do |dir|
+      ru_path = File.join(dir, "app.ru")
+      File.write(ru_path, <<~RUBY)
+        class Unshareable
+          def initialize = (@m = Mutex.new)
+          def call(_env) = [200, { "content-type" => "text/plain" }, ["ok"]]
+        end
+        run Unshareable.new
+      RUBY
+
+      err_io = StringIO.new
+      out_io = StringIO.new
+      rc = Ferrox::CLI.run(["-m", "ractor", ru_path], {}, stdout: out_io, stderr: err_io)
+      assert_equal 1, rc
+      assert_includes err_io.string, "-m threaded"
+      assert_includes err_io.string, "ferrox --check"
+
+      handler_err = capture_stderr do
+        assert_raises(Ractor::Error) do
+          Rackup::Handler::Ferrox.run(MutexHolderApp.new, Host: "127.0.0.1", Port: 0, Mode: :ractor)
+        end
+      end
+      assert_includes handler_err, "-m threaded"
+      assert_includes handler_err, "ferrox --check"
+    end
+  end
 end

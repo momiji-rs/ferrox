@@ -42,6 +42,13 @@ module Rackup
         else
           server.run
         end
+      rescue Ractor::Error => e
+        warn(
+          "ferrox: app is not Ractor-shareable (#{e.message}). " \
+          "Run with `-m threaded` / `Mode=threaded`, set `mode :threaded` in config/ferrox.rb, " \
+          "or inspect blockers with `ferrox --check config.ru`."
+        )
+        raise
       end
 
       def self.valid_options
@@ -52,7 +59,7 @@ module Rackup
           "tls_cert=PATH" => "Path to PEM TLS certificate chain",
           "tls_key=PATH" => "Path to PEM TLS private key",
           "Workers=N" => "Number of worker Ractors/threads (default: 8)",
-          "Mode=MODE" => "Concurrency mode: ractor, threaded, or auto (default: ractor)",
+          "Mode=MODE" => "Concurrency mode: ractor, threaded, or auto (default: threaded under Rails, ractor otherwise)",
           "max_connections=N" => "Maximum concurrent connections (default: 1024)",
           "queue_depth=N" => "Maximum accept queue depth (default: 1024)",
           "header_timeout=SEC" => "Request header timeout in seconds (default: 5.0)",
@@ -73,6 +80,15 @@ module Rackup
           next if val.nil?
 
           mapped[target] = coerce_option(val, type)
+        end
+        mapped[:config_file] = "config/ferrox.rb" if !mapped.key?(:config_file) && File.exist?("config/ferrox.rb")
+        if defined?(::Rails) && !mapped.key?(:mode)
+          cfg_has_mode = if mapped[:config_file]
+            ::Ferrox::Configuration.load_file(mapped[:config_file]).to_h.key?(:mode)
+          else
+            false
+          end
+          mapped[:mode] = :threaded unless cfg_has_mode
         end
         mapped
       end

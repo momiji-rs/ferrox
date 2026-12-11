@@ -404,6 +404,9 @@ module Ferrox
     rescue ArgumentError => e
       stderr.puts("ferrox: #{e.message}")
       1
+    rescue Ractor::Error => e
+      stderr.puts("ferrox: app is not Ractor-shareable (#{e.message}). Run with `-m threaded` or inspect blockers with `ferrox --check #{rackup_file}`.")
+      1
     end
   end
 end
