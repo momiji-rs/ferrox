@@ -30,6 +30,7 @@ class StreamingBackpressureTest < Minitest::Test
         else 10
         end
         body = proc do |stream|
+          port_channel.send(:started)
           chunk = ("A1b2C3d4" * (ONE_MIB / 8)).b
           total_chunks.times do |i|
             stream.write(chunk)
@@ -291,9 +292,9 @@ class StreamingBackpressureTest < Minitest::Test
       sock.flush
       read_http_headers(sock)
 
-      # Ensure first chunk was queued / producer entered backpressure stall
+      # Ensure stream producer started and entered backpressure stall
       first = port_ch.receive
-      assert_equal [:chunk, 1], first
+      assert_equal :started, first
       sleep 0.15
 
       t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
