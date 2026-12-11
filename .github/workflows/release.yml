@@ -100,7 +100,7 @@ jobs:
       - name: Install runtime dependency and smoke-test host native gem
         if: ${{ !matrix.alpine }}
         run: |
-          gem install rack --no-document
+          gem install rack logger --no-document
           NATIVE_GEM=$(find pkg -maxdepth 1 -name "ferrox-*-${{ matrix.platform }}.gem" | head -n 1)
           test -n "$NATIVE_GEM"
           ruby script/verify_native_gem.rb --install-smoke "$NATIVE_GEM"
@@ -110,7 +110,7 @@ jobs:
           NATIVE_GEM=$(find pkg -maxdepth 1 -name "ferrox-*-${{ matrix.platform }}.gem" | head -n 1)
           test -n "$NATIVE_GEM"
           docker run --rm -v "$PWD:/work" -w /work ruby:4.0-alpine \
-            sh -ec 'gem install rack --no-document && ruby script/verify_native_gem.rb --install-smoke "$1"' sh "$NATIVE_GEM"
+            sh -ec 'gem install rack logger --no-document && ruby script/verify_native_gem.rb --install-smoke "$1"' sh "$NATIVE_GEM"
 
   publish:
     name: Publish gems
