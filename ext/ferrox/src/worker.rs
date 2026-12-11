@@ -155,6 +155,7 @@ impl NativeWorker {
 
     #[inline]
     fn mark_req_finished(&self) {
+        self.server.oob_dirty.store(true, Ordering::Release);
         if let Some(slot) = self.server.worker_slots.get(self.worker_id) {
             slot.served.fetch_add(1, Ordering::Relaxed);
             let mut cur = slot.in_flight.load(Ordering::Relaxed);
@@ -224,6 +225,47 @@ impl NativeWorker {
     pub fn is_shutdown(&self) -> bool {
         self.server.shards_shutdown.load(Ordering::Acquire)
             || self.server.shutdown.load(Ordering::Acquire)
+    }
+
+    pub fn try_claim_out_of_band(&self) -> bool {
+        if !self.server.oob_dirty.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.server.draining.load(Ordering::Acquire)
+            || self.server.shards_shutdown.load(Ordering::Acquire)
+            || self.server.shutdown.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        if self.server.dispatcher.queue_len() > 0
+            || self.server.stats.in_flight_requests.load(Ordering::Acquire) > 0
+        {
+            return false;
+        }
+        if self
+            .server
+            .oob_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        self.server.oob_dirty.store(false, Ordering::Release);
+        if self.server.dispatcher.queue_len() > 0
+            || self.server.stats.in_flight_requests.load(Ordering::Acquire) > 0
+            || self.server.draining.load(Ordering::Acquire)
+            || self.server.shards_shutdown.load(Ordering::Acquire)
+            || self.server.shutdown.load(Ordering::Acquire)
+        {
+            self.server.oob_dirty.store(true, Ordering::Release);
+            self.server.oob_running.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
+    pub fn finish_out_of_band(&self) {
+        self.server.oob_running.store(false, Ordering::Release);
     }
 
     fn do_take_one_us(&self, ruby: &Ruby, timeout_us: i64, out_slot: RArray) -> Result<i32, Error> {

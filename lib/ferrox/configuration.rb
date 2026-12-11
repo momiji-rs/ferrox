@@ -396,6 +396,10 @@ module Ferrox
       register_hook(:after_request_complete, cb, block)
     end
 
+    def out_of_band(cb = nil, &block)
+      register_hook(:out_of_band, cb, block)
+    end
+
     def before_shutdown(cb = nil, &block)
       register_hook(:before_shutdown, cb, block)
     end

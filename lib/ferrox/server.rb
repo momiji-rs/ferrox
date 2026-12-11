@@ -482,6 +482,7 @@ module Ferrox
       after_worker_boot: nil,
       before_worker_shutdown: nil,
       after_request_complete: nil,
+      out_of_band: nil,
       before_shutdown: nil,
       after_stopped: nil,
       on_worker_exit: nil,
@@ -545,6 +546,7 @@ module Ferrox
       after_worker_boot: UNSET,
       before_worker_shutdown: UNSET,
       after_request_complete: UNSET,
+      out_of_band: UNSET,
       before_shutdown: UNSET,
       after_stopped: UNSET,
       on_worker_exit: UNSET,
@@ -618,6 +620,7 @@ module Ferrox
       @raw_after_worker_boot = resolve.call(after_worker_boot, :after_worker_boot)
       @raw_before_worker_shutdown = resolve.call(before_worker_shutdown, :before_worker_shutdown)
       @raw_after_request_complete = resolve.call(after_request_complete, :after_request_complete)
+      @raw_out_of_band = resolve.call(out_of_band, :out_of_band)
 
       if app
         resolve_and_prepare_app!(app)
@@ -1578,6 +1581,30 @@ module Ferrox
       end
     end
 
+    def self.safe_call_out_of_band(hooks, worker_id)
+      return unless hooks
+
+      hooks.each do |cb|
+        if cb.arity.zero?
+          cb.call
+        else
+          cb.call(worker_id)
+        end
+      rescue StandardError => e
+        warn("[ferrox] out_of_band hook failed: #{e.class}: #{e.message}")
+      end
+    end
+
+    def self.maybe_run_out_of_band(worker, hooks, worker_id)
+      return unless hooks && worker.try_claim_out_of_band?
+
+      begin
+        safe_call_out_of_band(hooks, worker_id)
+      ensure
+        worker.finish_out_of_band
+      end
+    end
+
     def self.build_lowlevel_error_response(handler, err, env, default_status = 500)
       return [default_status, ERROR_HEADERS, ERROR_BODY] unless handler
 
@@ -1613,6 +1640,7 @@ module Ferrox
       after_worker_boot: nil,
       before_worker_shutdown: nil,
       after_request_complete: nil,
+      out_of_band: nil,
       early_hints: false,
       exit_channel: nil
     )
@@ -1659,25 +1687,29 @@ module Ferrox
                   active_hijacked = true
                   active_cid = nil
                   pooled_hijack = Hijack.new(worker, 0, nil)
+                  maybe_run_out_of_band(worker, out_of_band, worker_id)
                   res = worker.take_one_us(50_000, out_slot)
                 elsif env[RACK_UPGRADE_Q] == :websocket && (upgrade_handler = env[RACK_UPGRADE] || (headers && headers[RACK_UPGRADE]))
                   body.close if body.respond_to?(:close)
                   Ferrox::WebSocket.handle_upgrade(worker, cid, env, headers, upgrade_handler)
                   active_cid = nil
                   safe_call_after_request(after_request_complete, env, 101) if after_request_complete
+                  maybe_run_out_of_band(worker, out_of_band, worker_id)
                   res = worker.take_one_us(50_000, out_slot)
                 elsif headers && (partial_cb = headers[RACK_HIJACK]) && partial_cb.respond_to?(:call)
                   stream_committed = true
                   partial_hijack_response(worker, cid, status, headers, partial_cb, body)
                   active_cid = nil
                   safe_call_after_request(after_request_complete, env, status) if after_request_complete
+                  maybe_run_out_of_band(worker, out_of_band, worker_id)
                   res = worker.take_one_us(50_000, out_slot)
                 elsif status == 204 || status == 304
                   body.close if body.respond_to?(:close)
                   active_cid = nil
-                  if after_request_complete
+                  if after_request_complete || out_of_band
                     worker.respond(cid, status, headers, EMPTY_STRING)
-                    safe_call_after_request(after_request_complete, env, status)
+                    safe_call_after_request(after_request_complete, env, status) if after_request_complete
+                    maybe_run_out_of_band(worker, out_of_band, worker_id)
                     res = worker.take_one_us(50_000, out_slot)
                   else
                     res = worker.respond_and_take_one(cid, status, headers, EMPTY_STRING, 50_000, out_slot)
@@ -1690,18 +1722,20 @@ module Ferrox
                     EMPTY_STRING
                   end
                   active_cid = nil
-                  if after_request_complete
+                  if after_request_complete || out_of_band
                     worker.respond(cid, status, headers, head_payload)
-                    safe_call_after_request(after_request_complete, env, status)
+                    safe_call_after_request(after_request_complete, env, status) if after_request_complete
+                    maybe_run_out_of_band(worker, out_of_band, worker_id)
                     res = worker.take_one_us(50_000, out_slot)
                   else
                     res = worker.respond_and_take_one(cid, status, headers, head_payload, 50_000, out_slot)
                   end
                 elsif body.instance_of?(Array)
                   active_cid = nil
-                  if after_request_complete
+                  if after_request_complete || out_of_band
                     worker.respond(cid, status, headers, body)
-                    safe_call_after_request(after_request_complete, env, status)
+                    safe_call_after_request(after_request_complete, env, status) if after_request_complete
+                    maybe_run_out_of_band(worker, out_of_band, worker_id)
                     res = worker.take_one_us(50_000, out_slot)
                   else
                     res = worker.respond_and_take_one(cid, status, headers, body, 50_000, out_slot)
@@ -1710,9 +1744,10 @@ module Ferrox
                   payload = body.to_ary
                   body.close if body.respond_to?(:close)
                   active_cid = nil
-                  if after_request_complete
+                  if after_request_complete || out_of_band
                     worker.respond(cid, status, headers, payload)
-                    safe_call_after_request(after_request_complete, env, status)
+                    safe_call_after_request(after_request_complete, env, status) if after_request_complete
+                    maybe_run_out_of_band(worker, out_of_band, worker_id)
                     res = worker.take_one_us(50_000, out_slot)
                   else
                     res = worker.respond_and_take_one(cid, status, headers, payload, 50_000, out_slot)
@@ -1727,12 +1762,14 @@ module Ferrox
                   end
                   active_cid = nil
                   safe_call_after_request(after_request_complete, env, status) if after_request_complete
+                  maybe_run_out_of_band(worker, out_of_band, worker_id)
                   res = worker.take_one_us(50_000, out_slot)
                 else
                   stream_committed = true
                   stream_response(worker, cid, status, headers, body)
                   active_cid = nil
                   safe_call_after_request(after_request_complete, env, status) if after_request_complete
+                  maybe_run_out_of_band(worker, out_of_band, worker_id)
                   res = worker.take_one_us(50_000, out_slot)
                 end
               rescue StandardError => err
@@ -1741,11 +1778,13 @@ module Ferrox
                   active_cid = nil
                   pooled_hijack = Hijack.new(worker, 0, nil)
                   safe_call_error(on_error, err, env) if on_error
+                  maybe_run_out_of_band(worker, out_of_band, worker_id)
                   res = worker.take_one_us(50_000, out_slot)
                 elsif stream_committed
                   active_cid = nil
                   safe_call_error(on_error, err, env) if on_error
                   safe_call_after_request(after_request_complete, env, status || 500) if after_request_complete
+                  maybe_run_out_of_band(worker, out_of_band, worker_id)
                   res = worker.take_one_us(50_000, out_slot)
                 else
                   active_cid = nil
@@ -1753,12 +1792,14 @@ module Ferrox
                   worker.respond(cid, err_st, err_hdrs, err_body)
                   safe_call_error(on_error, err, env) if on_error
                   safe_call_after_request(after_request_complete, env, err_st) if after_request_complete
+                  maybe_run_out_of_band(worker, out_of_band, worker_id)
                   res = worker.take_one_us(50_000, out_slot)
                 end
               ensure
                 req_input.close if req_input.is_a?(FileInput) && !hijack&.hijacked?
               end
             else
+              maybe_run_out_of_band(worker, out_of_band, worker_id)
               res = worker.take_one_us(50_000, out_slot)
             end
           end
@@ -1915,7 +1956,7 @@ module Ferrox
                     req_input.close if req_input.is_a?(FileInput) && !req_hijack&.hijacked?
                   end
 
-                  if scheduler.has_pending? || after_request_complete || deferred_err
+                  if scheduler.has_pending? || after_request_complete || out_of_band || deferred_err
                     worker.respond(cid, status, headers, sync_payload)
                     safe_call_error(on_error, deferred_err, env) if deferred_err && on_error
                     safe_call_after_request(after_request_complete, env, sent_status) if after_request_complete
@@ -1945,6 +1986,7 @@ module Ferrox
             clean_shutdown = true
             break
           end
+          maybe_run_out_of_band(worker, out_of_band, worker_id) unless shutdown_seen || scheduler.has_pending?
         end
       rescue Exception => fatal # rubocop:disable Lint/RescueException
         if active_cid && !active_hijacked
@@ -2046,6 +2088,7 @@ module Ferrox
       @after_worker_boot = normalize_hooks(@raw_after_worker_boot, shareable: shareable)
       @before_worker_shutdown = normalize_hooks(@raw_before_worker_shutdown, shareable: shareable)
       @after_request_complete = normalize_hooks(@raw_after_request_complete, shareable: shareable)
+      @out_of_band = normalize_hooks(@raw_out_of_band, shareable: shareable)
     end
 
     def load_deferred_app!
@@ -2128,13 +2171,14 @@ module Ferrox
       after_wb = @after_worker_boot
       before_ws = @before_worker_shutdown
       after_req = @after_request_complete
+      oob_hooks = @out_of_band
       exit_ch = @exit_channel
       threaded = @mode != :ractor
       eh = @early_hints
 
       @worker_backoff.record_boot(wid)
       handle = if threaded
-        Thread.new(sid, wid, @app, @fiber_scheduler, allow_hijack, ll_err, on_err, after_wb, before_ws, after_req, eh, exit_ch) do |s, w, a, us, af, lle, oe, awb, bws, arc, ehp, ec|
+        Thread.new(sid, wid, @app, @fiber_scheduler, allow_hijack, ll_err, on_err, after_wb, before_ws, after_req, oob_hooks, eh, exit_ch) do |s, w, a, us, af, lle, oe, awb, bws, arc, oob, ehp, ec|
           Ferrox::Server.run_worker_loop(
             s, w, a, us, true, af,
             lowlevel_error_handler: lle,
@@ -2142,12 +2186,13 @@ module Ferrox
             after_worker_boot: awb,
             before_worker_shutdown: bws,
             after_request_complete: arc,
+            out_of_band: oob,
             early_hints: ehp,
             exit_channel: ec
           )
         end
       else
-        Ractor.new(sid, wid, @app, @fiber_scheduler, allow_hijack, ll_err, on_err, after_wb, before_ws, after_req, eh, exit_ch) do |s, w, a, us, af, lle, oe, awb, bws, arc, ehp, ec|
+        Ractor.new(sid, wid, @app, @fiber_scheduler, allow_hijack, ll_err, on_err, after_wb, before_ws, after_req, oob_hooks, eh, exit_ch) do |s, w, a, us, af, lle, oe, awb, bws, arc, oob, ehp, ec|
           Ferrox::Server.run_worker_loop(
             s, w, a, us, false, af,
             lowlevel_error_handler: lle,
@@ -2155,6 +2200,7 @@ module Ferrox
             after_worker_boot: awb,
             before_worker_shutdown: bws,
             after_request_complete: arc,
+            out_of_band: oob,
             early_hints: ehp,
             exit_channel: ec
           )

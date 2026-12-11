@@ -269,6 +269,14 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
         method!(worker::NativeWorker::fiber_resumed, 0),
     )?;
     worker_class.define_method("shutdown?", method!(worker::NativeWorker::is_shutdown, 0))?;
+    worker_class.define_method(
+        "try_claim_out_of_band?",
+        method!(worker::NativeWorker::try_claim_out_of_band, 0),
+    )?;
+    worker_class.define_method(
+        "finish_out_of_band",
+        method!(worker::NativeWorker::finish_out_of_band, 0),
+    )?;
 
     let ws_class = native.define_class("WebSocket", ruby.class_object())?;
     ws_class.define_singleton_method("new", function!(ws::NativeWebSocket::new, 1))?;
