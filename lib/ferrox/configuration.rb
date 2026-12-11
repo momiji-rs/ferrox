@@ -127,12 +127,32 @@ module Ferrox
       @options[:processes] = self.class.validate_positive_int("processes", val)
     end
 
+    def preload_app(val = UNSET)
+      return @options[:preload_app] if val.equal?(UNSET)
+
+      @options[:preload_app] = !!val
+    end
+
+    def directory(val = UNSET)
+      return @options[:directory] if val.equal?(UNSET)
+
+      @options[:directory] = val&.to_s
+    end
+
     def before_fork(cb = nil, &block)
       register_hook(:before_fork, cb, block)
     end
 
     def after_fork(cb = nil, &block)
       register_hook(:after_fork, cb, block)
+    end
+
+    def before_phased_restart(cb = nil, &block)
+      register_hook(:before_phased_restart, cb, block)
+    end
+
+    def after_phased_restart(cb = nil, &block)
+      register_hook(:after_phased_restart, cb, block)
     end
 
     def mode(val = UNSET)

@@ -298,6 +298,10 @@ module Ferrox
       host: "127.0.0.1",
       port: 9292,
       processes: 1,
+      preload_app: true,
+      app_loader: nil,
+      rackup_file: nil,
+      directory: nil,
       workers: 8,
       mode: :ractor,
       fiber_scheduler: true,
@@ -324,17 +328,23 @@ module Ferrox
       tls_cert: nil,
       tls_key: nil,
       before_fork: nil,
-      after_fork: nil
+      after_fork: nil,
+      before_phased_restart: nil,
+      after_phased_restart: nil
     }.freeze
 
     attr_reader :host, :port, :processes, :workers, :mode, :pidfile, :unix, :tls_cert, :tls_key,
-                :child_pids, :control_bind, :control_port
+                :child_pids, :control_bind, :control_port, :preload_app, :directory, :phased_restarts
 
     def initialize(
-      app,
+      app = nil,
       host: UNSET,
       port: UNSET,
       processes: UNSET,
+      preload_app: UNSET,
+      app_loader: UNSET,
+      rackup_file: UNSET,
+      directory: UNSET,
       workers: UNSET,
       mode: UNSET,
       fiber_scheduler: UNSET,
@@ -362,6 +372,8 @@ module Ferrox
       tls_key: UNSET,
       before_fork: UNSET,
       after_fork: UNSET,
+      before_phased_restart: UNSET,
+      after_phased_restart: UNSET,
       config_file: nil
     )
       cfg_opts = if config_file
@@ -372,28 +384,47 @@ module Ferrox
 
       resolve = ->(val, key) { val.equal?(UNSET) ? cfg_opts.fetch(key, DEFAULTS[key]) : val }
 
-      resolved_mode = resolve.call(mode, :mode)
-      case resolved_mode
-      when :ractor
-        @app = Ractor.make_shareable(app)
-        @mode = :ractor
-      when :auto
-        begin
-          @app = Ractor.make_shareable(app)
-          @mode = :ractor
-        rescue Ractor::IsolationError, TypeError
-          @app = app
-          @mode = :threaded
-        end
-      else
-        @app = app
-        @mode = :threaded
+      @processes = Integer(resolve.call(processes, :processes))
+      raise ArgumentError, "processes must be positive (got #{@processes})" if @processes <= 0
+
+      @preload_app = !!resolve.call(preload_app, :preload_app)
+      @app_loader = resolve.call(app_loader, :app_loader)
+      @rackup_file = resolve.call(rackup_file, :rackup_file)
+      @directory = resolve.call(directory, :directory)
+
+      if @app_loader && !@app_loader.respond_to?(:call)
+        raise ArgumentError, "app_loader must respond to #call"
+      end
+      if app.nil? && @app_loader.nil? && (@rackup_file.nil? || @rackup_file.empty?)
+        raise ArgumentError, "an app, app_loader, or rackup_file is required"
       end
 
+      @configured_mode = resolve.call(mode, :mode)
       @log_requests = resolve.call(log_requests, :log_requests)
-      if @log_requests
-        @app = RequestLogger.new(@app)
-        @app = Ractor.make_shareable(@app) if @mode == :ractor
+
+      @app = nil
+      @mode = case @configured_mode
+      when :ractor then :ractor
+      when :auto then :ractor
+      else :threaded
+      end
+
+      @lowlevel_error_handler = resolve.call(lowlevel_error_handler, :lowlevel_error_handler)
+      if @lowlevel_error_handler && !@lowlevel_error_handler.respond_to?(:call)
+        raise ArgumentError, "lowlevel_error_handler must respond to #call"
+      end
+
+      @raw_on_error = resolve.call(on_error, :on_error)
+      @raw_after_worker_boot = resolve.call(after_worker_boot, :after_worker_boot)
+      @raw_before_worker_shutdown = resolve.call(before_worker_shutdown, :before_worker_shutdown)
+      @raw_after_request_complete = resolve.call(after_request_complete, :after_request_complete)
+
+      if app
+        resolve_and_prepare_app!(app)
+      elsif @processes == 1 || @preload_app
+        load_deferred_app!
+      else
+        prepare_ractor_hooks!(shareable: @configured_mode == :ractor)
       end
 
       @max_connections = resolve.call(max_connections, :max_connections)
@@ -404,25 +435,7 @@ module Ferrox
       @pidfile = resolve.call(pidfile, :pidfile)
       @control_bind = resolve.call(control_bind, :control_bind)
       @control_token = resolve.call(control_token, :control_token)
-      @lowlevel_error_handler = resolve.call(lowlevel_error_handler, :lowlevel_error_handler)
-      if @lowlevel_error_handler
-        unless @lowlevel_error_handler.respond_to?(:call)
-          raise ArgumentError, "lowlevel_error_handler must respond to #call"
-        end
-        @lowlevel_error_handler = Ractor.make_shareable(@lowlevel_error_handler) if @mode == :ractor
-      end
-
-      @on_error = normalize_hooks(resolve.call(on_error, :on_error), shareable: @mode == :ractor)
       @after_boot = normalize_hooks(resolve.call(after_boot, :after_boot))
-      @after_worker_boot = normalize_hooks(resolve.call(after_worker_boot, :after_worker_boot), shareable: @mode == :ractor)
-      @before_worker_shutdown = normalize_hooks(
-        resolve.call(before_worker_shutdown, :before_worker_shutdown),
-        shareable: @mode == :ractor
-      )
-      @after_request_complete = normalize_hooks(
-        resolve.call(after_request_complete, :after_request_complete),
-        shareable: @mode == :ractor
-      )
       @before_shutdown = normalize_hooks(resolve.call(before_shutdown, :before_shutdown))
       @after_stopped = normalize_hooks(resolve.call(after_stopped, :after_stopped))
       @on_worker_exit = normalize_hooks(resolve.call(on_worker_exit, :on_worker_exit))
@@ -436,6 +449,8 @@ module Ferrox
 
       @before_fork = normalize_hooks(resolve.call(before_fork, :before_fork))
       @after_fork = normalize_hooks(resolve.call(after_fork, :after_fork))
+      @before_phased_restart = normalize_hooks(resolve.call(before_phased_restart, :before_phased_restart))
+      @after_phased_restart = normalize_hooks(resolve.call(after_phased_restart, :after_phased_restart))
 
       @native_options = {
         max_connections: @max_connections,
@@ -452,19 +467,12 @@ module Ferrox
 
       host = resolve.call(host, :host)
       port = resolve.call(port, :port)
-      processes = resolve.call(processes, :processes)
       workers = resolve.call(workers, :workers)
-      mode = @mode
       fiber_scheduler = resolve.call(fiber_scheduler, :fiber_scheduler)
       cors = resolve.call(cors, :cors)
-      @app ||= app
       @host = host.to_s
       @port = Integer(port)
-      @processes = Integer(processes)
-      raise ArgumentError, "processes must be positive (got #{@processes})" if @processes <= 0
-
       @workers = Integer(workers)
-      @mode = mode
       @fiber_scheduler = !!fiber_scheduler
       @cors_rules = normalize_cors_rules(cors)
       @server_id = nil
@@ -473,6 +481,7 @@ module Ferrox
       @control_port = nil
       @master_listener_fd = nil
       @child_pids = []
+      @draining_pids = {}
       @ractors = []
       @threads = []
       @workers_mutex = Mutex.new
@@ -483,6 +492,10 @@ module Ferrox
       @supervisor_thread = nil
       @stopping = false
       @respawns = 0
+      @phased_restarts = 0
+      @phased_restart_requested = false
+      @phased_restart_mutex = Mutex.new
+      @phased_restart_thread = nil
       @stop_mutex = Mutex.new
       @stop_thread = nil
     end
@@ -526,6 +539,7 @@ module Ferrox
           alive_children: live_pids.size,
           pids: live_pids,
           respawns: @respawns,
+          phased_restarts: @phased_restarts,
           port: @port,
           control_port: @control_port,
           mode: @mode,
@@ -583,6 +597,7 @@ module Ferrox
         ctrl_id = nil
         cm_id = nil
         sup_thread = nil
+        pr_thread = nil
         do_shutdown_hook = false
         @stop_mutex.synchronize do
           return if @stopping && @child_pids.empty? && @master_listener_fd.nil? && @control_id.nil? && @cluster_metrics_id.nil?
@@ -597,6 +612,8 @@ module Ferrox
           do_shutdown_hook = true
           sup_thread = @supervisor_thread
           @supervisor_thread = nil
+          pr_thread = @phased_restart_thread
+          @phased_restart_thread = nil
           listener_fd = @master_listener_fd
           @master_listener_fd = nil
           remove_pidfile!
@@ -608,8 +625,11 @@ module Ferrox
           Native.control_update_master(ctrl_id, false, true, @respawns, live)
         end
         sup_thread&.join
+        pr_thread&.join
         pids = @workers_mutex.synchronize do
-          copy = @child_pids.compact
+          draining = @draining_pids ? @draining_pids.keys : []
+          @draining_pids&.clear
+          copy = (@child_pids.compact + draining).uniq
           @child_pids.clear
           copy
         end
@@ -679,6 +699,79 @@ module Ferrox
       stop if @server_id || (@child_pids && !@child_pids.empty?) || @master_listener_fd || @control_id
       @stop_thread&.join
       remove_pidfile!
+    end
+
+    def phased_restart(grace_timeout: 5.0)
+      if @processes <= 1
+        raise ArgumentError, "phased_restart requires multiprocess mode (processes > 1)"
+      end
+
+      completed = false
+      after_hook = nil
+      @phased_restart_mutex.synchronize do
+        return false if @stopping || @master_listener_fd.nil?
+
+        invoke_main_hook(@before_phased_restart, self)
+        Native.control_set_phased_restarting(@control_id, true) if @control_id
+
+        begin
+          @processes.times do |idx|
+            break if @stopping
+
+            shadow_slot = @cluster_metrics_id ? Native.cluster_metrics_shadow_slot(@cluster_metrics_id, idx) : nil
+            new_pid = fork_child_process(
+              idx,
+              @master_listener_fd,
+              @control_id,
+              @cluster_metrics_id,
+              metrics_slot: shadow_slot
+            )
+
+            stopped_early = @workers_mutex.synchronize { @stopping }
+            if stopped_early
+              drain_or_kill_pid(new_pid, 1.0)
+              break
+            end
+
+            old_raw_slot = @cluster_metrics_id ? Native.cluster_metrics_promote_shadow(@cluster_metrics_id, idx) : nil
+            old_pid = nil
+            @workers_mutex.synchronize do
+              old_pid = @child_pids[idx]
+              @child_pids[idx] = new_pid
+              @draining_pids[old_pid] = { raw_slot: old_raw_slot, done: false } if old_pid
+              @child_backoff.record_boot(idx)
+            end
+
+            if @control_id
+              live = @workers_mutex.synchronize { @child_pids.compact }
+              Native.control_update_master(@control_id, true, false, @respawns, live)
+            end
+
+            if old_pid
+              drain_or_kill_pid(old_pid, grace_timeout) do
+                @workers_mutex.synchronize { @draining_pids[old_pid]&.[](:done) }
+              end
+              @workers_mutex.synchronize { @draining_pids.delete(old_pid) }
+            end
+
+            if @cluster_metrics_id && !old_raw_slot.nil?
+              Native.cluster_metrics_bank_raw_slot(@cluster_metrics_id, old_raw_slot)
+            end
+          end
+
+          unless @stopping
+            @phased_restarts += 1
+            Native.control_record_phased_restart(@control_id) if @control_id
+            completed = true
+            after_hook = @after_phased_restart
+          end
+        ensure
+          Native.control_set_phased_restarting(@control_id, false) if @control_id
+        end
+      end
+
+      invoke_main_hook(after_hook, self) if completed && after_hook
+      completed
     end
 
     def wait
@@ -1230,6 +1323,86 @@ module Ferrox
 
     private
 
+    def resolve_and_prepare_app!(raw_app)
+      case @configured_mode
+      when :ractor
+        @app = Ractor.make_shareable(raw_app)
+        @mode = :ractor
+      when :auto
+        begin
+          @app = Ractor.make_shareable(raw_app)
+          @mode = :ractor
+        rescue Ractor::IsolationError, TypeError
+          @app = raw_app
+          @mode = :threaded
+        end
+      else
+        @app = raw_app
+        @mode = :threaded
+      end
+
+      if @log_requests
+        @app = RequestLogger.new(@app)
+        @app = Ractor.make_shareable(@app) if @mode == :ractor
+      end
+
+      prepare_ractor_hooks!(shareable: @mode == :ractor)
+    end
+
+    def prepare_ractor_hooks!(shareable:)
+      if @lowlevel_error_handler
+        @lowlevel_error_handler = Ractor.make_shareable(@lowlevel_error_handler) if shareable
+      end
+      @on_error = normalize_hooks(@raw_on_error, shareable: shareable)
+      @after_worker_boot = normalize_hooks(@raw_after_worker_boot, shareable: shareable)
+      @before_worker_shutdown = normalize_hooks(@raw_before_worker_shutdown, shareable: shareable)
+      @after_request_complete = normalize_hooks(@raw_after_request_complete, shareable: shareable)
+    end
+
+    def load_deferred_app!
+      raw_app = if @app_loader
+        @app_loader.call
+      elsif @rackup_file && !@rackup_file.empty?
+        Ferrox::CLI.load_rackup(@rackup_file)
+      else
+        raise ArgumentError, "no app_loader or rackup_file configured"
+      end
+      resolve_and_prepare_app!(raw_app)
+    end
+
+    def drain_or_kill_pid(pid, grace_timeout)
+      Process.kill("TERM", pid)
+    rescue Errno::ESRCH, Errno::ECHILD
+      return
+    else
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + Float(grace_timeout)
+      loop do
+        break if block_given? && yield
+
+        exited = begin
+          Process.waitpid(pid, Process::WNOHANG)
+        rescue Errno::ECHILD
+          pid
+        end
+        return if exited
+
+        break if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+
+        sleep 0.02
+      end
+
+      begin
+        Process.kill("KILL", pid)
+      rescue Errno::ESRCH, Errno::ECHILD
+        nil
+      end
+      begin
+        Process.waitpid(pid)
+      rescue Errno::ECHILD, Errno::EINTR
+        nil
+      end
+    end
+
     def normalize_hooks(val, shareable: false)
       return nil if val.nil?
 
@@ -1343,7 +1516,7 @@ module Ferrox
       end
     end
 
-    def start_single_process(listener_fd:, shared_listener:, cluster_metrics_id: nil, child_index: nil)
+    def start_single_process(listener_fd:, shared_listener:, cluster_metrics_id: nil, child_index: nil, metrics_slot: nil)
       opts = @native_options.dup
       if listener_fd
         opts[:listener_fd] = listener_fd
@@ -1352,6 +1525,7 @@ module Ferrox
       if cluster_metrics_id && !child_index.nil?
         opts[:cluster_metrics_id] = cluster_metrics_id
         opts[:child_index] = child_index
+        opts[:metrics_slot] = metrics_slot unless metrics_slot.nil?
       end
 
       @server_id, @port = Native.server_start(@host, @port, @workers, @cors_rules, opts)
@@ -1375,7 +1549,7 @@ module Ferrox
       Native.wait_workers_ready(@server_id)
     end
 
-    def fork_child_process(idx, fd_for_child, ctrl_id, cm_id)
+    def fork_child_process(idx, fd_for_child, ctrl_id, cm_id, metrics_slot: nil)
       ready_r, ready_w = IO.pipe
       pid = Process.fork do
         ready_r.close
@@ -1385,6 +1559,7 @@ module Ferrox
         @cluster_metrics_id = nil
         @processes = 1
         @child_pids = nil
+        @draining_pids = nil
         @master_listener_fd = nil
         @pidfile = nil
         @pidfile_owned = false
@@ -1392,13 +1567,18 @@ module Ferrox
         @before_shutdown = nil
         @after_stopped = nil
         @on_worker_exit = nil
+        @before_phased_restart = nil
+        @after_phased_restart = nil
+        Dir.chdir(File.realpath(@directory)) if @directory && !@directory.empty?
+        load_deferred_app! if @app.nil?
         trap_child_signals
         invoke_main_hook(@after_fork, idx)
         start_single_process(
           listener_fd: fd_for_child,
           shared_listener: true,
           cluster_metrics_id: cm_id,
-          child_index: idx
+          child_index: idx,
+          metrics_slot: metrics_slot
         )
         Native.close_fd(fd_for_child)
         ready_w.write("R")
@@ -1407,7 +1587,7 @@ module Ferrox
         @stop_thread&.join
         stop
         exit!(0)
-      rescue StandardError => e
+      rescue Exception => e # rubocop:disable Lint/RescueException
         warn("[ferrox] worker process #{idx} error: #{e.class}: #{e.message}")
         begin
           ready_w.close unless ready_w.closed?
@@ -1421,11 +1601,18 @@ module Ferrox
       deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 30.0
       loop do
         rem = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        raise "Timed out waiting for ferrox worker process #{idx} to boot" if rem <= 0
+        if rem <= 0
+          Process.kill("KILL", pid) rescue nil
+          Process.waitpid(pid) rescue nil
+          raise "Timed out waiting for ferrox worker process #{idx} to boot"
+        end
         next unless IO.select([ready_r], nil, nil, rem)
 
         chunk = ready_r.read(1)
-        raise "ferrox worker process #{idx} failed during startup" if chunk.nil?
+        if chunk.nil?
+          Process.waitpid(pid) rescue nil
+          raise "ferrox worker process #{idx} failed during startup"
+        end
         break
       end
       pid
@@ -1440,6 +1627,17 @@ module Ferrox
           sleep 0.05
           break if @stopping
 
+          if @phased_restart_requested || (@control_id && Native.control_take_phased_restart(@control_id))
+            @phased_restart_requested = false
+            unless @phased_restart_thread&.alive?
+              @phased_restart_thread = Thread.new do
+                phased_restart
+              rescue StandardError => e
+                warn("[ferrox] phased_restart failed: #{e.class}: #{e.message}")
+              end
+            end
+          end
+
           loop do
             exited_pid, status = begin
               Process.waitpid2(-1, Process::WNOHANG)
@@ -1447,6 +1645,16 @@ module Ferrox
               nil
             end
             break unless exited_pid
+
+            draining_handled = @workers_mutex.synchronize do
+              if (entry = @draining_pids&.[](exited_pid))
+                entry[:done] = true
+                true
+              else
+                false
+              end
+            end
+            next if draining_handled
 
             idx = @workers_mutex.synchronize { @child_pids&.index(exited_pid) }
             next unless idx && !@stopping
@@ -1573,6 +1781,7 @@ module Ferrox
           Thread.new { $stderr.puts(format_stats_line) }
         end
       end
+      Signal.trap("USR2", "IGNORE") if Signal.list.key?("USR2")
     end
 
     def trap_signals
@@ -1590,6 +1799,11 @@ module Ferrox
               nil
             end
             Thread.new { $stderr.puts(format_stats_line) }
+          end
+        end
+        if Signal.list.key?("USR2")
+          Signal.trap("USR2") do
+            @phased_restart_requested = true
           end
         end
         return

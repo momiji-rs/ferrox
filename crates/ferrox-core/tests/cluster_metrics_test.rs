@@ -127,3 +127,48 @@ fn fork_shares_live_counters_across_process_boundary() {
     assert_eq!(snap.requests_total, 42);
     assert_eq!(snap.queue_wait.count, 42);
 }
+
+#[test]
+fn shadow_slot_overlap_preserves_monotonicity_across_phased_swap() {
+    let cm = SharedClusterMetrics::new(2).unwrap();
+    let orig_raw = cm.active_raw_slot(0).unwrap();
+    let shadow_raw = cm.shadow_raw_slot(0).unwrap();
+    assert_ne!(orig_raw, shadow_raw);
+
+    let old_slot = cm.raw_slot(orig_raw).unwrap();
+    old_slot.pid.store(101, Ordering::Release);
+    old_slot.requests_total.store(50, Ordering::Release);
+    old_slot.in_flight_requests.store(3, Ordering::Release);
+
+    // New child boots into shadow slot while old child is still finishing requests.
+    let new_slot = cm.raw_slot(shadow_raw).unwrap();
+    new_slot.pid.store(202, Ordering::Release);
+    new_slot.requests_total.store(10, Ordering::Release);
+    new_slot.in_flight_requests.store(1, Ordering::Release);
+
+    let overlap_snap = cm.snapshot();
+    assert_eq!(overlap_snap.requests_total, 60);
+    assert_eq!(overlap_snap.in_flight_requests, 4);
+    assert_eq!(overlap_snap.children[0].pid, 101);
+
+    // Promote shadow slot atomically -> returns old_raw, children[0] now reflects 202.
+    let retired_raw = cm.promote_shadow_slot(0).unwrap();
+    assert_eq!(retired_raw, orig_raw);
+
+    let promoted_snap = cm.snapshot();
+    assert_eq!(promoted_snap.requests_total, 60);
+    assert_eq!(promoted_snap.children[0].pid, 202);
+    assert_eq!(cm.shadow_raw_slot(0).unwrap(), retired_raw);
+
+    // Old child drains remaining 2 requests and exits; bank old raw slot.
+    old_slot.requests_total.store(55, Ordering::Release);
+    old_slot.in_flight_requests.store(0, Ordering::Release);
+    cm.bank_and_reset_raw_slot(retired_raw);
+
+    let final_snap = cm.snapshot();
+    assert_eq!(final_snap.requests_total, 65);
+    assert_eq!(final_snap.in_flight_requests, 1);
+    assert_eq!(final_snap.children[0].pid, 202);
+    assert_eq!(old_slot.pid.load(Ordering::Acquire), 0);
+    assert_eq!(old_slot.requests_total.load(Ordering::Acquire), 0);
+}

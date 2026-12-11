@@ -43,6 +43,18 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
         function!(server::cluster_metrics_bank_slot, 2),
     )?;
     native.define_singleton_method(
+        "cluster_metrics_shadow_slot",
+        function!(server::cluster_metrics_shadow_slot, 2),
+    )?;
+    native.define_singleton_method(
+        "cluster_metrics_promote_shadow",
+        function!(server::cluster_metrics_promote_shadow, 2),
+    )?;
+    native.define_singleton_method(
+        "cluster_metrics_bank_raw_slot",
+        function!(server::cluster_metrics_bank_raw_slot, 2),
+    )?;
+    native.define_singleton_method(
         "cluster_metrics_destroy",
         function!(server::cluster_metrics_destroy, 1),
     )?;
@@ -66,6 +78,18 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     native.define_singleton_method(
         "control_set_draining",
         function!(control::control_set_draining, 1),
+    )?;
+    native.define_singleton_method(
+        "control_take_phased_restart",
+        function!(control::control_take_phased_restart, 1),
+    )?;
+    native.define_singleton_method(
+        "control_set_phased_restarting",
+        function!(control::control_set_phased_restarting, 2),
+    )?;
+    native.define_singleton_method(
+        "control_record_phased_restart",
+        function!(control::control_record_phased_restart, 1),
     )?;
     native.define_singleton_method("control_stop", function!(control::control_stop, 1))?;
     native.define_singleton_method(

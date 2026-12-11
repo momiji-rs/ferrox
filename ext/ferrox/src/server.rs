@@ -146,10 +146,10 @@ impl ServerState {
 
     #[inline]
     pub fn sync_shared_slot(&self) {
-        let Some((ref cm, idx)) = self.shared_slot else {
+        let Some((ref cm, raw_idx)) = self.shared_slot else {
             return;
         };
-        let Some(slot) = cm.slot(idx) else {
+        let Some(slot) = cm.raw_slot(raw_idx) else {
             return;
         };
         slot.pid.store(std::process::id() as i32, Ordering::Relaxed);
@@ -260,6 +260,21 @@ pub fn cluster_metrics_create(ruby: &Ruby, num_children: usize) -> Result<u64, E
 pub fn cluster_metrics_bank_slot(id: u64, idx: usize) -> Value {
     if let Some(cm) = get_cluster_metrics(id) {
         cm.bank_and_reset_slot(idx);
+    }
+    Ruby::get().unwrap().qnil().as_value()
+}
+
+pub fn cluster_metrics_shadow_slot(id: u64, idx: usize) -> Option<usize> {
+    get_cluster_metrics(id).and_then(|cm| cm.shadow_raw_slot(idx))
+}
+
+pub fn cluster_metrics_promote_shadow(id: u64, idx: usize) -> Option<usize> {
+    get_cluster_metrics(id).and_then(|cm| cm.promote_shadow_slot(idx))
+}
+
+pub fn cluster_metrics_bank_raw_slot(id: u64, raw_idx: usize) -> Value {
+    if let Some(cm) = get_cluster_metrics(id) {
+        cm.bank_and_reset_raw_slot(raw_idx);
     }
     Ruby::get().unwrap().qnil().as_value()
 }
@@ -650,8 +665,9 @@ pub fn server_start(
         shared_listener,
         cluster_metrics_id,
         child_index,
+        metrics_slot,
     ) = if options.is_nil() {
-        (None, None, None, None, false, None, None)
+        (None, None, None, None, false, None, None, None)
     } else {
         let h = RHash::from_value(options)
             .ok_or_else(|| Error::new(ruby.exception_type_error(), "options must be a Hash"))?;
@@ -665,12 +681,17 @@ pub fn server_start(
             hash_opt(ruby, h, "child_index")
                 .map(|_| parse_usize_opt(ruby, h, "child_index"))
                 .transpose()?,
+            hash_opt(ruby, h, "metrics_slot")
+                .map(|_| parse_usize_opt(ruby, h, "metrics_slot"))
+                .transpose()?,
         )
     };
-    let shared_slot = match (cluster_metrics_id, child_index) {
-        (Some(cm_id), Some(idx)) => get_cluster_metrics(cm_id)
-            .filter(|cm| idx < cm.num_children())
-            .map(|cm| (cm, idx)),
+    let shared_slot = match (cluster_metrics_id, metrics_slot, child_index) {
+        (Some(cm_id), Some(raw_idx), _) => get_cluster_metrics(cm_id)
+            .filter(|cm| raw_idx < cm.total_raw_slots())
+            .map(|cm| (cm, raw_idx)),
+        (Some(cm_id), None, Some(idx)) => get_cluster_metrics(cm_id)
+            .and_then(|cm| cm.active_raw_slot(idx).map(|raw_idx| (cm, raw_idx))),
         _ => None,
     };
     let tls_config = match (tls_cert, tls_key) {

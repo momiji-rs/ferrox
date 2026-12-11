@@ -172,6 +172,9 @@ pub struct MasterControlState {
     pub ready: AtomicBool,
     pub draining: AtomicBool,
     pub respawns: AtomicU64,
+    pub phased_restart_requested: AtomicBool,
+    pub phased_restarting: AtomicBool,
+    pub phased_restarts: AtomicU64,
     pub alive_children: AtomicUsize,
     pub pids: Mutex<Vec<i32>>,
     pub cluster_metrics: Option<Arc<SharedClusterMetrics>>,
@@ -462,6 +465,9 @@ pub fn control_start_master(
         ready: AtomicBool::new(false),
         draining: AtomicBool::new(false),
         respawns: AtomicU64::new(0),
+        phased_restart_requested: AtomicBool::new(false),
+        phased_restarting: AtomicBool::new(false),
+        phased_restarts: AtomicU64::new(0),
         alive_children: AtomicUsize::new(0),
         pids: Mutex::new(Vec::new()),
         cluster_metrics,
@@ -504,6 +510,35 @@ pub fn control_set_draining(control_id: u64) -> Value {
             ControlTarget::Master(master) => {
                 master.draining.store(true, Ordering::SeqCst);
             }
+        }
+    }
+    Ruby::get().unwrap().qnil().as_value()
+}
+
+pub fn control_take_phased_restart(control_id: u64) -> bool {
+    if let Some(state) = control_registry().lock().get(&control_id).cloned() {
+        if let ControlTarget::Master(ref master) = state.target {
+            return master
+                .phased_restart_requested
+                .swap(false, Ordering::AcqRel);
+        }
+    }
+    false
+}
+
+pub fn control_set_phased_restarting(control_id: u64, active: bool) -> Value {
+    if let Some(state) = control_registry().lock().get(&control_id).cloned() {
+        if let ControlTarget::Master(ref master) = state.target {
+            master.phased_restarting.store(active, Ordering::Release);
+        }
+    }
+    Ruby::get().unwrap().qnil().as_value()
+}
+
+pub fn control_record_phased_restart(control_id: u64) -> Value {
+    if let Some(state) = control_registry().lock().get(&control_id).cloned() {
+        if let ControlTarget::Master(ref master) = state.target {
+            master.phased_restarts.fetch_add(1, Ordering::Relaxed);
         }
     }
     Ruby::get().unwrap().qnil().as_value()
@@ -779,17 +814,6 @@ fn build_response_for_request(req_bytes: &[u8], state: &ControlState) -> Vec<u8>
     let raw_target = parts.next().unwrap_or("/");
     let path = raw_target.split('?').next().unwrap_or("/");
 
-    if method != "GET" && method != "HEAD" {
-        return build_http_response(
-            405,
-            "Method Not Allowed",
-            "application/json",
-            "{\"error\":\"method not allowed\"}\n",
-            false,
-        );
-    }
-    let is_head = method == "HEAD";
-
     let mut bearer_token: Option<&str> = None;
     for line in lines {
         if let Some((name, val)) = line.split_once(':') {
@@ -806,6 +830,69 @@ fn build_response_for_request(req_bytes: &[u8], state: &ControlState) -> Vec<u8>
             }
         }
     }
+
+    if path == "/phased-restart" {
+        if method != "POST" {
+            return build_http_response(
+                405,
+                "Method Not Allowed",
+                "application/json",
+                "{\"error\":\"method not allowed\"}\n",
+                method == "HEAD",
+            );
+        }
+        if !authorized(state.token.as_deref(), bearer_token) {
+            return build_http_response(
+                401,
+                "Unauthorized",
+                "application/json",
+                "{\"error\":\"unauthorized\"}\n",
+                false,
+            );
+        }
+        return match &state.target {
+            ControlTarget::Single { .. } => build_http_response(
+                400,
+                "Bad Request",
+                "application/json",
+                "{\"error\":\"phased restart requires multiprocess mode (processes > 1)\"}\n",
+                false,
+            ),
+            ControlTarget::Master(master) => {
+                if master.draining.load(Ordering::Acquire) {
+                    build_http_response(
+                        503,
+                        "Service Unavailable",
+                        "application/json",
+                        "{\"error\":\"server is draining\"}\n",
+                        false,
+                    )
+                } else {
+                    master
+                        .phased_restart_requested
+                        .store(true, Ordering::Release);
+                    build_http_response(
+                        202,
+                        "Accepted",
+                        "application/json",
+                        "{\"status\":\"restarting\"}\n",
+                        false,
+                    )
+                }
+            }
+        };
+    }
+
+    if method != "GET" && method != "HEAD" {
+        return build_http_response(
+            405,
+            "Method Not Allowed",
+            "application/json",
+            "{\"error\":\"method not allowed\"}\n",
+            false,
+        );
+    }
+    let is_head = method == "HEAD";
 
     match path {
         "/live" => build_http_response(
@@ -995,7 +1082,7 @@ fn render_stats_json(target: &ControlTarget) -> String {
             json_escape_str(&master.mode, &mut out);
             let _ = write!(
                 out,
-                ",\"port\":{},\"uptime\":{:.3},\"rss_bytes\":{},\"processes\":{},\"workers\":{},\"total_workers\":{},\"alive_children\":{},\"respawns\":{}",
+                ",\"port\":{},\"uptime\":{:.3},\"rss_bytes\":{},\"processes\":{},\"workers\":{},\"total_workers\":{},\"alive_children\":{},\"respawns\":{},\"phased_restarts\":{},\"phased_restarting\":{}",
                 master.port,
                 uptime,
                 rss_bytes,
@@ -1004,6 +1091,8 @@ fn render_stats_json(target: &ControlTarget) -> String {
                 master.processes * master.workers_per_process,
                 master.alive_children.load(Ordering::Relaxed),
                 master.respawns.load(Ordering::Relaxed),
+                master.phased_restarts.load(Ordering::Relaxed),
+                master.phased_restarting.load(Ordering::Relaxed),
             );
             if let Some(ref s) = snap {
                 let _ = write!(
@@ -1337,6 +1426,17 @@ fn render_prometheus_metrics(target: &ControlTarget) -> String {
                 out,
                 "ferrox_respawns_total {}",
                 master.respawns.load(Ordering::Relaxed)
+            );
+            write_prom_metric_header(
+                &mut out,
+                "ferrox_phased_restarts_total",
+                "Total completed zero-downtime phased restarts.",
+                "counter",
+            );
+            let _ = writeln!(
+                out,
+                "ferrox_phased_restarts_total {}",
+                master.phased_restarts.load(Ordering::Relaxed)
             );
 
             if let Some(ref cm) = master.cluster_metrics {

@@ -12,6 +12,8 @@ module Ferrox
       tls_cert
       tls_key
       processes
+      preload_app
+      directory
       workers
       mode
       fiber_scheduler
@@ -37,6 +39,8 @@ module Ferrox
           -o, --host HOST                  Host to listen on (default: 127.0.0.1)
           -p, --port PORT                  Port to listen on (default: 9292)
           -n, --processes N                Number of pre-forked worker processes (default: 1)
+              --[no-]preload               Preload app in master before forking (default: true)
+              --directory PATH             Working directory for worker processes (resolves symlinks)
           -w, --workers N                  Number of worker Ractors/threads per process (default: 8)
           -m, --mode MODE                  Concurrency mode: ractor, threaded, or auto (default: ractor)
           -C, --config PATH                Path to Ferrox configuration file
@@ -73,6 +77,7 @@ module Ferrox
       --host
       --port
       --processes
+      --directory
       --workers
       --mode
       --config
@@ -122,6 +127,16 @@ module Ferrox
 
         if arg == "--no-log-requests"
           options[:log_requests] = false
+          next
+        end
+
+        if arg == "--preload"
+          options[:preload_app] = true
+          next
+        end
+
+        if arg == "--no-preload"
+          options[:preload_app] = false
           next
         end
 
@@ -202,6 +217,8 @@ module Ferrox
         options[:port] = Ferrox::Configuration.validate_port(Integer(val, 10))
       when "--processes"
         options[:processes] = Ferrox::Configuration.validate_positive_int("processes", Integer(val, 10))
+      when "--directory"
+        options[:directory] = val
       when "--workers"
         options[:workers] = Ferrox::Configuration.validate_positive_int("workers", Integer(val, 10))
       when "--mode"
@@ -299,15 +316,26 @@ module Ferrox
         return 1
       end
 
-      app = load_rackup(rackup_file)
       if options[:action] == :check
+        app = load_rackup(rackup_file)
         result = Ferrox::Check.analyze(app)
         stdout.puts(result.to_s)
         return result.shareable? ? 0 : 1
       end
 
       server_opts = options.slice(*SERVER_OPTION_KEYS)
-      server = Ferrox::Server.new(app, **server_opts)
+      cfg_opts = config_file ? Ferrox::Configuration.load_file(config_file).to_h : {}
+      eff_processes = server_opts.fetch(:processes, cfg_opts.fetch(:processes, 1))
+      eff_preload = server_opts.fetch(:preload_app, cfg_opts.fetch(:preload_app, true))
+      eff_directory = server_opts.fetch(:directory, cfg_opts[:directory])
+
+      server = if eff_processes > 1 && !eff_preload
+        ru_target = (eff_directory && !eff_directory.empty?) ? rackup_file : File.expand_path(rackup_file)
+        Ferrox::Server.new(nil, rackup_file: ru_target, **server_opts)
+      else
+        app = load_rackup(rackup_file)
+        Ferrox::Server.new(app, **server_opts)
+      end
       server.run
       0
     rescue ArgumentError => e

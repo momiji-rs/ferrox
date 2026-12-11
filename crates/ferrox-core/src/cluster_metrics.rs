@@ -99,8 +99,9 @@ impl SharedClusterMetrics {
     pub fn new(num_children: usize) -> std::io::Result<Self> {
         assert!(num_children > 0, "num_children must be positive");
         let header_size = std::mem::size_of::<SharedHeader>();
+        let active_bytes = Self::active_halves_bytes(num_children);
         let slot_size = std::mem::size_of::<SharedChildSlot>();
-        let total = header_size + slot_size * num_children;
+        let total = header_size + active_bytes + slot_size * (num_children * 2);
 
         #[cfg(unix)]
         let (ptr, is_mmap) = {
@@ -150,8 +151,18 @@ impl SharedClusterMetrics {
     }
 
     #[inline]
+    fn active_halves_bytes(num_children: usize) -> usize {
+        (num_children * std::mem::size_of::<AtomicUsize>() + 63) & !63
+    }
+
+    #[inline]
     pub fn num_children(&self) -> usize {
         self.num_children
+    }
+
+    #[inline]
+    pub fn total_raw_slots(&self) -> usize {
+        self.num_children * 2
     }
 
     #[inline]
@@ -160,21 +171,59 @@ impl SharedClusterMetrics {
     }
 
     #[inline]
-    pub fn slot(&self, idx: usize) -> Option<&SharedChildSlot> {
+    fn active_half_atomic(&self, idx: usize) -> Option<&AtomicUsize> {
         if idx >= self.num_children {
             return None;
         }
         unsafe {
             let base = self.ptr.as_ptr().add(std::mem::size_of::<SharedHeader>());
-            let slot_ptr = base.cast::<SharedChildSlot>().add(idx);
+            Some(&*base.cast::<AtomicUsize>().add(idx))
+        }
+    }
+
+    #[inline]
+    pub fn active_raw_slot(&self, idx: usize) -> Option<usize> {
+        self.active_half_atomic(idx)
+            .map(|a| idx * 2 + (a.load(Ordering::Acquire) & 1))
+    }
+
+    #[inline]
+    pub fn shadow_raw_slot(&self, idx: usize) -> Option<usize> {
+        self.active_half_atomic(idx)
+            .map(|a| idx * 2 + ((a.load(Ordering::Acquire) ^ 1) & 1))
+    }
+
+    /// Atomically promotes the shadow half for logical child `idx` to active and returns the previous raw slot index.
+    #[inline]
+    pub fn promote_shadow_slot(&self, idx: usize) -> Option<usize> {
+        let a = self.active_half_atomic(idx)?;
+        let prev = a.fetch_xor(1, Ordering::AcqRel);
+        Some(idx * 2 + (prev & 1))
+    }
+
+    #[inline]
+    pub fn raw_slot(&self, raw_idx: usize) -> Option<&SharedChildSlot> {
+        if raw_idx >= self.total_raw_slots() {
+            return None;
+        }
+        unsafe {
+            let base = self.ptr.as_ptr().add(
+                std::mem::size_of::<SharedHeader>() + Self::active_halves_bytes(self.num_children),
+            );
+            let slot_ptr = base.cast::<SharedChildSlot>().add(raw_idx);
             Some(&*slot_ptr)
         }
     }
 
-    /// Atomically banks a crashed/exiting child's monotonic counters into retired totals
-    /// before resetting the slot for its replacement process.
-    pub fn bank_and_reset_slot(&self, idx: usize) {
-        let Some(slot) = self.slot(idx) else {
+    #[inline]
+    pub fn slot(&self, idx: usize) -> Option<&SharedChildSlot> {
+        self.active_raw_slot(idx).and_then(|raw| self.raw_slot(raw))
+    }
+
+    /// Atomically banks a retired raw slot's monotonic counters into retired totals
+    /// before resetting the slot for future reuse.
+    pub fn bank_and_reset_raw_slot(&self, raw_idx: usize) {
+        let Some(slot) = self.raw_slot(raw_idx) else {
             return;
         };
         let hdr = self.header();
@@ -219,6 +268,13 @@ impl SharedClusterMetrics {
         slot.max_worker_busy_us.store(0, Ordering::Release);
     }
 
+    /// Atomically banks a crashed/exiting logical child's active slot counters.
+    pub fn bank_and_reset_slot(&self, idx: usize) {
+        if let Some(raw_idx) = self.active_raw_slot(idx) {
+            self.bank_and_reset_raw_slot(raw_idx);
+        }
+    }
+
     pub fn snapshot(&self) -> ClusterMetricsSnapshot {
         let hdr = self.header();
         let mut requests_total = hdr.retired_requests_total.load(Ordering::Relaxed);
@@ -238,11 +294,9 @@ impl SharedClusterMetrics {
         let mut queue_depth = 0usize;
         let mut ready_workers = 0usize;
         let mut max_worker_busy_us = 0u64;
-        let mut children = Vec::with_capacity(self.num_children);
 
-        for idx in 0..self.num_children {
-            let slot = self.slot(idx).unwrap();
-            let pid = slot.pid.load(Ordering::Acquire);
+        for raw_idx in 0..self.total_raw_slots() {
+            let slot = self.raw_slot(raw_idx).unwrap();
             let reqs = slot.requests_total.load(Ordering::Relaxed);
             let rej = slot.requests_rejected.load(Ordering::Relaxed);
             let to = slot.requests_timed_out.load(Ordering::Relaxed);
@@ -271,6 +325,22 @@ impl SharedClusterMetrics {
             }
             qw_count = qw_count.saturating_add(slot.queue_wait_count.load(Ordering::Relaxed));
             qw_sum_ns = qw_sum_ns.saturating_add(slot.queue_wait_sum_ns.load(Ordering::Relaxed));
+        }
+
+        let mut children = Vec::with_capacity(self.num_children);
+        for idx in 0..self.num_children {
+            let slot = self.slot(idx).unwrap();
+            let pid = slot.pid.load(Ordering::Acquire);
+            let reqs = slot.requests_total.load(Ordering::Relaxed);
+            let rej = slot.requests_rejected.load(Ordering::Relaxed);
+            let to = slot.requests_timed_out.load(Ordering::Relaxed);
+            let aborted = slot.responses_aborted.load(Ordering::Relaxed);
+            let in_flight = slot.in_flight_requests.load(Ordering::Relaxed);
+            let conns = slot.active_connections.load(Ordering::Relaxed);
+            let qd = slot.queue_depth.load(Ordering::Relaxed);
+            let rw = slot.ready_workers.load(Ordering::Relaxed);
+            let resp = slot.worker_respawns.load(Ordering::Relaxed);
+            let busy_us = slot.max_worker_busy_us.load(Ordering::Relaxed);
 
             children.push(ChildMetricsSnapshot {
                 index: idx,
