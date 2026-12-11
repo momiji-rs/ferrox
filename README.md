@@ -1,6 +1,6 @@
 # Ferrox
 
-Ractor-native Rack 3 HTTP/1.1 & HTTP/2 server for Ruby 4.0+ backed by Rust (`mio` + `httparse` + `mimalloc`), featuring a built-in per-Ractor Fiber Scheduler, zero-Ruby pre-Rack CORS engine, and native Ractor-shareable in-memory cache.
+Ractor-native Rack 3 HTTP/1.1 & HTTP/2 (`h2`/`h2c` ALPN) server for Ruby 4.0+ backed by Rust (`mio` + `httparse` + `fluke-hpack` + `rustls` + `mimalloc`), featuring a built-in per-Ractor Fiber Scheduler, zero-Ruby pre-Rack CORS engine, and native Ractor-shareable in-memory cache.
 
 [![RubyGems Version](https://img.shields.io/gem/v/ferrox?logo=rubygems&color=e9573f)](https://rubygems.org/gems/ferrox)
 [![RubyGems Downloads](https://img.shields.io/gem/dt/ferrox?logo=rubygems&color=blue)](https://rubygems.org/gems/ferrox)
@@ -11,6 +11,16 @@ Ractor-native Rack 3 HTTP/1.1 & HTTP/2 server for Ruby 4.0+ backed by Rust (`mio
 [![Rust Coverage](https://img.shields.io/badge/rust%20cov-90.1%25-brightgreen)](#testing--coverage)
 [![Ruby Coverage](https://img.shields.io/badge/ruby%20cov-93.7%25-brightgreen)](#testing--coverage)
 [![License: MIT](https://img.shields.io/github/license/momiji-rs/ferrox?color=blue)](LICENSE.txt)
+
+---
+
+## Highlights
+
+- **High throughput, minimal memory**: **123,839 req/s** `/plaintext`, **135,128 req/s** 500-origin CORS preflight, and **15.4 MB RSS** in a single process (~5x less memory than Kino, ~31x less than Puma cluster 8x3).
+- **Near-VM-floor cold startup**: `require "ferrox"` takes **2.26 ms**; `ferrox` CLI boots 8 Ractors and serves its first HTTP `200` in **43.3 ms** (**13.1–14.1 ms** with `--disable-gems`), with sub-millisecond `Server#start` (**0.41–0.60 ms** via Rust `Condvar`).
+- **HTTP/1.1 + HTTP/2 (`h2` ALPN & `h2c`) + Native TLS (`rustls`)**: Built-in RFC 9113 HTTP/2 multiplexing, HPACK, flow control, TLS termination, Unix domain sockets, Rack 3 streaming/SSE, zero-copy `sendfile(2)`, and full/partial `rack.hijack` & WebSockets.
+- **Drop-in Rack 3 & Rails 8 ready**: Passes strict `Rack::Lint` across all 4 `:ractor`/`:threaded` x Fiber Scheduler modes (`EmptyInput` + `StringInput` verified), ships `ferrox` CLI, Ruby config DSL, `Rackup::Handler::Ferrox` (`bin/rails server -u ferrox`), and `Ferrox::CacheStore`.
+- **Zero-toolchain precompiled gems & high coverage**: Precompiled native gems for 6 Linux (glibc + Alpine `musl`) and macOS architectures, backed by **90.07% Rust coverage** (67 tests + `proptest`) and **93.7% Ruby coverage** (109 runs, 2,063 assertions).
 
 ---
 
@@ -34,7 +44,7 @@ Ractor-native Rack 3 HTTP/1.1 & HTTP/2 server for Ruby 4.0+ backed by Rust (`mio
   - Concurrent multiplexed request streams per connection (`SERVER_PROTOCOL = "HTTP/2"`), per-stream & connection `WINDOW_UPDATE` flow control, streaming response bodies, `SETTINGS` / `PING` / `RST_STREAM` / `GOAWAY` frame handling, and `Rack::Lint` compliance across `:ractor` and `:threaded` modes.
 - **Production Hardening, CLI & Observability**:
   - Bounded dispatch queue backpressure (`queue_depth` -> `503 Service Unavailable`), `max_connections` cap (`503`), Slowloris/idle/execution timeouts (`header_timeout` -> `408`, `keepalive_timeout` -> clean close, `request_timeout` -> `504`), safe `pidfile` management, and automatic `mode: :auto` fallback (`:ractor` -> `:threaded`).
-  - Live atomic metrics via `Ferrox::Server#stats` and `SIGUSR1`, optional access logging (`log_requests`), `ferrox` CLI (`exe/ferrox`), `Ferrox::Configuration` DSL (`-C`/`config_file`), and `Rackup::Handler::Ferrox`.
+  - Live atomic metrics via `Ferrox::Server#stats` and `SIGUSR1`, optional access logging (`log_requests`), zero-`optparse` `ferrox` CLI (`exe/ferrox`) with fast-path `config.ru` loader, custom `Ferrox::StringInput` (zero `stringio` boot cost), `autoload` optional modules, lazy `socket` loading, Rust `Condvar` ready notification (`wait_workers_ready`), `Ferrox::Configuration` DSL (`-C`/`config_file`), and `Rackup::Handler::Ferrox`.
 - **Hardened HTTP/1.1 Parser & Rack 3 `Rack::Lint` Compliance**:
   - `Transfer-Encoding: chunked` decoding (extensions and trailers), request smuggling rejection (`Content-Length` + `Transfer-Encoding`, conflicting dual `Content-Length`), configurable header/body bounds (`400`, `413`, `431`), and RFC 9110 duplicate request header merging (`Cookie` joined with `"; "`, others with `", "`).
   - Passes `Rack::Lint` across both `:ractor` and `:threaded` modes (with and without Fiber Scheduler).
@@ -44,7 +54,7 @@ Ractor-native Rack 3 HTTP/1.1 & HTTP/2 server for Ruby 4.0+ backed by Rust (`mio
 ## Architecture
 
 ```
-                         TCP Listener (non-blocking)
+                  TCP / Unix / TLS (rustls ALPN) Listener (non-blocking)
                                       |
                              Accept Thread (mio)
                        [least-connections distribution]
@@ -96,6 +106,21 @@ Measured on Apple Silicon (12-core macOS), Ruby `4.0.10 +YJIT`, `wrk -t8 -c64 -d
 | Puma 8.2 cluster (8x5) | 36,427 | 5.45ms | 18,353 | 15.93ms | 17,686 | 14.36ms | 925.4 |
 
 > Single-process Ractor throughput reflects Ruby 4.0's current VM barrier and ActiveRecord Ractor proxy behavior compared to 8 OS worker processes (`Puma`), while using ~6–8x less memory.
+
+### Cold Startup Latency (`Process.spawn` -> First HTTP `200`, Median of 5 Runs)
+
+Measured on Apple Silicon (macOS), Ruby `4.0.10`:
+
+| Command / Server | `--disable-gems` | Default RubyGems | Net Overhead vs Bare Ruby |
+|---|---:|---:|---:|
+| Bare `ruby -e 1` (VM floor) | 10.1 ms | 37.8 ms | — |
+| `ruby -Ilib -e 'require "ferrox"'` | 12.2 ms | 40.2 ms | +2.1 ms / +2.4 ms |
+| **`Ferrox CLI :threaded` (1w)** | **13.1 ms** | **42.6 ms** | **+3.0 ms / +4.8 ms** |
+| **`Ferrox CLI :ractor` (8w)** | **14.1 ms** | **43.3 ms** | **+4.0 ms / +5.5 ms** |
+
+In Bundler and Rails comparisons:
+- **Minimal Rack 3 (Bundler)**: Ferrox CLI `:ractor` (8w) **126.1 ms** vs Puma 8.2 single (`-t 3:3`) **164.3 ms** / cluster (`-w 8`) **183.5 ms**.
+- **Edge Rails 8.2 (`examples/rails-hello`)**: Ferrox CLI `:threaded` (1w) **890.1 ms** (8w: **974.8 ms**) vs Puma 8.2 cluster (`--preload -w 8`) **1,031.4 ms** / Puma single **1,468.5 ms**.
 
 ---
 
@@ -180,12 +205,15 @@ ferrox -b tcp://127.0.0.1:9292 -w 8 -m auto \
 # Or load settings from a Ruby DSL config file (including Unix socket or TLS):
 ferrox -C config/ferrox.rb config.ru
 
-# Or run with Unix domain socket or native rustls TLS:
+# Or run with Unix domain socket, native rustls TLS (HTTP/2 h2 via ALPN + HTTP/1.1), or h2c:
 ferrox -b unix:///tmp/ferrox.sock config.ru
 ferrox --tls-cert cert.pem --tls-key key.pem config.ru
+curl --http2 -k https://127.0.0.1:9292/
+curl --http2-prior-knowledge http://127.0.0.1:9292/
 
-# Or run via rackup:
+# Or run via rackup / Rails 8 bin/rails server:
 bundle exec rackup -s ferrox -p 9292 config.ru
+bin/rails server -u ferrox
 ```
 
 ```ruby
@@ -262,9 +290,9 @@ Verified baseline coverage:
 
 ---
 
-## Project Status & Roadmap
+## Project Status
 
-> Ferrox (`0.1.0` + `main` HTTP/2 & native packaging) includes full Rack 3 HTTP/1.1 & HTTP/2 (`h2` + `h2c` + ALPN), streaming responses, zero-copy `sendfile`, full/partial `rack.hijack` & WebSockets, native `rustls` TLS, Unix domain sockets, bounded queue/timeout hardening, CLI/Rackup integration, CI across Linux & macOS, and precompiled native gem packaging (`release.yml`) across 6 Linux (glibc/musl) and macOS architectures.
+> Ferrox (`0.1.0` + `main`) includes full Rack 3 HTTP/1.1 & HTTP/2 (`h2` + `h2c` ALPN), streaming responses, zero-copy `sendfile(2)`, full/partial `rack.hijack` & WebSockets, native `rustls` TLS, Unix domain sockets, bounded queue/timeout hardening, near-VM-floor cold startup (`~43 ms` default / `~13–14 ms` `--disable-gems`), CLI/Rackup/Rails integration, CI across Linux & macOS, and precompiled native gem packaging (`release.yml`) across 6 Linux (glibc/musl) and macOS architectures.
 
 ---
 
