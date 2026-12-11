@@ -235,11 +235,15 @@ pidfile "tmp/pids/ferrox.pid"
 control_bind "127.0.0.1:9293"   # or "unix:///tmp/ferrox-ctl.sock"; serves /live /ready /stats /metrics
 control_token ENV["FERROX_CONTROL_TOKEN"]
 log_requests false
+# Error reporting & full lifecycle hooks (repeatable; multiple registrations chain in order)
+# lowlevel_error_handler ->(err, env, status) { [500, { "content-type" => "application/json" }, ['{"error":"internal"}']] }
 # on_error ->(err, env) { ErrorTracker.capture(err, env) }
 # after_boot { |server| }
 # after_worker_boot { |worker_id| }
+# before_worker_shutdown { |worker_id| }
 # after_request_complete { |env, status| }
 # before_shutdown { |server| }
+# after_stopped { |server| }
 # on_worker_exit { |worker_idx, cause| }
 # before_fork { ActiveRecord::Base.connection_handler.clear_all_connections!(:all) }
 # after_fork { |_worker_idx| }
@@ -305,7 +309,7 @@ COVERAGE=1 bundle exec ruby --yjit -Ilib:test -rtest_helper -e 'Dir["test/*_test
 
 Verified counts:
 - **Rust (`ferrox-core` + `ext/ferrox`)**: **75 integration tests** across 11 suites (`cargo test`) + zero-warning `cargo clippy --all-targets -- -D warnings`.
-- **Ruby (`lib/ferrox`)**: **128 runs, 2,542–2,543 assertions** (**88.5%** Ruby line coverage measured via `Coverage`) covering `Rack::Lint`, HTTP/2 `h2` & `h2c` ALPN, streaming chunked responses, zero-copy `to_path` `sendfile`, full/partial `rack.hijack` & WebSockets, Unix domain sockets, native `rustls` TLS, production hardening/timeouts, non-blocking native control plane (`/live`, `/ready`, `/stats`, `/metrics`) & `mmap` cluster aggregation, crash-backoff respawn & lifecycle hooks, hybrid multi-process clustering, CLI/Configuration/Rackup, HTTP smuggling defense, Fiber Scheduler, CacheStore, graceful shutdown, and native gem packaging.
+- **Ruby (`lib/ferrox`)**: **134 runs, 2,675–2,676 assertions** (**89.0%** Ruby line coverage measured via `Coverage`) covering `Rack::Lint`, HTTP/2 `h2` & `h2c` ALPN, streaming chunked responses, zero-copy `to_path` `sendfile`, full/partial `rack.hijack` & WebSockets, Unix domain sockets, native `rustls` TLS, production hardening/timeouts, non-blocking native control plane (`/live`, `/ready`, `/stats`, `/metrics`) & `mmap` cluster aggregation, crash-backoff respawn, `lowlevel_error_handler`, post-response `on_error` & composable lifecycle hooks, hybrid multi-process clustering, CLI/Configuration/Rackup, HTTP smuggling defense, Fiber Scheduler, CacheStore, graceful shutdown, and native gem packaging.
 
 ---
 
