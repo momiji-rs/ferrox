@@ -154,6 +154,10 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
         function!(control::control_take_scale_target, 1),
     )?;
     native.define_singleton_method(
+        "control_take_hot_restart",
+        function!(control::control_take_hot_restart, 1),
+    )?;
+    native.define_singleton_method(
         "control_set_draining",
         function!(control::control_set_draining, 1),
     )?;

@@ -29,6 +29,7 @@ module Ferrox
       pidfile
       control_bind
       control_token
+      restart_command
       log_requests
       config_file
     ].freeze
@@ -345,6 +346,9 @@ module Ferrox
 
       server_opts = options.slice(*SERVER_OPTION_KEYS)
       cfg_opts = config_file ? Ferrox::Configuration.load_file(config_file).to_h : {}
+      if !server_opts.key?(:restart_command) && !cfg_opts.key?(:restart_command)
+        server_opts[:restart_command] = [RbConfig.ruby, File.expand_path($PROGRAM_NAME), *argv]
+      end
       eff_processes = server_opts.fetch(:processes, cfg_opts.fetch(:processes, 1))
       eff_preload = server_opts.fetch(:preload_app, cfg_opts.fetch(:preload_app, true))
       eff_directory = server_opts.fetch(:directory, cfg_opts[:directory])

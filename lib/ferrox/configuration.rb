@@ -217,6 +217,23 @@ module Ferrox
       register_hook(:after_phased_restart, cb, block)
     end
 
+    def before_hot_restart(cb = nil, &block)
+      register_hook(:before_hot_restart, cb, block)
+    end
+
+    def restart_command(val = UNSET)
+      return @options[:restart_command] if val.equal?(UNSET)
+
+      @options[:restart_command] = case val
+      when nil
+        nil
+      when Array
+        val.map(&:to_s)
+      else
+        val.to_s
+      end
+    end
+
     def mode(val = UNSET)
       return @options[:mode] if val.equal?(UNSET)
 

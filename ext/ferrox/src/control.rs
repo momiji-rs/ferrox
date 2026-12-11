@@ -200,6 +200,7 @@ struct ControlState {
     listener_fd: RawFd,
     shutdown: AtomicBool,
     scale_target: AtomicUsize,
+    hot_restart_requested: AtomicBool,
     waker: Mutex<Option<Waker>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -404,6 +405,7 @@ fn spawn_control_server(
         listener_fd,
         shutdown: AtomicBool::new(false),
         scale_target: AtomicUsize::new(0),
+        hot_restart_requested: AtomicBool::new(false),
         waker: Mutex::new(Some(waker)),
         thread: Mutex::new(None),
     });
@@ -588,6 +590,13 @@ pub fn control_take_scale_target(control_id: u64) -> Option<usize> {
     } else {
         None
     }
+}
+
+pub fn control_take_hot_restart(control_id: u64) -> bool {
+    let Some(state) = control_registry().lock().get(&control_id).cloned() else {
+        return false;
+    };
+    state.hot_restart_requested.swap(false, Ordering::AcqRel)
 }
 
 pub fn control_stop(control_id: u64) -> Value {
@@ -875,6 +884,50 @@ fn build_response_for_request(req_bytes: &[u8], state: &ControlState) -> Vec<u8>
                 }
             }
         }
+    }
+
+    if path == "/hot-restart" {
+        if method != "POST" {
+            return build_http_response(
+                405,
+                "Method Not Allowed",
+                "application/json",
+                "{\"error\":\"method not allowed\"}\n",
+                method == "HEAD",
+            );
+        }
+        if !authorized(state.token.as_deref(), bearer_token) {
+            return build_http_response(
+                401,
+                "Unauthorized",
+                "application/json",
+                "{\"error\":\"unauthorized\"}\n",
+                false,
+            );
+        }
+        let is_draining = match &state.target {
+            ControlTarget::Single { server, .. } => {
+                server.draining.load(Ordering::Acquire) || server.shutdown.load(Ordering::Acquire)
+            }
+            ControlTarget::Master(master) => master.draining.load(Ordering::Acquire),
+        };
+        if is_draining {
+            return build_http_response(
+                503,
+                "Service Unavailable",
+                "application/json",
+                "{\"error\":\"server is draining\"}\n",
+                false,
+            );
+        }
+        state.hot_restart_requested.store(true, Ordering::Release);
+        return build_http_response(
+            202,
+            "Accepted",
+            "application/json",
+            "{\"status\":\"hot_restarting\"}\n",
+            false,
+        );
     }
 
     if path == "/scale" {

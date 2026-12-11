@@ -337,13 +337,15 @@ module Ferrox
       before_fork: nil,
       after_fork: nil,
       before_phased_restart: nil,
-      after_phased_restart: nil
+      after_phased_restart: nil,
+      before_hot_restart: nil,
+      restart_command: nil
     }.freeze
 
     attr_reader :host, :port, :ports, :processes, :max_processes, :workers, :max_workers, :mode,
                 :pidfile, :unix, :tls_cert, :tls_key, :child_pids, :control_bind, :control_port,
                 :preload_app, :directory, :phased_restarts, :worker_timeout, :max_worker_rss,
-                :watchdog_kills, :rss_rotations, :inherited_listeners
+                :watchdog_kills, :rss_rotations, :inherited_listeners, :restart_command
 
     def initialize(
       app = nil,
@@ -388,6 +390,8 @@ module Ferrox
       after_fork: UNSET,
       before_phased_restart: UNSET,
       after_phased_restart: UNSET,
+      before_hot_restart: UNSET,
+      restart_command: UNSET,
       config_file: nil
     )
       cfg_opts = if config_file
@@ -481,6 +485,8 @@ module Ferrox
       @after_fork = normalize_hooks(resolve.call(after_fork, :after_fork))
       @before_phased_restart = normalize_hooks(resolve.call(before_phased_restart, :before_phased_restart))
       @after_phased_restart = normalize_hooks(resolve.call(after_phased_restart, :after_phased_restart))
+      @before_hot_restart = normalize_hooks(resolve.call(before_hot_restart, :before_hot_restart))
+      @restart_command = resolve.call(restart_command, :restart_command)
 
       host = resolve.call(host, :host)
       port = resolve.call(port, :port)
@@ -573,6 +579,7 @@ module Ferrox
       @phased_restart_requested = false
       @phased_restart_mutex = Mutex.new
       @phased_restart_thread = nil
+      @hot_restart_thread = nil
       @stop_mutex = Mutex.new
       @stop_thread = nil
     end
@@ -602,6 +609,7 @@ module Ferrox
         )
         Native.close_fd(inh_fd) if inh_fd
         inh_extras&.each { |eb| Native.close_fd(eb[:listener_fd]) if eb[:listener_fd] }
+        write_pidfile!
         if @control_bind && !@control_bind.empty?
           @control_id, @control_port = Native.control_start_for_server(
             @server_id,
@@ -612,7 +620,6 @@ module Ferrox
           )
         end
         start_single_scale_poller
-        write_pidfile!
         invoke_main_hook(@after_boot, self)
         notify_hot_restart_ready!
         self
@@ -982,9 +989,108 @@ module Ferrox
       completed
     end
 
+    def hot_restart(command: nil, boot_timeout: 15.0)
+      raw_cmd = command || @restart_command
+      cmd_ary = if raw_cmd.is_a?(String)
+        require "shellwords"
+        Shellwords.split(raw_cmd)
+      else
+        Array(raw_cmd).map(&:to_s)
+      end
+      raise ArgumentError, "restart_command is not configured" if cmd_ary.empty?
+
+      @phased_restart_mutex.synchronize do
+        return false if @stopping
+
+        handoff_fds = if @multiprocess
+          return false if @master_listener_fd.nil?
+
+          raws = [@master_listener_fd, *@master_extra_binds.filter_map { |eb| eb[:listener_fd] }]
+          raws.map do |rfd|
+            dfd = Native.dup_fd(rfd)
+            Native.set_fd_cloexec(dfd, false)
+            dfd
+          end
+        else
+          return false if @server_id.nil?
+
+          fds = Native.server_dup_listener_fds(@server_id)
+          fds.each { |dfd| Native.set_fd_cloexec(dfd, false) }
+          fds
+        end
+        return false if handoff_fds.empty?
+
+        had_control = !@control_id.nil?
+        ready_r = nil
+        ready_w = nil
+        new_pid = nil
+        booted = false
+
+        begin
+          if had_control
+            sleep 0.02
+            old_ctrl = @control_id
+            @control_id = nil
+            Native.control_stop(old_ctrl)
+          end
+
+          ready_r, ready_w = IO.pipe
+          Native.set_fd_cloexec(ready_w.fileno, false)
+
+          spawn_opts = { close_others: true }
+          handoff_fds.each { |fd| spawn_opts[fd] = fd }
+          spawn_opts[ready_w.fileno] = ready_w.fileno
+          spawn_env = {
+            "FERROX_INHERIT_FDS" => handoff_fds.join(","),
+            "FERROX_READY_FD" => ready_w.fileno.to_s,
+            "FERROX_HOT_RESTART_OLD_PID" => Process.pid.to_s
+          }
+
+          new_pid = Process.spawn(spawn_env, *cmd_ary, spawn_opts)
+          ready_w.close
+          ready_w = nil
+
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + Float(boot_timeout)
+          loop do
+            rem = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            break if rem <= 0
+            next unless IO.select([ready_r], nil, nil, rem)
+
+            chunk = ready_r.read(1)
+            booted = (chunk == "R")
+            break
+          end
+        rescue StandardError => e
+          warn("[ferrox] hot_restart spawn failed: #{e.class}: #{e.message}")
+          booted = false
+        ensure
+          ready_w&.close rescue nil
+          ready_r&.close rescue nil
+          handoff_fds.each { |fd| Native.close_fd(fd) }
+        end
+
+        if booted
+          @inherited_listeners = true
+          Native.server_mark_inherited(@server_id) if @server_id
+          invoke_main_hook(@before_hot_restart, self)
+          stop
+          return new_pid
+        end
+
+        if new_pid
+          Process.kill("KILL", new_pid) rescue nil
+          Process.waitpid(new_pid) rescue nil
+        end
+        restart_control_plane_after_rollback! if had_control && !@stopping
+        false
+      end
+    end
+
     def wait
       if @multiprocess && @child_pids
         @supervisor_thread&.join
+        @hot_restart_thread&.join unless Thread.current == @hot_restart_thread
+        @stop_thread&.join unless Thread.current == @stop_thread
         pids = @workers_mutex.synchronize { @child_pids.compact }
         pids.each do |pid|
           Process.waitpid(pid)
@@ -995,6 +1101,8 @@ module Ferrox
       end
 
       @worker_supervisor_thread&.join
+      @hot_restart_thread&.join unless Thread.current == @hot_restart_thread
+      @stop_thread&.join unless Thread.current == @stop_thread
       ractor_list, thread_list = @workers_mutex.synchronize { [@ractors.compact, @threads.compact] }
       ractor_list.each(&:join)
       thread_list.each(&:join)
@@ -1876,6 +1984,10 @@ module Ferrox
           process_pending_scale_events!
           check_child_health!
 
+          if @control_id && Native.control_take_hot_restart(@control_id)
+            trigger_hot_restart_async!
+          end
+
           if @phased_restart_requested || (@control_id && Native.control_take_phased_restart(@control_id))
             @phased_restart_requested = false
             unless @phased_restart_thread&.alive?
@@ -2006,11 +2118,11 @@ module Ferrox
         @child_backoff.record_boot(idx)
       end
 
+      write_pidfile!
       if @control_id
         Native.control_update_master(@control_id, true, false, @respawns, @child_pids.compact)
       end
       start_multiprocess_supervisor
-      write_pidfile!
       invoke_main_hook(@after_boot, self)
       notify_hot_restart_ready!
       self
@@ -2384,7 +2496,47 @@ module Ferrox
 
           process_pending_scale_events!
           check_child_health!
+          if @control_id && Native.control_take_hot_restart(@control_id)
+            trigger_hot_restart_async!
+          end
         end
+      end
+    end
+
+    def trigger_hot_restart_async!
+      return if @hot_restart_thread&.alive?
+
+      @hot_restart_thread = Thread.new do
+        hot_restart
+      rescue StandardError => e
+        warn("[ferrox] hot_restart failed: #{e.class}: #{e.message}")
+      end
+    end
+
+    def restart_control_plane_after_rollback!
+      return unless @control_bind && !@control_bind.empty?
+
+      if @multiprocess
+        @control_id, @control_port = Native.control_start_master(
+          @control_bind,
+          @control_token,
+          @mode.to_s,
+          @port,
+          @processes,
+          @max_processes,
+          @workers,
+          @cluster_metrics_id
+        )
+        live = @workers_mutex.synchronize { @child_pids.compact }
+        Native.control_update_master(@control_id, true, false, @respawns, live)
+      elsif @server_id
+        @control_id, @control_port = Native.control_start_for_server(
+          @server_id,
+          @control_bind,
+          @control_token,
+          @mode.to_s,
+          @port
+        )
       end
     end
 
