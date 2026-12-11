@@ -327,7 +327,7 @@ module Ferrox
       workers: 8,
       max_workers: nil,
       mode: :ractor,
-      fiber_scheduler: true,
+      fiber_scheduler: nil,
       early_hints: false,
       cors: [],
       max_connections: 1024,
@@ -366,8 +366,8 @@ module Ferrox
     }.freeze
 
     attr_reader :host, :port, :ports, :processes, :max_processes, :workers, :max_workers, :mode,
-                :pidfile, :unix, :tls_cert, :tls_key, :tls_ca, :tls_verify_client, :child_pids,
-                :control_bind, :control_port, :preload_app, :directory, :phased_restarts,
+                :fiber_scheduler, :pidfile, :unix, :tls_cert, :tls_key, :tls_ca, :tls_verify_client,
+                :child_pids, :control_bind, :control_port, :preload_app, :directory, :phased_restarts,
                 :worker_timeout, :max_worker_rss, :watchdog_kills, :rss_rotations,
                 :inherited_listeners, :restart_command, :restart_file, :file_restarts
 
@@ -573,7 +573,7 @@ module Ferrox
       @started_at = nil
 
       workers = resolve.call(workers, :workers)
-      fiber_scheduler = resolve.call(fiber_scheduler, :fiber_scheduler)
+      raw_fs = resolve.call(fiber_scheduler, :fiber_scheduler)
       cors = resolve.call(cors, :cors)
       @ports = []
       @workers = Integer(workers)
@@ -589,7 +589,10 @@ module Ferrox
         val
       end
       @native_options[:max_workers] = @max_workers
-      @fiber_scheduler = !!fiber_scheduler
+      @fiber_scheduler_explicit = !raw_fs.nil?
+      @fiber_scheduler = @fiber_scheduler_explicit ? !!raw_fs : (@mode == :ractor)
+      @warned_thread_isolation = false
+      warn_if_thread_isolation_mismatch!
       @early_hints = !!resolve.call(early_hints, :early_hints)
       @cors_rules = normalize_cors_rules(cors)
       @server_id = nil
@@ -1737,6 +1740,23 @@ module Ferrox
       end
 
       prepare_ractor_hooks!(shareable: @mode == :ractor)
+      @fiber_scheduler = (@mode == :ractor) if defined?(@fiber_scheduler_explicit) && !@fiber_scheduler_explicit
+      warn_if_thread_isolation_mismatch! if @fiber_scheduler
+    end
+
+    def warn_if_thread_isolation_mismatch!
+      return unless @fiber_scheduler
+      return if defined?(@warned_thread_isolation) && @warned_thread_isolation
+      return unless defined?(::ActiveSupport::IsolatedExecutionState)
+      return unless ::ActiveSupport::IsolatedExecutionState.respond_to?(:isolation_level)
+      return unless ::ActiveSupport::IsolatedExecutionState.isolation_level == :thread
+
+      @warned_thread_isolation = true
+      warn(
+        "[ferrox] WARNING: fiber_scheduler is enabled while ActiveSupport::IsolatedExecutionState.isolation_level " \
+        "is :thread. Concurrent requests sharing a worker thread will leak CurrentAttributes and ActiveRecord state. " \
+        "Set `config.active_support.isolation_level = :fiber` or disable the scheduler with `fiber_scheduler false` / `--no-fiber-scheduler`."
+      )
     end
 
     def prepare_ractor_hooks!(shareable:)

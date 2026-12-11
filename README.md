@@ -229,6 +229,10 @@ kill -USR2 <master_pid>   # or curl -X POST http://127.0.0.1:9293/phased-restart
                            # or curl -X POST http://127.0.0.1:9293/hot-restart
 
 # Or run via rackup / Rails 8 bin/rails server:
+# Note: fiber_scheduler defaults to false in :threaded mode (true in :ractor).
+# If you explicitly enable `--fiber-scheduler` / `fiber_scheduler true` with Rails,
+# set `config.active_support.isolation_level = :fiber` so CurrentAttributes and
+# ActiveRecord connections stay isolated per request.
 bundle exec rackup -s ferrox -p 9292 config.ru
 bin/rails server -u ferrox
 ```

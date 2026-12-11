@@ -61,7 +61,7 @@ module Rackup
           "pidfile=PATH" => "Path to PID file",
           "log_requests=BOOL" => "Log requests to stderr (default: false)",
           "config_file=PATH" => "Path to Ferrox configuration file",
-          "fiber_scheduler=BOOL" => "Enable per-Ractor Fiber Scheduler (default: true)"
+          "fiber_scheduler=BOOL" => "Enable per-worker Fiber Scheduler (default: true in :ractor, false in :threaded)"
         }
       end
 

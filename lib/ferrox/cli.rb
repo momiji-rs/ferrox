@@ -65,6 +65,7 @@ module Ferrox
               --worker-timeout SEC         Kill and replace hung child worker processes after SEC seconds
               --max-worker-rss SIZE        Gracefully rotate child worker process above SIZE (e.g. 512MB)
               --[no-]log-requests          Log each request to stderr
+              --[no-]fiber-scheduler       Enable per-worker Fiber Scheduler (default: on in :ractor, off in :threaded)
               --restart-file PATH          Touch PATH (e.g. tmp/restart.txt) to trigger automatic reload
               --[no-]early-hints           Enable Rack 103 Early Hints (env["rack.early_hints"])
               --check                      Check Ractor shareability of the app and exit
@@ -167,6 +168,16 @@ module Ferrox
 
         if arg == "--no-early-hints"
           options[:early_hints] = false
+          next
+        end
+
+        if arg == "--fiber-scheduler"
+          options[:fiber_scheduler] = true
+          next
+        end
+
+        if arg == "--no-fiber-scheduler"
+          options[:fiber_scheduler] = false
           next
         end
 
