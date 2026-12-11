@@ -29,8 +29,13 @@ RbSys::ExtensionTask.new("ferrox", gemspec) do |ext|
   end
 end
 
-if ENV["RUBY_TARGET"] && Rake::Task.task_defined?("native:#{ENV['RUBY_TARGET']}")
-  Rake::Task["native:#{ENV['RUBY_TARGET']}"].prerequisites.unshift("cross")
+if (target = ENV["RUBY_TARGET"]) && (ver = ENV["RUBY_CC_VERSION"]) && !ver.include?(":")
+  dlext = target.include?("darwin") ? "bundle" : "so"
+  bin = "lib/ferrox/ferrox.#{dlext}"
+  copy_task = "copy:ferrox:#{target}:#{ver}"
+  if Rake::Task.task_defined?(bin) && Rake::Task.task_defined?(copy_task)
+    Rake::Task[bin].prerequisites.replace([copy_task])
+  end
 end
 
 Rake::TestTask.new(:test) do |t|
