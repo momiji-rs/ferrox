@@ -1251,6 +1251,8 @@ impl ShardRunner {
 
             conn.keep_alive = frame.keep_alive;
 
+            let client_cert_verified = conn.stream.has_verified_client_cert();
+
             let parsed_req = ParsedRequest {
                 req_id: pack_req_id(self.shard_id, conn.gen, conn_id),
                 h2_stream_id: 0,
@@ -1265,6 +1267,7 @@ impl ShardRunner {
                 http11: frame.http11,
                 keep_alive: frame.keep_alive,
                 is_head: frame.is_head,
+                client_cert_verified,
                 pending_cors,
             };
 
@@ -1363,9 +1366,15 @@ impl ShardRunner {
                     let sid = h2_req.stream_id;
                     let req_id = pack_req_id(self.shard_id, conn_gen, conn_id);
                     let raw_buf = self.take_buf();
+                    let client_cert_verified = self
+                        .conns
+                        .get(conn_id)
+                        .and_then(|c| c.as_ref())
+                        .is_some_and(|c| c.stream.has_verified_client_cert());
                     let mut parsed =
                         h2_request_to_parsed(h2_req, req_id, &self.server.cors, raw_buf);
                     parsed.enqueued_at_ns = self.server.elapsed_ns();
+                    parsed.client_cert_verified = client_cert_verified;
                     match self.server.dispatcher.try_dispatch(parsed) {
                         Ok(()) => {
                             accepted_any = true;

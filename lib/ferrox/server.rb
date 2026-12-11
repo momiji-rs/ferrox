@@ -354,6 +354,8 @@ module Ferrox
       binds: nil,
       tls_cert: nil,
       tls_key: nil,
+      tls_ca: nil,
+      tls_verify_client: nil,
       before_fork: nil,
       after_fork: nil,
       before_phased_restart: nil,
@@ -363,9 +365,10 @@ module Ferrox
     }.freeze
 
     attr_reader :host, :port, :ports, :processes, :max_processes, :workers, :max_workers, :mode,
-                :pidfile, :unix, :tls_cert, :tls_key, :child_pids, :control_bind, :control_port,
-                :preload_app, :directory, :phased_restarts, :worker_timeout, :max_worker_rss,
-                :watchdog_kills, :rss_rotations, :inherited_listeners, :restart_command
+                :pidfile, :unix, :tls_cert, :tls_key, :tls_ca, :tls_verify_client, :child_pids,
+                :control_bind, :control_port, :preload_app, :directory, :phased_restarts,
+                :worker_timeout, :max_worker_rss, :watchdog_kills, :rss_rotations,
+                :inherited_listeners, :restart_command
 
     def initialize(
       app = nil,
@@ -407,6 +410,8 @@ module Ferrox
       binds: UNSET,
       tls_cert: UNSET,
       tls_key: UNSET,
+      tls_ca: UNSET,
+      tls_verify_client: UNSET,
       before_fork: UNSET,
       after_fork: UNSET,
       before_phased_restart: UNSET,
@@ -501,6 +506,17 @@ module Ferrox
       if @tls_cert.nil? ^ @tls_key.nil?
         raise ArgumentError, "both tls_cert and tls_key must be provided together"
       end
+      raw_tls_ca = resolve.call(tls_ca, :tls_ca)
+      @tls_ca = raw_tls_ca && !raw_tls_ca.to_s.empty? ? raw_tls_ca.to_s : nil
+      @tls_verify_client = Ferrox::Configuration.validate_tls_verify_client(
+        resolve.call(tls_verify_client, :tls_verify_client)
+      )
+      if %i[optional required].include?(@tls_verify_client) && @tls_ca.nil?
+        raise ArgumentError, "tls_ca is required when tls_verify_client is enabled"
+      end
+      if @tls_ca && (@tls_cert.nil? || @tls_key.nil?)
+        raise ArgumentError, "tls_ca requires tls_cert and tls_key"
+      end
 
       @before_fork = normalize_hooks(resolve.call(before_fork, :before_fork))
       @after_fork = normalize_hooks(resolve.call(after_fork, :after_fork))
@@ -542,7 +558,9 @@ module Ferrox
         queue_depth: @queue_depth,
         unix: @unix,
         tls_cert: @tls_cert,
-        tls_key: @tls_key
+        tls_key: @tls_key,
+        tls_ca: @tls_ca,
+        tls_verify_client: @tls_verify_client&.to_s
       }
       @pidfile_owned = false
       @started_at = nil

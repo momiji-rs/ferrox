@@ -15,6 +15,8 @@ pub struct EnvStrings {
     pub k_rack_hijack_q: Opaque<RString>,
     pub k_rack_upgrade_q: Opaque<RString>,
     pub k_remote_addr: Opaque<RString>,
+    pub k_ssl_client_verify: Opaque<RString>,
+    pub v_ssl_verify_success: Opaque<RString>,
 
     pub k_content_type: Opaque<RString>,
     pub k_content_length: Opaque<RString>,
@@ -102,6 +104,8 @@ pub fn init_env_cache(
         k_rack_hijack_q: pin_frozen(ruby, "rack.hijack?"),
         k_rack_upgrade_q: pin_frozen(ruby, "rack.upgrade?"),
         k_remote_addr: pin_frozen(ruby, "REMOTE_ADDR"),
+        k_ssl_client_verify: pin_frozen(ruby, "SSL_CLIENT_VERIFY"),
+        v_ssl_verify_success: pin_frozen(ruby, "SUCCESS"),
 
         k_content_type: pin_frozen(ruby, "CONTENT_TYPE"),
         k_content_length: pin_frozen(ruby, "CONTENT_LENGTH"),

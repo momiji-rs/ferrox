@@ -125,6 +125,7 @@ pub struct ParsedRequest {
     pub http11: bool,
     pub keep_alive: bool,
     pub is_head: bool,
+    pub client_cert_verified: bool,
     pub pending_cors: Option<PendingCors>,
 }
 

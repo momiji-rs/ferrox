@@ -1,5 +1,5 @@
 use crate::io_shard::{run_io_shard, IoShardHandle};
-use crate::transport::{load_tls_config, ConnStream, Listener};
+use crate::transport::{load_tls_config, ClientAuthMode, ConnStream, Listener};
 use ferrox_core::cluster_metrics::SharedClusterMetrics;
 use ferrox_core::cors::{CorsEngine, CorsRuleConfig};
 use ferrox_core::dispatch::{BufferPool, Dispatcher};
@@ -1043,6 +1043,8 @@ pub fn server_start(
         unix_path,
         tls_cert,
         tls_key,
+        tls_ca,
+        tls_verify_client,
         listener_fd,
         shared_listener,
         cluster_metrics_id,
@@ -1051,7 +1053,9 @@ pub fn server_start(
         extra_binds_val,
         max_workers_opt,
     ) = if options.is_nil() {
-        (None, None, None, None, false, None, None, None, None, 0)
+        (
+            None, None, None, None, None, None, false, None, None, None, None, 0,
+        )
     } else {
         let h = RHash::from_value(options)
             .ok_or_else(|| Error::new(ruby.exception_type_error(), "options must be a Hash"))?;
@@ -1059,6 +1063,8 @@ pub fn server_start(
             parse_string_opt(ruby, h, "unix")?,
             parse_string_opt(ruby, h, "tls_cert")?,
             parse_string_opt(ruby, h, "tls_key")?,
+            parse_string_opt(ruby, h, "tls_ca")?,
+            parse_string_opt(ruby, h, "tls_verify_client")?,
             parse_i32_opt(ruby, h, "listener_fd")?,
             parse_bool_opt(ruby, h, "shared_listener")?,
             parse_u64_opt(ruby, h, "cluster_metrics_id")?,
@@ -1091,9 +1097,29 @@ pub fn server_start(
             .and_then(|cm| cm.active_raw_slot(idx).map(|raw_idx| (cm, raw_idx))),
         _ => None,
     };
+    let client_auth = match tls_verify_client.as_deref() {
+        None => {
+            if tls_ca.is_some() {
+                ClientAuthMode::Required
+            } else {
+                ClientAuthMode::None
+            }
+        }
+        Some("none") => ClientAuthMode::None,
+        Some("optional") => ClientAuthMode::Optional,
+        Some("required") => ClientAuthMode::Required,
+        Some(other) => {
+            return Err(Error::new(
+                ruby.exception_arg_error(),
+                format!(
+                    "invalid tls_verify_client: {other} (expected none, optional, or required)"
+                ),
+            ));
+        }
+    };
     let tls_config = match (tls_cert, tls_key) {
         (Some(cert), Some(key)) => Some(
-            load_tls_config(&cert, &key)
+            load_tls_config(&cert, &key, tls_ca.as_deref(), client_auth)
                 .map_err(|msg| Error::new(ruby.exception_arg_error(), msg))?,
         ),
         (Some(_), None) | (None, Some(_)) => {

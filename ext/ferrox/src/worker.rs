@@ -1420,6 +1420,12 @@ fn build_rack_env(ruby: &Ruby, req: &ParsedRequest, is_tls: bool) -> Result<RHas
         ruby.get_inner(es.k_remote_addr),
         ruby.get_inner(es.v_remote_addr),
     )?;
+    if req.client_cert_verified {
+        env.aset(
+            ruby.get_inner(es.k_ssl_client_verify),
+            ruby.get_inner(es.v_ssl_verify_success),
+        )?;
+    }
 
     if let Some(ref decoded) = req.decoded_body {
         if decoded.is_empty() {

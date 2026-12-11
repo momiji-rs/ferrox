@@ -943,6 +943,7 @@ pub fn h2_request_to_parsed(
         http11: true,
         keep_alive: true,
         is_head,
+        client_cert_verified: false,
         pending_cors,
     }
 }

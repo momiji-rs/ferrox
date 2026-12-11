@@ -12,6 +12,8 @@ module Ferrox
       binds
       tls_cert
       tls_key
+      tls_ca
+      tls_verify_client
       processes
       preload_app
       directory
@@ -41,6 +43,8 @@ module Ferrox
               --unix PATH                  Unix domain socket path to listen on
               --tls-cert PATH              Path to PEM TLS certificate chain
               --tls-key PATH               Path to PEM TLS private key
+              --tls-ca PATH                Path to PEM CA certificate(s) for client cert verification (mTLS)
+              --tls-verify-client MODE     Client cert verification: none, optional, or required
           -o, --host HOST                  Host to listen on (default: 127.0.0.1)
           -p, --port PORT                  Port to listen on (default: 9292)
           -n, --processes N                Number of pre-forked worker processes (default: 1)
@@ -82,6 +86,8 @@ module Ferrox
       --unix
       --tls-cert
       --tls-key
+      --tls-ca
+      --tls-verify-client
       --host
       --port
       --processes
@@ -240,6 +246,10 @@ module Ferrox
         options[:tls_cert] = val
       when "--tls-key"
         options[:tls_key] = val
+      when "--tls-ca"
+        options[:tls_ca] = val
+      when "--tls-verify-client"
+        options[:tls_verify_client] = Ferrox::Configuration.validate_tls_verify_client(val)
       when "--host"
         options[:host] = val
       when "--port"

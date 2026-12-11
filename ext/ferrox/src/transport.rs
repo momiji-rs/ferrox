@@ -2,7 +2,8 @@ use mio::event::Source;
 use mio::{Interest, Registry, Token};
 #[allow(deprecated)]
 use rustls::crypto::ring::default_provider;
-use rustls::{ServerConfig, ServerConnection};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{RootCertStore, ServerConfig, ServerConnection};
 use std::fs::File;
 use std::io::{self, BufReader, ErrorKind, Read, Write};
 #[cfg(unix)]
@@ -157,6 +158,12 @@ impl Source for RawStream {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientAuthMode {
+    None,
+    Optional,
+    Required,
+}
 pub enum ConnStream {
     Plain(RawStream),
     Tls {
@@ -180,6 +187,16 @@ impl ConnStream {
             ConnStream::Plain(_) => false,
             ConnStream::Tls { tls, .. } => {
                 !tls.is_handshaking() && tls.alpn_protocol() == Some(b"h2")
+            }
+        }
+    }
+
+    #[inline]
+    pub fn has_verified_client_cert(&self) -> bool {
+        match self {
+            ConnStream::Plain(_) => false,
+            ConnStream::Tls { tls, .. } => {
+                !tls.is_handshaking() && tls.peer_certificates().is_some_and(|c| !c.is_empty())
             }
         }
     }
@@ -443,7 +460,12 @@ impl Source for ConnStream {
 }
 
 #[allow(deprecated)]
-pub fn load_tls_config(cert_path: &str, key_path: &str) -> Result<Arc<ServerConfig>, String> {
+pub fn load_tls_config(
+    cert_path: &str,
+    key_path: &str,
+    ca_path: Option<&str>,
+    client_auth: ClientAuthMode,
+) -> Result<Arc<ServerConfig>, String> {
     let cert_file =
         File::open(cert_path).map_err(|e| format!("Failed to open tls_cert {cert_path}: {e}"))?;
     let mut cert_reader = BufReader::new(cert_file);
@@ -461,12 +483,47 @@ pub fn load_tls_config(cert_path: &str, key_path: &str) -> Result<Arc<ServerConf
         .map_err(|e| format!("Failed to parse tls_key {key_path}: {e}"))?
         .ok_or_else(|| format!("No private key found in tls_key {key_path}"))?;
 
-    let mut config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+    let provider = Arc::new(default_provider());
+    let base = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS protocol config failed: {e}"))?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| format!("TLS certificate/key mismatch: {e}"))?;
+        .map_err(|e| format!("TLS protocol config failed: {e}"))?;
+
+    let mut config = match client_auth {
+        ClientAuthMode::None => base
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| format!("TLS certificate/key mismatch: {e}"))?,
+        ClientAuthMode::Optional | ClientAuthMode::Required => {
+            let ca = ca_path.filter(|p| !p.is_empty()).ok_or_else(|| {
+                "tls_ca is required when tls_verify_client is enabled".to_string()
+            })?;
+            let ca_file = File::open(ca).map_err(|e| format!("Failed to open tls_ca {ca}: {e}"))?;
+            let mut ca_reader = BufReader::new(ca_file);
+            let ca_certs: Vec<_> = rustls_pemfile::certs(&mut ca_reader)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to parse tls_ca {ca}: {e}"))?;
+            if ca_certs.is_empty() {
+                return Err(format!("No CA certificates found in tls_ca {ca}"));
+            }
+            let mut roots = RootCertStore::empty();
+            for cert in ca_certs {
+                roots
+                    .add(cert)
+                    .map_err(|e| format!("Invalid CA certificate in tls_ca {ca}: {e}"))?;
+            }
+            let mut verifier_builder =
+                WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+            if client_auth == ClientAuthMode::Optional {
+                verifier_builder = verifier_builder.allow_unauthenticated();
+            }
+            let verifier = verifier_builder
+                .build()
+                .map_err(|e| format!("Failed to build client cert verifier: {e}"))?;
+            base.with_client_cert_verifier(verifier)
+                .with_single_cert(certs, key)
+                .map_err(|e| format!("TLS certificate/key mismatch: {e}"))?
+        }
+    };
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
     Ok(Arc::new(config))

@@ -26,6 +26,7 @@ fn dummy_req(req_id: u64) -> ParsedRequest {
         http11: true,
         keep_alive: true,
         is_head: false,
+        client_cert_verified: false,
         pending_cors: None,
     }
 }

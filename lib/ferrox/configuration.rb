@@ -67,6 +67,21 @@ module Ferrox
       sym
     end
 
+    def self.validate_tls_verify_client(value)
+      return nil if value.nil?
+
+      unless value.is_a?(Symbol) || value.is_a?(String)
+        raise ArgumentError, "invalid tls_verify_client: #{value.inspect} (expected :none, :optional, or :required)"
+      end
+
+      sym = value.to_s.downcase.to_sym
+      unless %i[none optional required].include?(sym)
+        raise ArgumentError, "invalid tls_verify_client: #{value.inspect} (expected :none, :optional, or :required)"
+      end
+
+      sym
+    end
+
     def self.validate_positive_int(name, value)
       int_val = Integer(value)
       raise ArgumentError, "#{name} must be positive (got #{int_val})" if int_val <= 0
@@ -369,9 +384,23 @@ module Ferrox
       @options[:tls_key] = val&.to_s
     end
 
-    def tls(cert:, key:)
+    def tls_ca(val = UNSET)
+      return @options[:tls_ca] if val.equal?(UNSET)
+
+      @options[:tls_ca] = val&.to_s
+    end
+
+    def tls_verify_client(val = UNSET)
+      return @options[:tls_verify_client] if val.equal?(UNSET)
+
+      @options[:tls_verify_client] = self.class.validate_tls_verify_client(val)
+    end
+
+    def tls(cert:, key:, ca: nil, verify_client: nil)
       tls_cert(cert)
       tls_key(key)
+      tls_ca(ca) if ca
+      tls_verify_client(verify_client) unless verify_client.nil?
       self
     end
 
