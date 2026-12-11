@@ -253,12 +253,12 @@ Verified baseline coverage:
 
 ## Project Status & Roadmap
 
-> Ferrox (`0.0.1`) is an early preview release actively evolving toward production readiness.
+> Ferrox (`0.1.0`) is ready for early production adopters with full Rack 3 streaming, native `rustls` TLS, Unix domain sockets, bounded queue/timeout hardening, CLI/Rackup integration, and CI coverage across Linux & macOS.
 
 Planned upcoming milestones:
 - HTTP/2 support (`h2`) & ALPN negotiation
 - `rack.hijack` / WebSockets & `to_path` zero-copy file serving (`sendfile`)
-- Precompiled native gem packages & `v0.1.0` RubyGems release
+- Precompiled native gem packages
 
 ---
 

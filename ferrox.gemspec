@@ -2,12 +2,12 @@
 
 Gem::Specification.new do |spec|
   spec.name = "ferrox"
-  spec.version = "0.0.1"
+  spec.version = "0.1.0"
   spec.authors = ["Lawrence Lin"]
   spec.email = ["deduce@gmail.com"]
   spec.homepage = "https://github.com/momiji-rs/ferrox"
   spec.summary = "Thread-per-core Ractor-native Rack 3 server backed by Rust mio and a per-Ractor Fiber Scheduler"
-  spec.description = "Ferrox is an experimental Ruby 4.0+ Ractor-native Rack 3 web server powered by Rust (mio + httparse + mimalloc), featuring a built-in per-Ractor Fiber Scheduler and a zero-Ruby pre-Rack CORS engine."
+  spec.description = "Ferrox is a Ruby 4.0+ Ractor-native Rack 3 web server powered by Rust (mio + httparse + rustls + mimalloc), featuring a built-in per-Ractor Fiber Scheduler, incremental chunked response streaming, Unix domain sockets, native TLS termination, bounded queue/timeout hardening, CLI/Configuration DSL, Rackup handler, and a zero-Ruby pre-Rack CORS engine."
   spec.license = "MIT"
   spec.required_ruby_version = ">= 4.0"
 
