@@ -258,10 +258,10 @@ app = Ractor.shareable_proc do |_env|
 end
 ```
 
-Send `SIGUSR1` to inspect live metrics (`total`, `rejected`, `timed_out`, `in_flight`, `queue`, `conns`, `respawns`), inspect `server.stats` in Ruby, or enable the native Rust **Control Plane** (`control_bind` / `--control-bind` and optional Bearer `control_token` / `--control-token`):
-- **`/live`** & **`/ready`**: unauthenticated liveness and readiness probes (`503 {"status":"draining"}` immediately upon graceful shutdown, independent of the Ruby GVL).
-- **`/stats`**: JSON server & per-worker saturation snapshot (`worker_status`, `respawns`, `queue_wait_count`, `busy_ms`).
-- **`/metrics`**: Prometheus exposition format including `ferrox_request_queue_seconds` latency histogram and `ferrox_worker_*` metrics.
+Send `SIGUSR1` to inspect live metrics (`total`, `rejected`, `timed_out`, `in_flight`, `queue`, `conns`, `respawns`), inspect `server.stats` in Ruby, or enable the non-blocking `mio`-multiplexed native Rust **Control Plane** (`control_bind` / `--control-bind` and optional Bearer `control_token` / `--control-token`):
+- **`/live`** & **`/ready`**: unauthenticated liveness and readiness probes (`503 {"status":"draining"}` immediately upon graceful shutdown, independent of the Ruby GVL or stalled control clients).
+- **`/stats`**: JSON server & per-worker/per-child saturation snapshot (`worker_status`, `children`, `rss_bytes`, `responses_aborted`, `respawns`, `queue_wait_count`, `max_worker_busy_ms`). Multi-process clusters aggregate live metrics across children via lock-free `mmap` shared memory with monotonic banking across child respawns.
+- **`/metrics`**: Full Prometheus exposition (`# HELP` / `# TYPE`) including `ferrox_request_queue_seconds` latency histogram, `ferrox_process_resident_memory_bytes`, `ferrox_worker_*`, and `ferrox_child_*` cluster metrics.
 
 Failed workers and crashed child processes automatically trigger `on_worker_exit` and respawn with exponential crash backoff (`0.1s`–`5.0s`), aborting abandoned in-flight responses cleanly.
 
@@ -304,8 +304,8 @@ COVERAGE=1 bundle exec ruby --yjit -Ilib:test -rtest_helper -e 'Dir["test/*_test
 ```
 
 Verified counts:
-- **Rust (`ferrox-core` + `ext/ferrox`)**: **71 integration tests** across 10 suites (`cargo test`) + zero-warning `cargo clippy --all-targets -- -D warnings`.
-- **Ruby (`lib/ferrox`)**: **126 runs, 2,432–2,433 assertions** (**88.7%** Ruby line coverage measured via `Coverage`) covering `Rack::Lint`, HTTP/2 `h2` & `h2c` ALPN, streaming chunked responses, zero-copy `to_path` `sendfile`, full/partial `rack.hijack` & WebSockets, Unix domain sockets, native `rustls` TLS, production hardening/timeouts, native control plane (`/live`, `/ready`, `/stats`, `/metrics`), crash-backoff respawn & lifecycle hooks, hybrid multi-process clustering, CLI/Configuration/Rackup, HTTP smuggling defense, Fiber Scheduler, CacheStore, graceful shutdown, and native gem packaging.
+- **Rust (`ferrox-core` + `ext/ferrox`)**: **75 integration tests** across 11 suites (`cargo test`) + zero-warning `cargo clippy --all-targets -- -D warnings`.
+- **Ruby (`lib/ferrox`)**: **128 runs, 2,542–2,543 assertions** (**88.5%** Ruby line coverage measured via `Coverage`) covering `Rack::Lint`, HTTP/2 `h2` & `h2c` ALPN, streaming chunked responses, zero-copy `to_path` `sendfile`, full/partial `rack.hijack` & WebSockets, Unix domain sockets, native `rustls` TLS, production hardening/timeouts, non-blocking native control plane (`/live`, `/ready`, `/stats`, `/metrics`) & `mmap` cluster aggregation, crash-backoff respawn & lifecycle hooks, hybrid multi-process clustering, CLI/Configuration/Rackup, HTTP smuggling defense, Fiber Scheduler, CacheStore, graceful shutdown, and native gem packaging.
 
 ---
 
