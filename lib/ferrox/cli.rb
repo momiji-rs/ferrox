@@ -23,6 +23,7 @@ module Ferrox
       early_hints
       cors
       max_connections
+      tls_handshake_timeout
       header_timeout
       body_timeout
       keepalive_timeout
@@ -64,6 +65,7 @@ module Ferrox
               --control-token TOKEN        Bearer token for control /stats and /metrics
               --max-connections N          Maximum concurrent connections (default: 1024)
               --queue-depth N              Maximum accept queue depth (default: 1024)
+              --tls-handshake-timeout SEC  TLS handshake timeout in seconds (default: 5.0)
               --header-timeout SEC         Request header timeout in seconds (default: 5.0)
               --body-timeout SEC           Request body inactivity timeout in seconds (default: 30.0)
               --keepalive-timeout SEC      Keep-alive idle timeout in seconds (default: 30.0)
@@ -116,6 +118,7 @@ module Ferrox
       --control-token
       --max-connections
       --queue-depth
+      --tls-handshake-timeout
       --header-timeout
       --body-timeout
       --keepalive-timeout
@@ -306,6 +309,8 @@ module Ferrox
         options[:max_connections] = Ferrox::Configuration.validate_positive_int("max_connections", Integer(val, 10))
       when "--queue-depth"
         options[:queue_depth] = Ferrox::Configuration.validate_positive_int("queue_depth", Integer(val, 10))
+      when "--tls-handshake-timeout"
+        options[:tls_handshake_timeout] = Ferrox::Configuration.validate_non_negative_float("tls_handshake_timeout", Float(val))
       when "--header-timeout"
         options[:header_timeout] = Ferrox::Configuration.validate_non_negative_float("header_timeout", Float(val))
       when "--body-timeout"

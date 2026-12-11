@@ -26,6 +26,7 @@ const SHARD_WAKER_TOKEN: Token = Token(usize::MAX);
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ServerLimits {
     pub max_connections: usize,
+    pub tls_handshake_timeout_ms: u64,
     pub header_timeout_ms: u64,
     pub body_timeout_ms: u64,
     pub keepalive_timeout_ms: u64,
@@ -1038,12 +1039,18 @@ pub fn inspect_listener_fd(ruby: &Ruby, _fd: i32) -> Result<RHash, Error> {
 fn parse_server_limits(ruby: &Ruby, options: Value) -> Result<ServerLimits, Error> {
     if options.is_nil() {
         return Ok(ServerLimits {
+            tls_handshake_timeout_ms: 5_000,
             shutdown_timeout_ms: 30_000,
             ..ServerLimits::default()
         });
     }
     let h = RHash::from_value(options)
         .ok_or_else(|| Error::new(ruby.exception_type_error(), "options must be a Hash"))?;
+    let tls_handshake_timeout_ms = if hash_opt(ruby, h, "tls_handshake_timeout").is_some() {
+        parse_timeout_ms(ruby, h, "tls_handshake_timeout")?
+    } else {
+        5_000
+    };
     let request_timeout_ms = parse_timeout_ms(ruby, h, "request_timeout")?;
     let shutdown_timeout_ms = if hash_opt(ruby, h, "shutdown_timeout").is_some() {
         parse_timeout_ms(ruby, h, "shutdown_timeout")?
@@ -1054,6 +1061,7 @@ fn parse_server_limits(ruby: &Ruby, options: Value) -> Result<ServerLimits, Erro
     };
     Ok(ServerLimits {
         max_connections: parse_usize_opt(ruby, h, "max_connections")?,
+        tls_handshake_timeout_ms,
         header_timeout_ms: parse_timeout_ms(ruby, h, "header_timeout")?,
         body_timeout_ms: parse_timeout_ms(ruby, h, "body_timeout")?,
         keepalive_timeout_ms: parse_timeout_ms(ruby, h, "keepalive_timeout")?,

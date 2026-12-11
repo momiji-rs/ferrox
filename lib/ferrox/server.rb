@@ -462,6 +462,7 @@ module Ferrox
       early_hints: false,
       cors: [],
       max_connections: 1024,
+      tls_handshake_timeout: 5.0,
       header_timeout: 5.0,
       body_timeout: 30.0,
       keepalive_timeout: 30.0,
@@ -505,7 +506,7 @@ module Ferrox
                 :child_pids, :control_bind, :control_port, :preload_app, :directory, :phased_restarts,
                 :worker_timeout, :max_worker_rss, :watchdog_kills, :rss_rotations,
                 :inherited_listeners, :restart_command, :restart_file, :file_restarts,
-                :shutdown_timeout, :body_timeout, :max_body_size
+                :tls_handshake_timeout, :shutdown_timeout, :body_timeout, :max_body_size
 
     def initialize(
       app = nil,
@@ -524,6 +525,7 @@ module Ferrox
       early_hints: UNSET,
       cors: UNSET,
       max_connections: UNSET,
+      tls_handshake_timeout: UNSET,
       header_timeout: UNSET,
       body_timeout: UNSET,
       keepalive_timeout: UNSET,
@@ -626,6 +628,10 @@ module Ferrox
       end
 
       @max_connections = resolve.call(max_connections, :max_connections)
+      @tls_handshake_timeout = Ferrox::Configuration.validate_non_negative_float(
+        "tls_handshake_timeout",
+        resolve.call(tls_handshake_timeout, :tls_handshake_timeout)
+      )
       @header_timeout = Ferrox::Configuration.validate_non_negative_float(
         "header_timeout",
         resolve.call(header_timeout, :header_timeout)
@@ -716,6 +722,7 @@ module Ferrox
 
       @native_options = {
         max_connections: @max_connections,
+        tls_handshake_timeout: @tls_handshake_timeout,
         header_timeout: @header_timeout,
         body_timeout: @body_timeout,
         keepalive_timeout: @keepalive_timeout,

@@ -504,4 +504,23 @@ class CliAndRackupTest < Minitest::Test
     assert_equal "ferroxctl #{Ferrox::VERSION}\n", out.string
     assert_equal "", err.string
   end
+
+  def test_tls_handshake_timeout_cli_dsl_and_rackup
+    opts = Ferrox::CLI.parse(["--tls-handshake-timeout", "2.5", "config.ru"])
+    assert_equal 2.5, opts[:tls_handshake_timeout]
+
+    help_opts = Ferrox::CLI.parse(["--help"])
+    assert_includes help_opts[:help_text], "--tls-handshake-timeout"
+
+    cfg = Ferrox::Configuration.new do
+      tls_handshake_timeout 1.75
+    end
+    assert_equal 1.75, cfg.tls_handshake_timeout
+    assert_equal 1.75, cfg.to_h[:tls_handshake_timeout]
+
+    valid = Rackup::Handler::Ferrox.valid_options
+    assert valid.key?("tls_handshake_timeout=SEC")
+    mapped = Rackup::Handler::Ferrox.send(:map_options, tls_handshake_timeout: "3.25")
+    assert_equal 3.25, mapped[:tls_handshake_timeout]
+  end
 end

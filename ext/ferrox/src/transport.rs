@@ -197,6 +197,14 @@ impl ConnStream {
     }
 
     #[inline]
+    pub fn is_handshaking(&self) -> bool {
+        match self {
+            ConnStream::Plain(_) => false,
+            ConnStream::Tls { tls, .. } => tls.is_handshaking(),
+        }
+    }
+
+    #[inline]
     pub fn negotiated_h2(&self) -> bool {
         match self {
             ConnStream::Plain(_) => false,

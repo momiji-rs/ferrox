@@ -194,6 +194,7 @@ struct Conn {
     state_since: Instant,
     served_requests: u64,
     keep_alive: bool,
+    tls_handshaking: bool,
     reading_body: bool,
     sent_100_continue: bool,
     linger_after_write: bool,
@@ -214,6 +215,7 @@ impl Conn {
         read_buf: Vec<u8>,
         now: Instant,
     ) -> Self {
+        let tls_handshaking = stream.is_handshaking();
         Self {
             stream,
             remote_addr,
@@ -228,6 +230,7 @@ impl Conn {
             state_since: now,
             served_requests: 0,
             keep_alive: true,
+            tls_handshaking,
             reading_body: false,
             sent_100_continue: false,
             linger_after_write: false,
@@ -271,6 +274,7 @@ struct ShardRunner {
 fn compute_sweep_interval(server: &ServerState) -> Option<Duration> {
     let mut min_ms = u64::MAX;
     for &ms in &[
+        server.limits.tls_handshake_timeout_ms,
         server.limits.header_timeout_ms,
         server.limits.body_timeout_ms,
         server.limits.keepalive_timeout_ms,
@@ -869,6 +873,7 @@ impl ShardRunner {
         if self.active_conns == 0 {
             return;
         }
+        let tls_handshake_ms = self.server.limits.tls_handshake_timeout_ms;
         let header_ms = self.server.limits.header_timeout_ms;
         let body_ms = self.server.limits.body_timeout_ms;
         let keepalive_ms = self.server.limits.keepalive_timeout_ms;
@@ -884,6 +889,12 @@ impl ShardRunner {
             let elapsed_ms = now.saturating_duration_since(conn.state_since).as_millis() as u64;
             match conn.state {
                 ConnState::Reading => {
+                    if conn.tls_handshaking {
+                        if tls_handshake_ms > 0 && elapsed_ms >= tls_handshake_ms {
+                            self.to_close.push(conn_id);
+                        }
+                        continue;
+                    }
                     let is_idle_keepalive = !conn.reading_body
                         && conn.served_requests > 0
                         && conn.read_pos >= conn.read_buf.len();
@@ -1526,7 +1537,10 @@ impl ShardRunner {
                 }
             }
         }
-        if was_idle_keepalive && read_any {
+        if conn.tls_handshaking && !conn.stream.is_handshaking() {
+            conn.tls_handshaking = false;
+            conn.state_since = Instant::now();
+        } else if was_idle_keepalive && read_any {
             conn.state_since = Instant::now();
         }
         let h2_max_body = self.server.limits.max_body_size;

@@ -291,6 +291,12 @@ module Ferrox
       @options[:header_timeout] = self.class.validate_non_negative_float("header_timeout", val)
     end
 
+    def tls_handshake_timeout(val = UNSET)
+      return @options[:tls_handshake_timeout] if val.equal?(UNSET)
+
+      @options[:tls_handshake_timeout] = self.class.validate_non_negative_float("tls_handshake_timeout", val)
+    end
+
     def body_timeout(val = UNSET)
       return @options[:body_timeout] if val.equal?(UNSET)
 
