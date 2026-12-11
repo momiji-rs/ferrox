@@ -18,9 +18,9 @@ Ractor-native Rack 3 HTTP/1.1 & HTTP/2 (`h2`/`h2c` ALPN) server for Ruby 4.0+ ba
 
 - **Single-process Ractor efficiency & Hybrid multi-process scaling**: Runs **123,839 req/s** `/plaintext` at **15.4 MB RSS** in single-process `:ractor` mode (~5x less memory than Kino, ~31x less than Puma), OR scale horizontally with `processes:` (`-n`) hybrid cluster mode (**53,345 req/s** Rails `/health`, **40,130 req/s** cached API, **63,523 req/s** pure-Ruby SSR, **17,504 msg/s** WebSockets — sweeping both Puma 8.2 cluster & Kino 0.8).
 - **Near-VM-floor cold startup**: `require "ferrox"` takes **~2.3–3.0 ms**; `ferrox` CLI boots 8 Ractors and serves its first HTTP `200` in **43.3 ms** (**13.1–14.1 ms** with `--disable-gems`), with sub-millisecond `Server#start` (**0.41–0.60 ms** via Rust `Condvar`).
-- **HTTP/1.1 + HTTP/2 (`h2` ALPN & `h2c`) + Native TLS (`rustls`) & WebSockets**: Built-in RFC 9113 HTTP/2 multiplexing, HPACK, flow control, TLS termination, Unix domain sockets, Rack 3 streaming/SSE, zero-copy `sendfile(2)`, optional native Rust RFC 6455 WebSocket engine (`rack.upgrade`), and full/partial `rack.hijack`.
+- **HTTP/1.1 + HTTP/2 (`h2` ALPN & `h2c`) + Native TLS / mTLS (`rustls`) & WebSockets**: Built-in RFC 9113 HTTP/2 multiplexing, HPACK, flow control, `103 Early Hints` (`rack.early_hints`) across HTTP/1.1 & HTTP/2, TLS & mutual TLS (`tls_ca` / `tls_verify_client`) termination, Unix domain sockets, Rack 3 streaming/SSE, zero-copy `sendfile(2)`, optional native Rust RFC 6455 WebSocket engine (`rack.upgrade`), and full/partial `rack.hijack`.
 - **Drop-in Rack 3 & Rails 8 ready**: Passes strict `Rack::Lint` across single-process and multi-process `:ractor`/`:threaded` x Fiber Scheduler modes (`EmptyInput` + `StringInput` verified), ships `ferrox` CLI, Ruby config DSL, `Rackup::Handler::Ferrox` (`bin/rails server -u ferrox`), and `Ferrox::CacheStore`.
-- **Zero-toolchain precompiled gems, per-Ractor GC hardening & elastic scaling**: Precompiled native gems for 6 Linux (glibc + Alpine `musl`) and macOS architectures, Ruby 4.1+ `RUBY_TYPED_THREAD_SAFE_FREE` (`free_immediately` + `dsize`) audit, live worker/process elasticity (`SIGTTIN`/`SIGTTOU` & `POST /scale`), backed by **90 Rust integration tests** (`cargo test` + `proptest`) and **165 Ruby tests** (`3,467 assertions`).
+- **Zero-downtime ops, per-Ractor GC hardening & elastic scaling**: `systemd` socket activation (`LISTEN_FDS` / `LISTEN_PID`), master `exec` hot upgrades (`hot_restart` / `POST /hot-restart`), `tmp/restart.txt` auto-reload (`restart_file` / `tmp_restart`), hung-worker watchdog (`worker_timeout`) & RSS rotation (`max_worker_rss`), precompiled native gems for 6 Linux (glibc + Alpine `musl`) and macOS architectures, Ruby 4.1+ `RUBY_TYPED_THREAD_SAFE_FREE` audit, and live worker/process elasticity (`SIGTTIN`/`SIGTTOU` & `POST /scale`), backed by **92 Rust integration tests** (`cargo test` + `proptest`) and **186 Ruby tests** (`3,733 assertions`).
 
 ---
 
@@ -37,16 +37,17 @@ Ractor-native Rack 3 HTTP/1.1 & HTTP/2 (`h2`/`h2c` ALPN) server for Ruby 4.0+ ba
 - **Fused Per-Ractor `Fiber::Scheduler`**: Cooperative Fiber concurrency inside each worker (`io_wait`, `kernel_sleep`, `block` / `unblock`, `fiber`) backed by O(1) `@min_deadline` timer tracking and a **fused synchronous Fiber fast-path** (`respond_and_take_one` directly inside the running Fiber whenever no async Fibers are pending).
 - **Zero-Ruby Fetch-Spec Pre-Rack CORS Engine**: Handles CORS preflight (`OPTIONS`) directly inside the Rust I/O shard without entering Ruby or allocating Ruby objects. Uses exact `HashSet` + scheme-scoped reversed-label subdomain trie + segment-safe path matchers (zero regex, zero ReDoS), Private Network Access (PNA), and case-insensitive `Vary` header merging.
 - **Native 32-Shard Ractor-Shareable Cache**: `Ferrox::Cache` and `Ferrox::CacheStore` (a drop-in `Rails.cache` backend supporting versioning and TTLs) backed by a 32-shard `parking_lot::RwLock` Rust store.
-- **Streaming Responses, Zero-Copy `sendfile`, Unix Sockets & Native TLS (`rustls`)**:
-  - True incremental Rack 3 response streaming (`#each` enumerables and callable `#call(stream)` SSE bodies) with HTTP/1.1 `Transfer-Encoding: chunked` framing, client disconnect detection (`IOError`), and explicit `Content-Length` passthrough, keeping the `Array` hot path zero-overhead.
+- **Streaming Responses, Early Hints, Zero-Copy `sendfile`, Unix Sockets & Native TLS / mTLS (`rustls`)**:
+  - True incremental Rack 3 response streaming (`#each` enumerables and callable `#call(stream)` SSE bodies) with HTTP/1.1 `Transfer-Encoding: chunked` framing, client disconnect detection (`IOError`), explicit `Content-Length` passthrough, and **RFC 8297 `103 Early Hints`** (`early_hints: true` / `--early-hints` / `env["rack.early_hints"]`) across both HTTP/1.1 and HTTP/2, keeping the `Array` hot path zero-overhead.
   - Zero-copy kernel `sendfile(2)` file serving for `body.to_path` (`Rack::Files`) on macOS & Linux TCP sockets, with non-blocking chunked fallback over TLS and Unix domain sockets.
   - Optional native Rust RFC 6455 WebSocket upgrade (`rack.upgrade? == :websocket` + `rack.upgrade` callback, pure-Rust SHA-1 handshake, streaming frame codec, cooperative per-Ractor Fiber `wait_readable` / `write_nonblock`, and automatic `1001 Going Away` close on shutdown), alongside full & partial `rack.hijack` (`TCPSocket.for_fd` / `UNIXSocket.for_fd` with pipelined leftover preservation across TCP, UDS, and TLS).
-  - Built-in non-blocking TLS termination backed by Rust `rustls` (`ring` crypto provider, PEM cert/key loading, ALPN `["h2", "http/1.1"]` negotiation, `rack.url_scheme = "https"`) and Unix domain sockets (`unix:///path`, `--unix`).
+  - Built-in non-blocking TLS & mutual TLS termination backed by Rust `rustls` (`ring` crypto provider, PEM cert/key loading, optional `tls_ca` + `tls_verify_client` `:none`/`:optional`/`:required` setting `env["SSL_CLIENT_VERIFY"] = "SUCCESS"` on verified client certs, ALPN `["h2", "http/1.1"]` negotiation, `rack.url_scheme = "https"`) and Unix domain sockets (`unix:///path`, `--unix`).
 - **HTTP/2 (`h2` + `h2c`) Multiplexed Framing**:
   - RFC 9113 sans-I/O HTTP/2 state machine (`crates/ferrox-core/src/h2.rs`) with `fluke-hpack` HPACK header compression, supporting both `h2` (TLS ALPN) and `h2c` (cleartext prior knowledge).
-  - Concurrent multiplexed request streams per connection (`SERVER_PROTOCOL = "HTTP/2"`), per-stream & connection `WINDOW_UPDATE` flow control, streaming response bodies, `SETTINGS` / `PING` / `RST_STREAM` / `GOAWAY` frame handling, and `Rack::Lint` compliance across `:ractor` and `:threaded` modes.
+  - Concurrent multiplexed request streams per connection (`SERVER_PROTOCOL = "HTTP/2"`), per-stream & connection `WINDOW_UPDATE` flow control, `103 Early Hints` HEADERS frames prior to final status/DATA, streaming response bodies, `SETTINGS` / `PING` / `RST_STREAM` / `GOAWAY` frame handling, and `Rack::Lint` compliance across `:ractor` and `:threaded` modes.
 - **Production Hardening, Zero-Downtime Operations & Observability**:
-  - Zero-downtime phased restart (`server.phased_restart`, `SIGUSR2`, Control Plane `POST /phased-restart`) with double-buffered `mmap` shadow metrics slots, optional `preload_app false` (`--no-preload`) + `--directory` symlink resolution for true `v1` -> `v2` hot code rollouts, and bad-release protection (healthy workers are never killed if a new worker fails to boot).
+  - Zero-downtime phased restart (`server.phased_restart`, `SIGUSR2`, Control Plane `POST /phased-restart`) with double-buffered `mmap` shadow metrics slots, `preload_app false` (`--no-preload`) + `--directory` symlink resolution, bad-release protection, **master `exec` hot upgrades** (`server.hot_restart`, `POST /hot-restart`, `before_hot_restart`, `restart_command`) passing open listeners across `FD_CLOEXEC`, **`systemd` socket activation** (`LISTEN_FDS` / `LISTEN_PID`), and **`tmp/restart.txt` auto-reload** (`restart_file`, `tmp_restart`, `--restart-file`) for both single-process worker rolling reloads and multiprocess phased restarts.
+  - **Hung-worker watchdog & RSS rotation**: `worker_timeout` (`--worker-timeout`) detects and replaces unresponsive child processes (`watchdog_kills`), while `max_worker_rss` (`--max-worker-rss`) gracefully rotates memory-bloated worker processes via zero-downtime replacement (`rss_rotations`), exposing per-worker `worker_rss_bytes` and `worker_last_heartbeat_age_ms` in `/stats` and Prometheus `/metrics`.
   - Elastic live worker and process scaling (`server.scale_workers`, `add_worker`/`remove_worker`, `server.scale_processes`, `add_process`/`remove_process`, `max_workers` / `max_processes` capacity bounds, `SIGTTIN` / `SIGTTOU`, and Control Plane `POST /scale?workers=N` / `POST /scale?processes=N`) with zero false crash respawns and monotonic `mmap` cluster metrics aggregation.
   - Ractor shareability static diagnostic tool (`Ferrox::Check.analyze`, `ferrox --check config.ru`) detecting closures capturing unshareable locals/`self`, nested `Mutex`/`Queue`/`IO`/stdlib `::Logger` objects, and the class-level `@ivar` trap non-destructively.
   - Lock-free async batching Rust logger (`Ferrox::Logger < ::Logger` & `Ferrox::Logger::Device`) that is `Ractor.shareable?`, `fork(2)`-safe, backpressure-bounded, and supports `logrotate` via `#reopen`.
@@ -212,18 +213,20 @@ ferrox -b tcp://127.0.0.1:9292 -w 8 -m auto \
 # Or load settings from a Ruby DSL config file (including Unix socket or TLS):
 ferrox -C config/ferrox.rb config.ru
 
-# Or run with Unix domain socket, multiple listeners, native rustls TLS, or h2c:
+# Or run with Unix domain socket, multiple listeners, native rustls TLS / mTLS, 103 Early Hints, or h2c:
 ferrox -b tcp://127.0.0.1:9292 -b unix:///tmp/ferrox.sock config.ru
-ferrox --tls-cert cert.pem --tls-key key.pem config.ru
+ferrox --tls-cert cert.pem --tls-key key.pem --tls-ca ca.pem --tls-verify-client required config.ru
+ferrox --early-hints --worker-timeout 30 --max-worker-rss 512MB --restart-file tmp/restart.txt config.ru
 curl --http2 -k https://127.0.0.1:9292/
 curl --http2-prior-knowledge http://127.0.0.1:9292/
 
 # Check Ractor shareability before deploying in :ractor mode:
 ferrox --check config.ru
 
-# Enable zero-downtime code reloads with multi-process clustering:
+# Enable zero-downtime phased restart or master exec hot upgrade:
 ferrox -n 4 -w 2 --no-preload --directory /srv/app/current --control-bind 127.0.0.1:9293 config.ru
 kill -USR2 <master_pid>   # or curl -X POST http://127.0.0.1:9293/phased-restart
+                           # or curl -X POST http://127.0.0.1:9293/hot-restart
 
 # Or run via rackup / Rails 8 bin/rails server:
 bundle exec rackup -s ferrox -p 9292 config.ru
@@ -234,7 +237,7 @@ bin/rails server -u ferrox
 # config/ferrox.rb
 bind "tcp://127.0.0.1:9292"
 # bind "unix:///tmp/ferrox.sock"  # repeatable: listen on multiple TCP and Unix endpoints at once
-# tls cert: "config/cert.pem", key: "config/key.pem"
+# tls cert: "config/cert.pem", key: "config/key.pem", ca: "config/ca.pem", verify_client: :required
 processes 1          # set > 1 (e.g. 8) with workers 1 + mode :threaded for hybrid multi-process clustering
 # max_processes 16   # upper capacity bound for elastic process scaling (default: max(processes, 64))
 # preload_app false  # reload disk code per worker child on phased_restart / SIGUSR2
@@ -242,13 +245,17 @@ processes 1          # set > 1 (e.g. 8) with workers 1 + mode :threaded for hybr
 workers 8
 # max_workers 64     # upper capacity bound for single-process elastic worker scaling (default: max(workers, 64))
 mode :auto
+# early_hints true
+# tmp_restart "tmp/restart.txt"  # touch to trigger single-process rolling reload or multiprocess phased_restart
 max_connections 1024
 queue_depth 1024
 header_timeout 5.0
 keepalive_timeout 30.0
 request_timeout 30.0
+# worker_timeout 30.0
+# max_worker_rss "512MB"
 pidfile "tmp/pids/ferrox.pid"
-control_bind "127.0.0.1:9293"   # or "unix:///tmp/ferrox-ctl.sock"; serves /live /ready /stats /metrics & POST /phased-restart
+control_bind "127.0.0.1:9293"   # or "unix:///tmp/ferrox-ctl.sock"; serves /live /ready /stats /metrics & POST /phased-restart /hot-restart /scale
 control_token ENV["FERROX_CONTROL_TOKEN"]
 log_requests false
 # Error reporting & full lifecycle hooks (repeatable; multiple registrations chain in order)
@@ -265,6 +272,8 @@ log_requests false
 # after_fork { |_worker_idx| }
 # before_phased_restart { |server| }
 # after_phased_restart { |server| }
+# before_hot_restart { |server| }
+# restart_command ["bundle", "exec", "ferrox", "-C", "config/ferrox.rb", "config.ru"]
 ```
 
 ```ruby
@@ -348,14 +357,14 @@ COVERAGE=1 bundle exec ruby --yjit -Ilib:test -rtest_helper -e 'Dir["test/*_test
 ```
 
 Verified counts:
-- **Rust (`ferrox-core` + `ext/ferrox`)**: **90 integration tests** across 14 suites (`cargo test`) + zero-warning `cargo clippy --all-targets -- -D warnings`.
-- **Ruby (`lib/ferrox`)**: **165 runs, 3,467 assertions** (**83.9%** overall Ruby line coverage measured via `Coverage` across `lib/ferrox/**/*.rb` — `1,973 / 2,353` lines) covering `Rack::Lint`, HTTP/2 `h2` & `h2c` ALPN, streaming chunked responses, zero-copy `to_path` `sendfile`, native Rust RFC 6455 WebSocket (`rack.upgrade`), full/partial `rack.hijack`, per-Ractor GC / `RUBY_TYPED_THREAD_SAFE_FREE` audit (`gc_audit_info` + `GC.compact`), elastic scaling (`scale_workers`, `scale_processes`, `SIGTTIN`/`SIGTTOU`, `POST /scale`), Unix domain sockets, multiple simultaneous `bind` listeners, native `rustls` TLS, production hardening/timeouts, zero-downtime `phased_restart` (`SIGUSR2`, `POST /phased-restart`, `--no-preload`, `--directory`), non-destructive Ractor diagnostic (`Ferrox::Check` & `ferrox --check`), async batching Ractor-safe `Ferrox::Logger`, non-blocking native control plane (`/live`, `/ready`, `/stats`, `/metrics`) & shadow-slot `mmap` cluster aggregation, crash-backoff respawn, `lowlevel_error_handler`, post-response `on_error` & composable lifecycle hooks, hybrid multi-process clustering, CLI/Configuration/Rackup, HTTP smuggling defense, Fiber Scheduler, CacheStore, graceful shutdown, and native gem packaging.
+- **Rust (`ferrox-core` + `ext/ferrox`)**: **92 integration tests** across 14 suites (`cargo test`) + zero-warning `cargo clippy --all-targets -- -D warnings`.
+- **Ruby (`lib/ferrox`)**: **186 runs, 3,733 assertions** covering `Rack::Lint`, HTTP/2 `h2` & `h2c` ALPN, `103 Early Hints` (`rack.early_hints`) on HTTP/1.1 & HTTP/2, streaming chunked responses, zero-copy `to_path` `sendfile`, native Rust RFC 6455 WebSocket (`rack.upgrade`), full/partial `rack.hijack`, per-Ractor GC / `RUBY_TYPED_THREAD_SAFE_FREE` audit (`gc_audit_info` + `GC.compact`), elastic scaling (`scale_workers`, `scale_processes`, `SIGTTIN`/`SIGTTOU`, `POST /scale`), Unix domain sockets, multiple simultaneous `bind` listeners, native `rustls` TLS & mutual TLS (`tls_ca`, `tls_verify_client`, `SSL_CLIENT_VERIFY`), production hardening/timeouts, hung-worker watchdog (`worker_timeout`), RSS worker rotation (`max_worker_rss`), `systemd` socket activation (`LISTEN_FDS` / `LISTEN_PID`), master `exec` hot upgrades (`hot_restart` / `POST /hot-restart`), `tmp/restart.txt` automatic reload (`restart_file` / `tmp_restart`), zero-downtime `phased_restart` (`SIGUSR2`, `POST /phased-restart`, `--no-preload`, `--directory`), non-destructive Ractor diagnostic (`Ferrox::Check` & `ferrox --check`), async batching Ractor-safe `Ferrox::Logger`, non-blocking native control plane (`/live`, `/ready`, `/stats`, `/metrics`) & shadow-slot `mmap` cluster aggregation, crash-backoff respawn, `lowlevel_error_handler`, post-response `on_error` & composable lifecycle hooks, hybrid multi-process clustering, CLI/Configuration/Rackup, HTTP smuggling defense, Fiber Scheduler, CacheStore, graceful shutdown, and native gem packaging.
 
 ---
 
 ## Project Status
 
-> Ferrox (`0.3.0`) includes full Rack 3 HTTP/1.1 & HTTP/2 (`h2` + `h2c` ALPN), streaming responses, zero-copy `sendfile(2)`, optional native Rust RFC 6455 WebSocket (`rack.upgrade`), full/partial `rack.hijack`, native `rustls` TLS, Unix domain sockets, multiple simultaneous `bind` listeners, non-blocking native Control Plane (`/live`, `/ready`, `/stats`, Prometheus `/metrics`, `POST /phased-restart`, `POST /scale`), zero-downtime phased restarts & elastic worker/process scaling, Ractor shareability checker (`--check`), async Ractor/fork-safe `Ferrox::Logger`, Ruby 4.1+ `RUBY_TYPED_THREAD_SAFE_FREE` GC audit, near-VM-floor cold startup (`~43 ms` default / `~13–14 ms` `--disable-gems`), CLI/Rackup/Rails integration, CI across Linux & macOS, and precompiled native gem packaging (`release.yml`) across 6 Linux (glibc/musl) and macOS architectures.
+> Ferrox (`0.3.0` released; `0.4.0` dev on `main`) includes full Rack 3 HTTP/1.1 & HTTP/2 (`h2` + `h2c` ALPN), `103 Early Hints` (`rack.early_hints`), streaming responses, zero-copy `sendfile(2)`, optional native Rust RFC 6455 WebSocket (`rack.upgrade`), full/partial `rack.hijack`, native `rustls` TLS & mTLS (`tls_ca` / `tls_verify_client`), Unix domain sockets, multiple simultaneous `bind` listeners, non-blocking native Control Plane (`/live`, `/ready`, `/stats`, Prometheus `/metrics`, `POST /phased-restart`, `POST /hot-restart`, `POST /scale`), hung-worker watchdog (`worker_timeout`) & `max_worker_rss` rotation, `systemd` socket activation (`LISTEN_FDS`), master `exec` hot upgrades, `tmp/restart.txt` auto-reload (`restart_file` / `tmp_restart`), zero-downtime phased restarts & elastic worker/process scaling, Ractor shareability checker (`--check`), async Ractor/fork-safe `Ferrox::Logger`, Ruby 4.1+ `RUBY_TYPED_THREAD_SAFE_FREE` GC audit, near-VM-floor cold startup (`~43 ms` default / `~13–14 ms` `--disable-gems`), CLI/Rackup/Rails integration, CI across Linux & macOS, and precompiled native gem packaging (`release.yml`) across 6 Linux (glibc/musl) and macOS architectures.
 
 ---
 
