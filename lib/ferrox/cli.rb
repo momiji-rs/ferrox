@@ -11,6 +11,7 @@ module Ferrox
       unix
       tls_cert
       tls_key
+      processes
       workers
       mode
       fiber_scheduler
@@ -33,7 +34,8 @@ module Ferrox
               --tls-key PATH               Path to PEM TLS private key
           -o, --host HOST                  Host to listen on (default: 127.0.0.1)
           -p, --port PORT                  Port to listen on (default: 9292)
-          -w, --workers N                  Number of worker Ractors/threads (default: 8)
+          -n, --processes N                Number of pre-forked worker processes (default: 1)
+          -w, --workers N                  Number of worker Ractors/threads per process (default: 8)
           -m, --mode MODE                  Concurrency mode: ractor, threaded, or auto (default: ractor)
           -C, --config PATH                Path to Ferrox configuration file
           -P, --pidfile PATH               Path to PID file
@@ -51,6 +53,7 @@ module Ferrox
       "-b" => "--bind",
       "-o" => "--host",
       "-p" => "--port",
+      "-n" => "--processes",
       "-w" => "--workers",
       "-m" => "--mode",
       "-C" => "--config",
@@ -64,6 +67,7 @@ module Ferrox
       --tls-key
       --host
       --port
+      --processes
       --workers
       --mode
       --config
@@ -184,6 +188,8 @@ module Ferrox
         options[:host] = val
       when "--port"
         options[:port] = Ferrox::Configuration.validate_port(Integer(val, 10))
+      when "--processes"
+        options[:processes] = Ferrox::Configuration.validate_positive_int("processes", Integer(val, 10))
       when "--workers"
         options[:workers] = Ferrox::Configuration.validate_positive_int("workers", Integer(val, 10))
       when "--mode"

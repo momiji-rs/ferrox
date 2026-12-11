@@ -5,8 +5,10 @@ module Ferrox
     def initialize(worker = nil)
       @worker = worker
       @timers = []
+      @min_deadline = nil
       @ready = []
       @waiting_ios = []
+      @batch_pending = false
     end
 
     def fiber(&block)
@@ -28,6 +30,7 @@ module Ferrox
 
       deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + secs
       @timers << [deadline, Fiber.current]
+      @min_deadline = deadline if @min_deadline.nil? || deadline < @min_deadline
       Fiber.yield
     end
 
@@ -41,6 +44,7 @@ module Ferrox
       if timeout
         deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout.to_f
         @timers << [deadline, Fiber.current]
+        @min_deadline = deadline if @min_deadline.nil? || deadline < @min_deadline
       end
       Fiber.yield
     end
@@ -55,22 +59,15 @@ module Ferrox
     end
 
     def has_pending?
-      !@timers.empty? || !@ready.empty? || !@waiting_ios.empty?
+      @batch_pending || !@timers.empty? || !@ready.empty? || !@waiting_ios.empty?
     end
 
     def next_timeout_us(default_us = 50_000)
       return 0 unless @ready.empty?
       return 500 unless @waiting_ios.empty?
-      return default_us if @timers.empty?
 
-      min_deadline = @timers[0][0]
-      i = 1
-      len = @timers.length
-      while i < len
-        d = @timers[i][0]
-        min_deadline = d if d < min_deadline
-        i += 1
-      end
+      min_deadline = @min_deadline
+      return default_us unless min_deadline
 
       now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       diff_us = ((min_deadline - now) * 1_000_000.0).ceil
@@ -88,27 +85,30 @@ module Ferrox
     end
 
     def resume_due_work!
-      while (f = @ready.shift)
-        f.resume if f.alive?
+      min_dl = @min_deadline
+      if min_dl && !@timers.empty?
+        now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        if now >= min_dl
+          remaining = []
+          new_min = nil
+
+          @timers.each do |entry|
+            d = entry[0]
+            if d <= now
+              @ready << entry[1]
+            else
+              remaining << entry
+              new_min = d if new_min.nil? || d < new_min
+            end
+          end
+
+          @timers = remaining
+          @min_deadline = new_min
+        end
       end
 
-      unless @timers.empty?
-        now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        due = nil
-        remaining = nil
-
-        @timers.each do |entry|
-          if entry[0] <= now
-            (due ||= []) << entry[1]
-          else
-            (remaining ||= []) << entry
-          end
-        end
-
-        if due
-          @timers = remaining || []
-          due.each { |f| f.resume if f.alive? }
-        end
+      while (f = @ready.shift)
+        f.resume if f.alive?
       end
 
       resume_ready_ios! unless @waiting_ios.empty?
@@ -157,7 +157,16 @@ module Ferrox
       end
 
       @waiting_ios = still_waiting
-      to_resume.each { |fiber, ev| fiber.resume(ev) if fiber.alive? }
+      len = to_resume.length
+      i = 0
+      while i < len
+        fiber, ev = to_resume[i]
+        @batch_pending = (i + 1) < len
+        fiber.resume(ev) if fiber.alive?
+        i += 1
+      end
+    ensure
+      @batch_pending = false
     end
   end
 end

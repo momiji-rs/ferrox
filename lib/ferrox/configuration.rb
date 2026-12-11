@@ -121,6 +121,24 @@ module Ferrox
       @options[:workers] = self.class.validate_positive_int("workers", val)
     end
 
+    def processes(val = UNSET)
+      return @options[:processes] if val.equal?(UNSET)
+
+      @options[:processes] = self.class.validate_positive_int("processes", val)
+    end
+
+    def before_fork(&block)
+      return @options[:before_fork] unless block_given?
+
+      @options[:before_fork] = block
+    end
+
+    def after_fork(&block)
+      return @options[:after_fork] unless block_given?
+
+      @options[:after_fork] = block
+    end
+
     def mode(val = UNSET)
       return @options[:mode] if val.equal?(UNSET)
 

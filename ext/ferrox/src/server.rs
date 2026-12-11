@@ -12,6 +12,8 @@ use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener};
 #[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
+#[cfg(unix)]
+use std::os::unix::io::{FromRawFd, IntoRawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
@@ -43,6 +45,7 @@ pub struct ServerState {
     pub stats: ServerStats,
     pub tls_config: Option<Arc<ServerConfig>>,
     pub unix_path: Option<String>,
+    pub shared_listener: bool,
     pub shutdown: AtomicBool,
     pub buffer_pool: BufferPool,
     pub dispatcher: Dispatcher,
@@ -51,7 +54,7 @@ pub struct ServerState {
     pub num_workers: usize,
     ready_mu: Mutex<()>,
     ready_cv: Condvar,
-    acceptor_waker: Arc<Waker>,
+    acceptor_waker: Mutex<Option<Waker>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -198,6 +201,146 @@ fn parse_string_opt(ruby: &Ruby, h: RHash, name: &str) -> Result<Option<String>,
     Ok(Some(s))
 }
 
+fn parse_i32_opt(ruby: &Ruby, h: RHash, name: &str) -> Result<Option<i32>, Error> {
+    let Some(val) = hash_opt(ruby, h, name) else {
+        return Ok(None);
+    };
+    let n = i32::try_convert(val)?;
+    if n < 0 {
+        return Err(Error::new(
+            ruby.exception_arg_error(),
+            format!("{name} must be >= 0"),
+        ));
+    }
+    Ok(Some(n))
+}
+
+fn parse_bool_opt(_ruby: &Ruby, h: RHash, name: &str) -> Result<bool, Error> {
+    let Some(val) = hash_opt(_ruby, h, name) else {
+        return Ok(false);
+    };
+    bool::try_convert(val)
+}
+
+#[cfg(unix)]
+pub fn bind_listener(
+    ruby: &Ruby,
+    host: String,
+    port: u16,
+    unix_path: Option<String>,
+) -> Result<RArray, Error> {
+    let clean_unix = unix_path.filter(|s| !s.is_empty());
+    if let Some(ref sock_path) = clean_unix {
+        if let Ok(meta) = std::fs::symlink_metadata(sock_path) {
+            if meta.file_type().is_socket() {
+                std::fs::remove_file(sock_path).map_err(|e| {
+                    Error::new(
+                        ruby.exception_runtime_error(),
+                        format!("failed to remove stale unix socket {sock_path}: {e}"),
+                    )
+                })?;
+            } else {
+                return Err(Error::new(
+                    ruby.exception_runtime_error(),
+                    format!("unix socket path exists and is not a socket: {sock_path}"),
+                ));
+            }
+        }
+        let std_unix = std::os::unix::net::UnixListener::bind(sock_path).map_err(|e| {
+            Error::new(
+                ruby.exception_runtime_error(),
+                format!("unix bind failed ({sock_path}): {e}"),
+            )
+        })?;
+        std_unix.set_nonblocking(true).map_err(|e| {
+            Error::new(
+                ruby.exception_runtime_error(),
+                format!("unix set_nonblocking failed: {e}"),
+            )
+        })?;
+        let raw_fd = std_unix.into_raw_fd();
+        return Ok(ruby.ary_new_from_values(&[
+            ruby.integer_from_i64(i64::from(raw_fd)).as_value(),
+            ruby.integer_from_u64(0).as_value(),
+        ]));
+    }
+
+    let addr: SocketAddr = format!("{host}:{port}").parse().map_err(|e| {
+        Error::new(
+            ruby.exception_arg_error(),
+            format!("Invalid bind address {host}:{port}: {e}"),
+        )
+    })?;
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))
+        .map_err(|e| {
+            Error::new(
+                ruby.exception_runtime_error(),
+                format!("socket failed: {e}"),
+            )
+        })?;
+    socket.set_reuse_address(true).map_err(|e| {
+        Error::new(
+            ruby.exception_runtime_error(),
+            format!("reuseaddr failed: {e}"),
+        )
+    })?;
+    socket
+        .bind(&addr.into())
+        .map_err(|e| Error::new(ruby.exception_runtime_error(), format!("bind failed: {e}")))?;
+    socket.listen(1024).map_err(|e| {
+        Error::new(
+            ruby.exception_runtime_error(),
+            format!("listen failed: {e}"),
+        )
+    })?;
+
+    let std_listener: TcpListener = socket.into();
+    let local_addr = std_listener.local_addr().map_err(|e| {
+        Error::new(
+            ruby.exception_runtime_error(),
+            format!("local_addr failed: {e}"),
+        )
+    })?;
+    let bound_port = local_addr.port();
+    std_listener.set_nonblocking(true).map_err(|e| {
+        Error::new(
+            ruby.exception_runtime_error(),
+            format!("set_nonblocking failed: {e}"),
+        )
+    })?;
+    let raw_fd = std_listener.into_raw_fd();
+
+    Ok(ruby.ary_new_from_values(&[
+        ruby.integer_from_i64(i64::from(raw_fd)).as_value(),
+        ruby.integer_from_u64(u64::from(bound_port)).as_value(),
+    ]))
+}
+
+#[cfg(not(unix))]
+pub fn bind_listener(
+    ruby: &Ruby,
+    _host: String,
+    _port: u16,
+    _unix_path: Option<String>,
+) -> Result<RArray, Error> {
+    Err(Error::new(
+        ruby.exception_not_imp_error(),
+        "Shared listener binding requires Unix",
+    ))
+}
+
+pub fn close_fd(fd: i32) -> Value {
+    #[cfg(unix)]
+    if fd >= 0 {
+        unsafe {
+            libc::close(fd);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = fd;
+    Ruby::get().unwrap().qnil().as_value()
+}
+
 fn parse_server_limits(ruby: &Ruby, options: Value) -> Result<ServerLimits, Error> {
     if options.is_nil() {
         return Ok(ServerLimits::default());
@@ -229,8 +372,8 @@ pub fn server_start(
     }
 
     let limits = parse_server_limits(ruby, options)?;
-    let (unix_path, tls_cert, tls_key) = if options.is_nil() {
-        (None, None, None)
+    let (unix_path, tls_cert, tls_key, listener_fd, shared_listener) = if options.is_nil() {
+        (None, None, None, None, false)
     } else {
         let h = RHash::from_value(options)
             .ok_or_else(|| Error::new(ruby.exception_type_error(), "options must be a Hash"))?;
@@ -238,6 +381,8 @@ pub fn server_start(
             parse_string_opt(ruby, h, "unix")?,
             parse_string_opt(ruby, h, "tls_cert")?,
             parse_string_opt(ruby, h, "tls_key")?,
+            parse_i32_opt(ruby, h, "listener_fd")?,
+            parse_bool_opt(ruby, h, "shared_listener")?,
         )
     };
     let tls_config = match (tls_cert, tls_key) {
@@ -258,7 +403,63 @@ pub fn server_start(
     let cors = CorsEngine::from_configs(configs)
         .map_err(|msg| Error::new(ruby.exception_arg_error(), msg))?;
 
-    let (mut listener, actual_port) = if let Some(ref sock_path) = unix_path {
+    let (mut listener, actual_port) = if let Some(fd) = listener_fd {
+        #[cfg(unix)]
+        {
+            let dup_fd = unsafe { libc::dup(fd) };
+            if dup_fd < 0 {
+                return Err(Error::new(
+                    ruby.exception_runtime_error(),
+                    format!(
+                        "dup(listener_fd={fd}) failed: {}",
+                        std::io::Error::last_os_error()
+                    ),
+                ));
+            }
+            if unix_path.is_some() {
+                let std_unix = unsafe { std::os::unix::net::UnixListener::from_raw_fd(dup_fd) };
+                std_unix.set_nonblocking(true).map_err(|e| {
+                    Error::new(
+                        ruby.exception_runtime_error(),
+                        format!("unix set_nonblocking failed: {e}"),
+                    )
+                })?;
+                (
+                    Listener::Unix(mio::net::UnixListener::from_std(std_unix)),
+                    0u16,
+                )
+            } else {
+                let std_listener = unsafe { TcpListener::from_raw_fd(dup_fd) };
+                let bound_port = std_listener
+                    .local_addr()
+                    .map_err(|e| {
+                        Error::new(
+                            ruby.exception_runtime_error(),
+                            format!("local_addr failed: {e}"),
+                        )
+                    })?
+                    .port();
+                std_listener.set_nonblocking(true).map_err(|e| {
+                    Error::new(
+                        ruby.exception_runtime_error(),
+                        format!("set_nonblocking failed: {e}"),
+                    )
+                })?;
+                (
+                    Listener::Tcp(mio::net::TcpListener::from_std(std_listener)),
+                    bound_port,
+                )
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fd;
+            return Err(Error::new(
+                ruby.exception_not_imp_error(),
+                "listener_fd is not supported on this platform",
+            ));
+        }
+    } else if let Some(ref sock_path) = unix_path {
         #[cfg(unix)]
         {
             if let Ok(meta) = std::fs::symlink_metadata(sock_path) {
@@ -366,14 +567,14 @@ pub fn server_start(
                 format!("acceptor register failed: {e}"),
             )
         })?;
-    let acceptor_waker = Arc::new(
+    let acceptor_waker = Mutex::new(Some(
         Waker::new(accept_poll.registry(), ACCEPT_WAKER_TOKEN).map_err(|e| {
             Error::new(
                 ruby.exception_runtime_error(),
                 format!("acceptor Waker::new failed: {e}"),
             )
         })?,
-    );
+    ));
 
     let num_shards = (workers / 2).clamp(1, 4);
     let mut shard_polls = Vec::with_capacity(num_shards);
@@ -385,12 +586,12 @@ pub fn server_start(
                 format!("shard Poll::new failed: {e}"),
             )
         })?;
-        let waker = Arc::new(Waker::new(poll.registry(), SHARD_WAKER_TOKEN).map_err(|e| {
+        let waker = Waker::new(poll.registry(), SHARD_WAKER_TOKEN).map_err(|e| {
             Error::new(
                 ruby.exception_runtime_error(),
                 format!("shard Waker::new failed: {e}"),
             )
-        })?);
+        })?;
         io_shards.push(Arc::new(IoShardHandle::new(waker)));
         shard_polls.push(poll);
     }
@@ -401,6 +602,7 @@ pub fn server_start(
         stats: ServerStats::default(),
         tls_config,
         unix_path,
+        shared_listener,
         shutdown: AtomicBool::new(false),
         buffer_pool: BufferPool::default(),
         dispatcher: Dispatcher::with_max_depth(workers, limits.queue_depth),
@@ -434,11 +636,29 @@ pub fn server_start(
         .spawn(move || {
             let mut events = Events::with_capacity(64);
             let mut next = 0usize;
+            let mut pending_accept = false;
+            let mut pending_pause_us: u64 = 0;
+            let max_burst = if acceptor_state.shared_listener {
+                1
+            } else {
+                usize::MAX
+            };
             loop {
                 if acceptor_state.shutdown.load(Ordering::Relaxed) {
                     break;
                 }
-                match accept_poll.poll(&mut events, None) {
+                let poll_timeout = if pending_accept {
+                    if pending_pause_us > 0 {
+                        std::thread::sleep(std::time::Duration::from_micros(pending_pause_us));
+                    }
+                    if acceptor_state.shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    Some(std::time::Duration::ZERO)
+                } else {
+                    None
+                };
+                match accept_poll.poll(&mut events, poll_timeout) {
                     Ok(()) => {}
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(_) => break,
@@ -446,78 +666,100 @@ pub fn server_start(
                 if acceptor_state.shutdown.load(Ordering::Relaxed) {
                     break;
                 }
+                let mut saw_listener = false;
                 for event in events.iter() {
                     if event.token() == ACCEPT_WAKER_TOKEN {
                         if acceptor_state.shutdown.load(Ordering::Relaxed) {
                             return;
                         }
-                        continue;
+                    } else if event.token() == ACCEPT_LISTENER_TOKEN {
+                        saw_listener = true;
                     }
-                    if event.token() == ACCEPT_LISTENER_TOKEN {
-                        loop {
-                            match listener.accept() {
-                                Ok(raw_stream) => {
-                                    if acceptor_state.shutdown.load(Ordering::Relaxed) {
-                                        drop(raw_stream);
-                                        return;
-                                    }
-                                    let n = acceptor_state.io_shards.len();
-                                    let mut total_active = 0usize;
-                                    let mut best_idx = next % n;
-                                    let mut best_load = usize::MAX;
-                                    for off in 0..n {
-                                        let cand = (next + off) % n;
-                                        let load = acceptor_state.io_shards[cand]
-                                            .active_conns
-                                            .load(Ordering::Relaxed);
-                                        total_active = total_active.saturating_add(load);
-                                        if load < best_load {
-                                            best_load = load;
-                                            best_idx = cand;
-                                        }
-                                    }
-                                    let max_conns = acceptor_state.limits.max_connections;
-                                    if max_conns > 0 && total_active >= max_conns {
-                                        let mut s = raw_stream;
-                                        if acceptor_state.tls_config.is_none() {
-                                            s.set_nodelay(true);
-                                            let _ = std::io::Write::write(
-                                                &mut s,
-                                                b"HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
-                                            );
-                                        }
-                                        acceptor_state
-                                            .stats
-                                            .requests_rejected
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        drop(s);
-                                        next = next.wrapping_add(1);
-                                        continue;
-                                    }
-                                    raw_stream.set_nodelay(true);
-                                    let conn_stream = if let Some(ref tls_cfg) =
-                                        acceptor_state.tls_config
-                                    {
-                                        match ServerConnection::new(Arc::clone(tls_cfg)) {
-                                            Ok(conn) => ConnStream::Tls {
-                                                io: raw_stream,
-                                                tls: Box::new(conn),
-                                            },
-                                            Err(_) => {
-                                                drop(raw_stream);
-                                                next = next.wrapping_add(1);
-                                                continue;
-                                            }
-                                        }
-                                    } else {
-                                        ConnStream::Plain(raw_stream)
-                                    };
-                                    next = next.wrapping_add(1);
-                                    acceptor_state.io_shards[best_idx].push_new_conn(conn_stream);
+                }
+                if saw_listener || pending_accept {
+                    let mut accepted_in_burst = 0usize;
+                    loop {
+                        if accepted_in_burst >= max_burst {
+                            let active: usize = acceptor_state
+                                .io_shards
+                                .iter()
+                                .map(|s| s.active_conns.load(Ordering::Relaxed))
+                                .sum();
+                            pending_pause_us = ((active as u64) + 1).min(8) * 150;
+                            pending_accept = true;
+                            break;
+                        }
+                        match listener.accept() {
+                            Ok(raw_stream) => {
+                                accepted_in_burst += 1;
+                                if acceptor_state.shutdown.load(Ordering::Relaxed) {
+                                    drop(raw_stream);
+                                    return;
                                 }
-                                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                                Err(_) => break,
+                                let n = acceptor_state.io_shards.len();
+                                let mut total_active = 0usize;
+                                let mut best_idx = next % n;
+                                let mut best_load = usize::MAX;
+                                for off in 0..n {
+                                    let cand = (next + off) % n;
+                                    let load = acceptor_state.io_shards[cand]
+                                        .active_conns
+                                        .load(Ordering::Relaxed);
+                                    total_active = total_active.saturating_add(load);
+                                    if load < best_load {
+                                        best_load = load;
+                                        best_idx = cand;
+                                    }
+                                }
+                                let max_conns = acceptor_state.limits.max_connections;
+                                if max_conns > 0 && total_active >= max_conns {
+                                    let mut s = raw_stream;
+                                    if acceptor_state.tls_config.is_none() {
+                                        s.set_nodelay(true);
+                                        let _ = std::io::Write::write(
+                                            &mut s,
+                                            b"HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+                                        );
+                                    }
+                                    acceptor_state
+                                        .stats
+                                        .requests_rejected
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    drop(s);
+                                    next = next.wrapping_add(1);
+                                    continue;
+                                }
+                                raw_stream.set_nodelay(true);
+                                let conn_stream = if let Some(ref tls_cfg) =
+                                    acceptor_state.tls_config
+                                {
+                                    match ServerConnection::new(Arc::clone(tls_cfg)) {
+                                        Ok(conn) => ConnStream::Tls {
+                                            io: raw_stream,
+                                            tls: Box::new(conn),
+                                        },
+                                        Err(_) => {
+                                            drop(raw_stream);
+                                            next = next.wrapping_add(1);
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    ConnStream::Plain(raw_stream)
+                                };
+                                next = next.wrapping_add(1);
+                                acceptor_state.io_shards[best_idx].push_new_conn(conn_stream);
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                pending_accept = false;
+                                pending_pause_us = 0;
+                                break;
+                            }
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(_) => {
+                                pending_accept = false;
+                                pending_pause_us = 0;
+                                break;
                             }
                         }
                     }
@@ -612,9 +854,11 @@ pub fn server_stop(server_id: u64) -> Value {
             let _guard = state.ready_mu.lock();
             state.ready_cv.notify_all();
         }
-        let _ = state.acceptor_waker.wake();
+        if let Some(ref waker) = *state.acceptor_waker.lock() {
+            let _ = waker.wake();
+        }
         for shard in &state.io_shards {
-            let _ = shard.waker.wake();
+            shard.wake();
         }
         state.dispatcher.wake_all();
         let handles: Vec<JoinHandle<()>> = state.threads.lock().drain(..).collect();
@@ -623,8 +867,14 @@ pub fn server_stop(server_id: u64) -> Value {
                 let _ = h.join();
             }
         });
-        if let Some(ref sock_path) = state.unix_path {
-            let _ = std::fs::remove_file(sock_path);
+        let _ = state.acceptor_waker.lock().take();
+        for shard in &state.io_shards {
+            shard.close_fds();
+        }
+        if !state.shared_listener {
+            if let Some(ref sock_path) = state.unix_path {
+                let _ = std::fs::remove_file(sock_path);
+            }
         }
         registry().lock().remove(&server_id);
     }

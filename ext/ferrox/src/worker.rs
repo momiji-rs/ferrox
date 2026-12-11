@@ -111,7 +111,7 @@ impl NativeWorker {
     pub fn fiber_resumed(&self) {}
 
     fn do_take_one_us(&self, ruby: &Ruby, timeout_us: i64, out_slot: RArray) -> Result<i32, Error> {
-        if self.threaded {
+        if self.threaded && self.server.num_workers > 1 {
             let elapsed = self.inner.borrow().gvl_since.elapsed();
             if elapsed >= Duration::from_millis(1) {
                 thread_schedule();

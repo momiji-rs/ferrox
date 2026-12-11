@@ -41,21 +41,36 @@ pub struct IoShardHandle {
     pub hijack_inbox: Mutex<VecDeque<HijackRequest>>,
     pub sleeping: AtomicBool,
     pub pending: AtomicUsize,
-    pub waker: Arc<Waker>,
+    pub waker: Mutex<Option<Waker>>,
     pub active_conns: AtomicUsize,
 }
 
 impl IoShardHandle {
-    pub fn new(waker: Arc<Waker>) -> Self {
+    pub fn new(waker: Waker) -> Self {
         Self {
             new_conns: Mutex::new(VecDeque::with_capacity(64)),
             resp_inbox: Mutex::new(VecDeque::with_capacity(128)),
             hijack_inbox: Mutex::new(VecDeque::with_capacity(16)),
             sleeping: AtomicBool::new(false),
             pending: AtomicUsize::new(0),
-            waker,
+            waker: Mutex::new(Some(waker)),
             active_conns: AtomicUsize::new(0),
         }
+    }
+
+    #[inline]
+    pub fn wake(&self) {
+        if let Some(ref waker) = *self.waker.lock() {
+            let _ = waker.wake();
+        }
+    }
+
+    /// Release all OS file descriptors held by this shard handle once its thread has joined.
+    pub fn close_fds(&self) {
+        let _ = self.waker.lock().take();
+        self.new_conns.lock().clear();
+        self.hijack_inbox.lock().clear();
+        self.resp_inbox.lock().clear();
     }
 
     #[inline]
@@ -65,7 +80,7 @@ impl IoShardHandle {
         }
         self.pending.fetch_add(1, Ordering::SeqCst);
         if self.sleeping.swap(false, Ordering::SeqCst) {
-            let _ = self.waker.wake();
+            self.wake();
         }
     }
 
@@ -77,7 +92,7 @@ impl IoShardHandle {
         }
         self.pending.fetch_add(1, Ordering::SeqCst);
         if self.sleeping.swap(false, Ordering::SeqCst) {
-            let _ = self.waker.wake();
+            self.wake();
         }
     }
 
@@ -88,7 +103,7 @@ impl IoShardHandle {
         }
         self.pending.fetch_add(1, Ordering::SeqCst);
         if self.sleeping.swap(false, Ordering::SeqCst) {
-            let _ = self.waker.wake();
+            self.wake();
         }
     }
 }

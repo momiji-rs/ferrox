@@ -16,22 +16,24 @@ Ractor-native Rack 3 HTTP/1.1 & HTTP/2 (`h2`/`h2c` ALPN) server for Ruby 4.0+ ba
 
 ## Highlights
 
-- **High throughput, minimal memory**: **123,839 req/s** `/plaintext`, **135,128 req/s** 500-origin CORS preflight, and **15.4 MB RSS** in a single process (~5x less memory than Kino, ~31x less than Puma cluster 8x3).
-- **Near-VM-floor cold startup**: `require "ferrox"` takes **2.26 ms**; `ferrox` CLI boots 8 Ractors and serves its first HTTP `200` in **43.3 ms** (**13.1–14.1 ms** with `--disable-gems`), with sub-millisecond `Server#start` (**0.41–0.60 ms** via Rust `Condvar`).
+- **Single-process Ractor efficiency & Hybrid multi-process scaling**: Runs **123,839 req/s** `/plaintext` at **15.4 MB RSS** in single-process `:ractor` mode (~5x less memory than Kino, ~31x less than Puma), OR scale horizontally with `processes:` (`-n`) hybrid cluster mode (**53,345 req/s** Rails `/health`, **40,130 req/s** cached API, **63,523 req/s** pure-Ruby SSR, **17,504 msg/s** WebSockets — sweeping both Puma 8.2 cluster & Kino 0.8).
+- **Near-VM-floor cold startup**: `require "ferrox"` takes **~2.3–3.0 ms**; `ferrox` CLI boots 8 Ractors and serves its first HTTP `200` in **43.3 ms** (**13.1–14.1 ms** with `--disable-gems`), with sub-millisecond `Server#start` (**0.41–0.60 ms** via Rust `Condvar`).
 - **HTTP/1.1 + HTTP/2 (`h2` ALPN & `h2c`) + Native TLS (`rustls`)**: Built-in RFC 9113 HTTP/2 multiplexing, HPACK, flow control, TLS termination, Unix domain sockets, Rack 3 streaming/SSE, zero-copy `sendfile(2)`, and full/partial `rack.hijack` & WebSockets.
-- **Drop-in Rack 3 & Rails 8 ready**: Passes strict `Rack::Lint` across all 4 `:ractor`/`:threaded` x Fiber Scheduler modes (`EmptyInput` + `StringInput` verified), ships `ferrox` CLI, Ruby config DSL, `Rackup::Handler::Ferrox` (`bin/rails server -u ferrox`), and `Ferrox::CacheStore`.
-- **Zero-toolchain precompiled gems & high coverage**: Precompiled native gems for 6 Linux (glibc + Alpine `musl`) and macOS architectures, backed by **90.07% Rust coverage** (67 tests + `proptest`) and **93.7% Ruby coverage** (109 runs, 2,063 assertions).
+- **Drop-in Rack 3 & Rails 8 ready**: Passes strict `Rack::Lint` across single-process and multi-process `:ractor`/`:threaded` x Fiber Scheduler modes (`EmptyInput` + `StringInput` verified), ships `ferrox` CLI, Ruby config DSL, `Rackup::Handler::Ferrox` (`bin/rails server -u ferrox`), and `Ferrox::CacheStore`.
+- **Zero-toolchain precompiled gems & high coverage**: Precompiled native gems for 6 Linux (glibc + Alpine `musl`) and macOS architectures, backed by **90.07% Rust coverage** (67 tests + `proptest`) and **115 Ruby tests** (2,179 assertions).
 
 ---
 
 ## Key Features
 
-- **Single-process Ractor parallelism (`:ractor` & `:threaded`)**: True multi-core Ruby parallelism across worker Ractors in one process with a fraction of multi-process cluster RSS memory, plus a `:threaded` mode (with 1 ms GVL fairness yielding) for legacy non-Ractor-safe Rack/Rails apps.
+- **Single-process Ractor parallelism & Hybrid Multi-Process Cluster (`processes:`)**:
+  - `:ractor` mode delivers true multi-core Ruby parallelism in one process with a fraction of multi-process cluster RSS memory, plus `:threaded` mode for non-Ractor-safe Rack/Rails apps.
+  - Optional `processes:` pre-fork supervisor (`-n`/`--processes`, `before_fork` / `after_fork`) shares a pre-bound TCP/Unix/TLS listener fd across `N` processes with self-balancing least-connections `accept()` throttling — unlocking independent Ruby heaps/GCs and native ActiveRecord pools when scaling high-allocation or Edge Rails workloads.
 - **High-throughput Rust I/O & Dispatch Architecture**:
   - Dedicated `mio` (`kqueue` / `epoll`) I/O shards handle non-blocking reads/writes and HTTP/1.1 + HTTP/2 framing.
   - Strict FIFO global request queue + LIFO idle-worker wakeup stack to keep L1/L2 caches warm while preventing tail-latency starvation.
-  - Lock-free shard-local and worker-local buffer recycling, unboxed inline header storage (`<= 16` headers), and fused `respond_and_take_one` FFI crossing.
-- **Built-in Per-Ractor `Fiber::Scheduler`**: Cooperative Fiber concurrency inside each worker Ractor (`io_wait`, `kernel_sleep`, `block` / `unblock`, `fiber`) backed by a reusable Fiber pool and microsecond-precision wakeups.
+  - Lock-free shard-local and worker-local buffer recycling, pooled `Hijack` state, unboxed inline header storage (`<= 16` headers), and fused `respond_and_take_one` FFI crossing.
+- **Fused Per-Ractor `Fiber::Scheduler`**: Cooperative Fiber concurrency inside each worker (`io_wait`, `kernel_sleep`, `block` / `unblock`, `fiber`) backed by O(1) `@min_deadline` timer tracking and a **fused synchronous Fiber fast-path** (`respond_and_take_one` directly inside the running Fiber whenever no async Fibers are pending).
 - **Zero-Ruby Fetch-Spec Pre-Rack CORS Engine**: Handles CORS preflight (`OPTIONS`) directly inside the Rust I/O shard without entering Ruby or allocating Ruby objects. Uses exact `HashSet` + scheme-scoped reversed-label subdomain trie + segment-safe path matchers (zero regex, zero ReDoS), Private Network Access (PNA), and case-insensitive `Vary` header merging.
 - **Native 32-Shard Ractor-Shareable Cache**: `Ferrox::Cache` and `Ferrox::CacheStore` (a drop-in `Rails.cache` backend supporting versioning and TTLs) backed by a 32-shard `parking_lot::RwLock` Rust store.
 - **Streaming Responses, Zero-Copy `sendfile`, Unix Sockets & Native TLS (`rustls`)**:
@@ -221,6 +223,7 @@ bin/rails server -u ferrox
 bind "tcp://127.0.0.1:9292"
 # bind "unix:///tmp/ferrox.sock"
 # tls cert: "config/cert.pem", key: "config/key.pem"
+processes 1          # set > 1 (e.g. 8) with workers 1 + mode :threaded for hybrid multi-process clustering
 workers 8
 mode :auto
 max_connections 1024
@@ -230,6 +233,8 @@ keepalive_timeout 30.0
 request_timeout 30.0
 pidfile "tmp/pids/ferrox.pid"
 log_requests false
+# before_fork { ActiveRecord::Base.connection_handler.clear_all_connections!(:all) }
+# after_fork { |_worker_idx| }
 ```
 
 ```ruby

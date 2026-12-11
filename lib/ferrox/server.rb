@@ -272,6 +272,14 @@ module Ferrox
       io
     end
 
+    def reset!(cid, env)
+      @cid = cid
+      @env = env
+      @hijacked = false
+      @io = nil
+      self
+    end
+
     def hijacked?
       @hijacked
     end
@@ -289,6 +297,7 @@ module Ferrox
     DEFAULTS = {
       host: "127.0.0.1",
       port: 9292,
+      processes: 1,
       workers: 8,
       mode: :ractor,
       fiber_scheduler: true,
@@ -302,15 +311,18 @@ module Ferrox
       log_requests: false,
       unix: nil,
       tls_cert: nil,
-      tls_key: nil
+      tls_key: nil,
+      before_fork: nil,
+      after_fork: nil
     }.freeze
 
-    attr_reader :host, :port, :workers, :mode, :pidfile, :unix, :tls_cert, :tls_key
+    attr_reader :host, :port, :processes, :workers, :mode, :pidfile, :unix, :tls_cert, :tls_key, :child_pids
 
     def initialize(
       app,
       host: UNSET,
       port: UNSET,
+      processes: UNSET,
       workers: UNSET,
       mode: UNSET,
       fiber_scheduler: UNSET,
@@ -325,6 +337,8 @@ module Ferrox
       unix: UNSET,
       tls_cert: UNSET,
       tls_key: UNSET,
+      before_fork: UNSET,
+      after_fork: UNSET,
       config_file: nil
     )
       cfg_opts = if config_file
@@ -372,6 +386,9 @@ module Ferrox
         raise ArgumentError, "both tls_cert and tls_key must be provided together"
       end
 
+      @before_fork = resolve.call(before_fork, :before_fork)
+      @after_fork = resolve.call(after_fork, :after_fork)
+
       @native_options = {
         max_connections: @max_connections,
         header_timeout: @header_timeout,
@@ -387,6 +404,7 @@ module Ferrox
 
       host = resolve.call(host, :host)
       port = resolve.call(port, :port)
+      processes = resolve.call(processes, :processes)
       workers = resolve.call(workers, :workers)
       mode = @mode
       fiber_scheduler = resolve.call(fiber_scheduler, :fiber_scheduler)
@@ -394,11 +412,16 @@ module Ferrox
       @app ||= app
       @host = host.to_s
       @port = Integer(port)
+      @processes = Integer(processes)
+      raise ArgumentError, "processes must be positive (got #{@processes})" if @processes <= 0
+
       @workers = Integer(workers)
       @mode = mode
       @fiber_scheduler = !!fiber_scheduler
       @cors_rules = normalize_cors_rules(cors)
       @server_id = nil
+      @master_listener_fd = nil
+      @child_pids = []
       @ractors = []
       @threads = []
       @stop_mutex = Mutex.new
@@ -412,38 +435,29 @@ module Ferrox
     def start
       ensure_pidfile_available!
       @started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      @server_id, @port = Native.server_start(@host, @port, @workers, @cors_rules, @native_options)
-      Native.init_env_cache(
-        @host,
-        @port.to_s,
-        EmptyInput::INSTANCE,
-        ErrorsStream::INSTANCE,
-        StringInput
-      )
-
-      Ferrox::Scheduler if @fiber_scheduler
-      sid = @server_id
-      allow_hijack = !tls?
-      if @mode == :ractor
-        @workers.times do |wid|
-          @ractors << Ractor.new(sid, wid, @app, @fiber_scheduler, allow_hijack) do |server_id, worker_id, app, use_sched, allow_full|
-            Ferrox::Server.run_worker_loop(server_id, worker_id, app, use_sched, false, allow_full)
-          end
-        end
+      if @processes > 1
+        start_multiprocess
       else
-        @workers.times do |wid|
-          @threads << Thread.new(sid, wid, @app, @fiber_scheduler, allow_hijack) do |server_id, worker_id, app, use_sched, allow_full|
-            Ferrox::Server.run_worker_loop(server_id, worker_id, app, use_sched, true, allow_full)
-          end
-        end
+        start_single_process(listener_fd: nil, shared_listener: false)
+        write_pidfile!
+        self
       end
-      Native.wait_workers_ready(sid)
-
-      write_pidfile!
-      self
     end
 
     def stats
+      uptime = @started_at ? (Process.clock_gettime(Process::CLOCK_MONOTONIC) - @started_at).round(3) : 0.0
+      if @processes > 1 && @child_pids && !@child_pids.empty?
+        return {
+          processes: @processes,
+          workers: @workers,
+          total_workers: @processes * @workers,
+          pids: @child_pids.dup,
+          port: @port,
+          mode: @mode,
+          uptime: uptime
+        }
+      end
+
       base = if @server_id
         Native.server_stats(@server_id)
       else
@@ -458,12 +472,16 @@ module Ferrox
           ready_workers: 0
         }
       end
-      uptime = @started_at ? (Process.clock_gettime(Process::CLOCK_MONOTONIC) - @started_at).round(3) : 0.0
       base.merge(port: @port, mode: @mode, uptime: uptime)
     end
 
     def format_stats_line
       s = stats
+      if s.key?(:processes)
+        return "[ferrox] master pid=#{Process.pid} mode=#{s[:mode]} processes=#{s[:processes]} " \
+               "workers_per_process=#{s[:workers]} total_workers=#{s[:total_workers]} uptime=#{s[:uptime]}s"
+      end
+
       "[ferrox] pid=#{Process.pid} mode=#{s[:mode]} workers=#{s[:ready_workers]}/#{s[:workers]} " \
         "conns=#{s[:active_connections]} in_flight=#{s[:in_flight_requests]} queue=#{s[:queue_depth]} " \
         "total=#{s[:requests_total]} rejected=#{s[:requests_rejected]} timed_out=#{s[:requests_timed_out]} " \
@@ -471,6 +489,21 @@ module Ferrox
     end
 
     def stop
+      if @processes > 1 && @child_pids
+        pids = nil
+        listener_fd = nil
+        @stop_mutex.synchronize do
+          pids = @child_pids.dup
+          @child_pids.clear
+          listener_fd = @master_listener_fd
+          @master_listener_fd = nil
+          remove_pidfile!
+        end
+
+        stop_multiprocess_children(pids, listener_fd) if !pids.empty? || !listener_fd.nil?
+        return
+      end
+
       sid = nil
       @stop_mutex.synchronize do
         return unless @server_id
@@ -492,12 +525,21 @@ module Ferrox
       start
       wait
     ensure
-      stop if @server_id
+      stop if @server_id || (@child_pids && !@child_pids.empty?) || @master_listener_fd
       @stop_thread&.join
       remove_pidfile!
     end
 
     def wait
+      if @processes > 1 && @child_pids && !@child_pids.empty?
+        @child_pids.each do |pid|
+          Process.waitpid(pid)
+        rescue Errno::ECHILD, Errno::EINTR
+          nil
+        end
+        return
+      end
+
       @ractors.each(&:join)
       @threads.each(&:join)
     end
@@ -625,6 +667,7 @@ module Ferrox
       out_slot = [nil, nil]
 
       unless use_scheduler
+        pooled_hijack = allow_full_hijack ? Hijack.new(worker, 0, nil) : nil
         res = worker.take_one_us(50_000, out_slot)
         loop do
           break if res == -1
@@ -635,12 +678,14 @@ module Ferrox
             out_slot[1] = nil
             hijack = nil
             if allow_full_hijack && env["SERVER_PROTOCOL"] != "HTTP/2"
-              hijack = Hijack.new(worker, cid, env)
-              env[RACK_HIJACK] = hijack
+              pooled_hijack.reset!(cid, env)
+              env[RACK_HIJACK] = pooled_hijack
+              hijack = pooled_hijack
             end
             begin
               status, headers, body = app.call(env)
               if hijack&.hijacked?
+                pooled_hijack = Hijack.new(worker, 0, nil)
                 res = worker.take_one_us(50_000, out_slot)
               elsif headers && (partial_cb = headers[RACK_HIJACK]) && partial_cb.respond_to?(:call)
                 partial_hijack_response(worker, cid, status, headers, partial_cb, body)
@@ -668,6 +713,7 @@ module Ferrox
               end
             rescue StandardError
               if hijack&.hijacked?
+                pooled_hijack = Hijack.new(worker, 0, nil)
                 res = worker.take_one_us(50_000, out_slot)
               else
                 res = worker.respond_and_take_one(cid, 500, ERROR_HEADERS, ERROR_BODY, 50_000, out_slot)
@@ -686,6 +732,7 @@ module Ferrox
       idle_fibers = []
       cur_id = nil
       cur_env = nil
+      shutdown_seen = false
 
       loop do
         if scheduler.has_pending?
@@ -698,19 +745,99 @@ module Ferrox
           timeout_us = 50_000
         end
 
-        res = worker.take_one_us(timeout_us, out_slot)
+        if shutdown_seen
+          if scheduler.has_pending?
+            pause_us = timeout_us < 10_000 ? timeout_us : 10_000
+            if pause_us.positive?
+              Fiber.set_scheduler(nil)
+              begin
+                sleep(pause_us / 1_000_000.0)
+              ensure
+                Fiber.set_scheduler(scheduler)
+              end
+            end
+          end
+          res = 0
+        else
+          res = worker.take_one_us(timeout_us, out_slot)
+          shutdown_seen = true if res == -1
+        end
 
         if res == 1
           cur_id = out_slot[0]
           cur_env = out_slot[1]
           out_slot[1] = nil
           fiber = idle_fibers.pop || Fiber.new(blocking: false) do
+            fiber_hijack = allow_full_hijack ? Hijack.new(worker, 0, nil) : nil
             loop do
               cid = cur_id
               env = cur_env
               cur_id = nil
               cur_env = nil
-              dispatch_request(worker, cid, env, app, allow_full_hijack)
+
+              loop do
+                req_hijack = nil
+                if allow_full_hijack && env["SERVER_PROTOCOL"] != "HTTP/2"
+                  fiber_hijack.reset!(cid, env)
+                  env[RACK_HIJACK] = fiber_hijack
+                  req_hijack = fiber_hijack
+                end
+
+                sync_payload = nil
+                begin
+                  status, headers, body = app.call(env)
+                  if req_hijack&.hijacked?
+                    fiber_hijack = Hijack.new(worker, 0, nil)
+                    break
+                  elsif headers && (partial_cb = headers[RACK_HIJACK]) && partial_cb.respond_to?(:call)
+                    partial_hijack_response(worker, cid, status, headers, partial_cb, body)
+                    break
+                  elsif env["REQUEST_METHOD"] == "HEAD" || status == 204 || status == 304
+                    body.close if body.respond_to?(:close)
+                    sync_payload = EMPTY_STRING
+                  elsif body.instance_of?(Array)
+                    sync_payload = body
+                  elsif body.respond_to?(:to_ary)
+                    sync_payload = body.to_ary
+                    body.close if body.respond_to?(:close)
+                  elsif body.respond_to?(:to_path)
+                    path = body.to_path
+                    if path.is_a?(String) && worker.respond_file(cid, status, headers, path)
+                      body.close if body.respond_to?(:close)
+                    else
+                      stream_response(worker, cid, status, headers, body)
+                    end
+                    break
+                  else
+                    stream_response(worker, cid, status, headers, body)
+                    break
+                  end
+                rescue StandardError
+                  if req_hijack&.hijacked?
+                    fiber_hijack = Hijack.new(worker, 0, nil)
+                    break
+                  end
+                  status = 500
+                  headers = ERROR_HEADERS
+                  sync_payload = ERROR_BODY
+                end
+
+                if scheduler.has_pending?
+                  worker.respond(cid, status, headers, sync_payload)
+                  break
+                end
+
+                next_res = worker.respond_and_take_one(cid, status, headers, sync_payload, 50_000, out_slot)
+                if next_res == 1
+                  cid = out_slot[0]
+                  env = out_slot[1]
+                  out_slot[1] = nil
+                else
+                  shutdown_seen = true if next_res == -1
+                  break
+                end
+              end
+
               idle_fibers << Fiber.current
               Fiber.yield
             end
@@ -719,7 +846,7 @@ module Ferrox
         end
 
         scheduler.resume_due_work! if scheduler.has_pending?
-        break if res == -1 && !scheduler.has_pending?
+        break if shutdown_seen && !scheduler.has_pending?
       end
     ensure
       Fiber.set_scheduler(nil) if use_scheduler
@@ -727,7 +854,140 @@ module Ferrox
 
     private
 
-    def trap_signals
+    def start_single_process(listener_fd:, shared_listener:)
+      opts = @native_options.dup
+      if listener_fd
+        opts[:listener_fd] = listener_fd
+        opts[:shared_listener] = shared_listener
+      end
+
+      @server_id, @port = Native.server_start(@host, @port, @workers, @cors_rules, opts)
+      Native.init_env_cache(
+        @host,
+        @port.to_s,
+        EmptyInput::INSTANCE,
+        ErrorsStream::INSTANCE,
+        StringInput
+      )
+
+      Ferrox::Scheduler if @fiber_scheduler
+      sid = @server_id
+      allow_hijack = !tls?
+      if @mode == :ractor
+        @workers.times do |wid|
+          @ractors << Ractor.new(sid, wid, @app, @fiber_scheduler, allow_hijack) do |server_id, worker_id, app, use_sched, allow_full|
+            Ferrox::Server.run_worker_loop(server_id, worker_id, app, use_sched, false, allow_full)
+          end
+        end
+      else
+        @workers.times do |wid|
+          @threads << Thread.new(sid, wid, @app, @fiber_scheduler, allow_hijack) do |server_id, worker_id, app, use_sched, allow_full|
+            Ferrox::Server.run_worker_loop(server_id, worker_id, app, use_sched, true, allow_full)
+          end
+        end
+      end
+      Native.wait_workers_ready(sid)
+    end
+
+    def start_multiprocess
+      @master_listener_fd, @port = Native.bind_listener(@host, @port, @unix)
+      @before_fork&.call
+
+      ready_r, ready_w = IO.pipe
+      @child_pids = []
+      fd_for_child = @master_listener_fd
+
+      @processes.times do |idx|
+        pid = Process.fork do
+          ready_r.close
+          @child_pids = nil
+          @master_listener_fd = nil
+          @pidfile = nil
+          @pidfile_owned = false
+          trap_child_signals
+          if @after_fork
+            @after_fork.arity.zero? ? @after_fork.call : @after_fork.call(idx)
+          end
+          start_single_process(listener_fd: fd_for_child, shared_listener: true)
+          Native.close_fd(fd_for_child)
+          ready_w.write("R")
+          ready_w.close
+          wait
+          stop
+          exit!(0)
+        rescue StandardError => e
+          warn("[ferrox] worker process #{idx} error: #{e.class}: #{e.message}")
+          begin
+            ready_w.close unless ready_w.closed?
+          rescue IOError
+            nil
+          end
+          exit!(1)
+        end
+        @child_pids << pid
+      end
+
+      ready_w.close
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 30.0
+      ready_count = 0
+      while ready_count < @processes
+        rem = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        raise "Timed out waiting for ferrox worker processes to boot" if rem <= 0
+
+        next unless IO.select([ready_r], nil, nil, rem)
+
+        chunk = ready_r.read(1)
+        raise "ferrox worker process failed during startup" if chunk.nil?
+
+        ready_count += chunk.bytesize
+      end
+      ready_r.close
+
+      write_pidfile!
+      self
+    rescue StandardError
+      ready_r&.close rescue nil
+      ready_w&.close rescue nil
+      stop
+      raise
+    end
+
+    def stop_multiprocess_children(pids, listener_fd)
+      pids.each do |pid|
+        Process.kill("TERM", pid)
+      rescue Errno::ESRCH, Errno::ECHILD
+        nil
+      end
+
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+      alive = pids.dup
+      until alive.empty? || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+        alive.reject! do |pid|
+          !!Process.waitpid(pid, Process::WNOHANG)
+        rescue Errno::ECHILD
+          true
+        end
+        sleep 0.02 unless alive.empty?
+      end
+
+      alive.each do |pid|
+        Process.kill("KILL", pid)
+      rescue Errno::ESRCH, Errno::ECHILD
+        nil
+      end
+      alive.each do |pid|
+        Process.waitpid(pid)
+      rescue Errno::ECHILD, Errno::EINTR
+        nil
+      end
+
+      Native.close_fd(listener_fd) unless listener_fd.nil?
+      if @unix && !@unix.empty? && File.exist?(@unix)
+        File.delete(@unix) rescue nil
+      end
+    end
+
+    def trap_child_signals
       %w[INT TERM].each do |sig|
         Signal.trap(sig) do
           @stop_thread = Thread.new { stop }
@@ -738,6 +998,29 @@ module Ferrox
           Thread.new { $stderr.puts(format_stats_line) }
         end
       end
+    end
+
+    def trap_signals
+      if @processes > 1
+        %w[INT TERM].each do |sig|
+          Signal.trap(sig) do
+            @stop_thread = Thread.new { stop }
+          end
+        end
+        if Signal.list.key?("USR1")
+          Signal.trap("USR1") do
+            @child_pids&.each do |pid|
+              Process.kill("USR1", pid)
+            rescue Errno::ESRCH, Errno::ECHILD
+              nil
+            end
+            Thread.new { $stderr.puts(format_stats_line) }
+          end
+        end
+        return
+      end
+
+      trap_child_signals
     end
 
     def ensure_pidfile_available!
