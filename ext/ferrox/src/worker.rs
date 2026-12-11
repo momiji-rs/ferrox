@@ -1680,6 +1680,9 @@ fn build_rack_env(ruby: &Ruby, req: &ParsedRequest, is_tls: bool) -> Result<RHas
             }
             HeaderKeyKind::Other(name_span) => {
                 let name_bytes = name_span.slice(raw);
+                if name_bytes.contains(&b'_') {
+                    continue;
+                }
                 if req.h2_stream_id == 0
                     && !is_tls
                     && name_bytes.eq_ignore_ascii_case(b"upgrade")

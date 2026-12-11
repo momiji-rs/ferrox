@@ -177,4 +177,84 @@ class RemoteAddrAndHeadersSecurityTest < Minitest::Test
       end
     end
   end
+
+  def test_underscore_headers_are_dropped_across_h1_h2_ractor_and_threaded
+    %i[ractor threaded].each do |mode|
+      server = Ferrox::Server.new(self.class.inspect_env_app, host: "127.0.0.1", port: 0, workers: 2, mode: mode).start
+      port = server.port
+
+      begin
+        # 1. Exact Issue #4 repro: dashed X-Forwarded-For + underscore X_Forwarded_For (H1)
+        j1 = raw_http1_get(
+          "127.0.0.1",
+          port,
+          [["X-Forwarded-For", "203.0.113.9"], ["X_Forwarded_For", "6.6.6.6"]]
+        )
+        assert_equal "203.0.113.9", j1["xff"]
+        assert_equal "203.0.113.9", rack_client_ip(j1)
+
+        # 2. Reversed order (underscore sent before dashed) (H1)
+        j2 = raw_http1_get(
+          "127.0.0.1",
+          port,
+          [["X_Forwarded_For", "6.6.6.6"], ["X-Forwarded-For", "203.0.113.9"]]
+        )
+        assert_equal "203.0.113.9", j2["xff"]
+        assert_equal "203.0.113.9", rack_client_ip(j2)
+
+        # 3. Standalone underscore headers with no dashed counterpart are also dropped (H1)
+        j3 = raw_http1_get(
+          "127.0.0.1",
+          port,
+          [["X_Forwarded_For", "6.6.6.6"], ["X_Auth_User", "admin"]]
+        )
+        assert_equal false, j3["has_xff"]
+        assert_nil j3["xff"]
+        assert_equal false, j3["has_x_auth_user"]
+        assert_nil j3["x_auth_user"]
+
+        # 4. Custom headers & X-Forwarded-Proto collision immunity (H1)
+        j4 = raw_http1_get(
+          "127.0.0.1",
+          port,
+          [
+            ["X-Custom-Header", "legit"],
+            ["X_Custom_Header", "evil"],
+            ["X_Forwarded_Proto", "https"],
+            ["X-Forwarded-Proto", "http"]
+          ]
+        )
+        assert_equal "legit", j4["x_custom"]
+        assert_equal "http", j4["xfp"]
+
+        # 5. Same guarantees over HTTP/2 (h2c) with RFC 9113 lowercase wire names
+        h2_a = h2c_get(
+          "127.0.0.1",
+          port,
+          headers: [["x-forwarded-for", "203.0.113.9"], ["x_forwarded_for", "6.6.6.6"]]
+        )
+        assert_equal "203.0.113.9", h2_a["xff"]
+        assert_equal "203.0.113.9", rack_client_ip(h2_a)
+
+        h2_b = h2c_get(
+          "127.0.0.1",
+          port,
+          headers: [
+            ["x_forwarded_for", "6.6.6.6"],
+            ["x_auth_user", "admin"],
+            ["x-custom-header", "legit"],
+            ["x_custom_header", "evil"],
+            ["x_forwarded_proto", "https"],
+            ["x-forwarded-proto", "http"]
+          ]
+        )
+        assert_equal false, h2_b["has_xff"]
+        assert_equal false, h2_b["has_x_auth_user"]
+        assert_equal "legit", h2_b["x_custom"]
+        assert_equal "http", h2_b["xfp"]
+      ensure
+        server.stop
+      end
+    end
+  end
 end
