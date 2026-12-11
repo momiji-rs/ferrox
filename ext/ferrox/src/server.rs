@@ -1370,6 +1370,10 @@ pub fn server_start(
                                 }
                                 let max_conns = acceptor_state.limits.max_connections;
                                 if max_conns > 0 && total_active >= max_conns {
+                                    acceptor_state
+                                        .stats
+                                        .requests_rejected
+                                        .fetch_add(1, Ordering::Relaxed);
                                     let mut s = raw_stream;
                                     if acceptor_state.tls_config.is_none() {
                                         s.set_nodelay(true);
@@ -1378,10 +1382,6 @@ pub fn server_start(
                                             b"HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
                                         );
                                     }
-                                    acceptor_state
-                                        .stats
-                                        .requests_rejected
-                                        .fetch_add(1, Ordering::Relaxed);
                                     drop(s);
                                     next = next.wrapping_add(1);
                                     continue;

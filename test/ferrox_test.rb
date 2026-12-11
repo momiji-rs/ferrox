@@ -297,7 +297,7 @@ class FerroxTest < Minitest::Test
           Net::HTTP.start("127.0.0.1", direct_server.port) do |http|
             10.times { http.get("/slow") }
           end
-        rescue IOError, Errno::ECONNRESET, EOFError, Errno::EPIPE, Errno::ECONNREFUSED
+        rescue IOError, Errno::ECONNRESET, EOFError, Errno::EPIPE, Errno::ECONNREFUSED, Errno::EINVAL, Errno::ECONNABORTED
           nil
         end
       end
