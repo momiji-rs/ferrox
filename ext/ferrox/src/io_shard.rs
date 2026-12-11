@@ -1,0 +1,672 @@
+use crate::server::ServerState;
+use ferrox_core::date::current_http_date;
+use ferrox_core::dispatch::{pack_req_id, ParsedRequest, ReadyResponse};
+use ferrox_core::http::{
+    parse_http_frame, write_error_response, FrameParseResult, ParseError, MAX_REQUEST_BYTES,
+};
+use mio::{Events, Interest, Poll, Token, Waker};
+use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const WAKER_TOKEN: Token = Token(usize::MAX);
+const MAX_READ_CHUNK: usize = 16 * 1024;
+const MAX_LOCAL_BUFS: usize = 64;
+const MAX_RETAINED_CAP: usize = 64 * 1024;
+
+pub struct IoShardHandle {
+    pub new_conns: Mutex<VecDeque<mio::net::TcpStream>>,
+    pub resp_inbox: Mutex<VecDeque<ReadyResponse>>,
+    pub sleeping: AtomicBool,
+    pub pending: AtomicUsize,
+    pub waker: Arc<Waker>,
+    pub active_conns: AtomicUsize,
+}
+
+impl IoShardHandle {
+    pub fn new(waker: Arc<Waker>) -> Self {
+        Self {
+            new_conns: Mutex::new(VecDeque::with_capacity(64)),
+            resp_inbox: Mutex::new(VecDeque::with_capacity(128)),
+            sleeping: AtomicBool::new(false),
+            pending: AtomicUsize::new(0),
+            waker,
+            active_conns: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn push_new_conn(&self, stream: mio::net::TcpStream) {
+        {
+            self.new_conns.lock().push_back(stream);
+        }
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        if self.sleeping.swap(false, Ordering::SeqCst) {
+            let _ = self.waker.wake();
+        }
+    }
+
+    #[inline]
+    pub fn push_response(&self, resp: ReadyResponse) {
+        {
+            self.resp_inbox.lock().push_back(resp);
+        }
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        if self.sleeping.swap(false, Ordering::SeqCst) {
+            let _ = self.waker.wake();
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnState {
+    Reading,
+    InFlight,
+    Writing,
+}
+
+struct Conn {
+    stream: mio::net::TcpStream,
+    gen: u16,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    write_buf: Option<Vec<u8>>,
+    write_pos: usize,
+    state: ConnState,
+    keep_alive: bool,
+}
+
+impl Conn {
+    fn new(stream: mio::net::TcpStream, gen: u16, read_buf: Vec<u8>) -> Self {
+        Self {
+            stream,
+            gen,
+            read_buf,
+            read_pos: 0,
+            write_buf: None,
+            write_pos: 0,
+            state: ConnState::Reading,
+            keep_alive: true,
+        }
+    }
+}
+
+struct ShardRunner {
+    shard_id: usize,
+    poll: Poll,
+    events: Events,
+    handle: Arc<IoShardHandle>,
+    server: Arc<ServerState>,
+    conns: Vec<Option<Conn>>,
+    gens: Vec<u16>,
+    free_ids: Vec<usize>,
+    ready_queue: VecDeque<usize>,
+    active_conns: usize,
+    scratch_read_buf: Box<[u8; MAX_READ_CHUNK]>,
+    to_read: Vec<usize>,
+    to_write: Vec<usize>,
+    to_close: Vec<usize>,
+    local_bufs: Vec<Vec<u8>>,
+    scratch_resps: Vec<ReadyResponse>,
+    scratch_new_conns: Vec<mio::net::TcpStream>,
+    shutdown_deadline: Option<Instant>,
+}
+
+pub fn run_io_shard(
+    shard_id: usize,
+    poll: Poll,
+    handle: Arc<IoShardHandle>,
+    server: Arc<ServerState>,
+) {
+    let mut runner = ShardRunner {
+        shard_id,
+        poll,
+        events: Events::with_capacity(512),
+        handle,
+        server,
+        conns: Vec::with_capacity(512),
+        gens: Vec::with_capacity(512),
+        free_ids: Vec::with_capacity(64),
+        ready_queue: VecDeque::with_capacity(128),
+        active_conns: 0,
+        scratch_read_buf: Box::new([0u8; MAX_READ_CHUNK]),
+        to_read: Vec::with_capacity(128),
+        to_write: Vec::with_capacity(128),
+        to_close: Vec::with_capacity(32),
+        local_bufs: Vec::with_capacity(MAX_LOCAL_BUFS),
+        scratch_resps: Vec::with_capacity(128),
+        scratch_new_conns: Vec::with_capacity(64),
+        shutdown_deadline: None,
+    };
+    runner.run_loop();
+}
+
+impl ShardRunner {
+    #[inline]
+    fn take_buf(&mut self) -> Vec<u8> {
+        self.local_bufs
+            .pop()
+            .unwrap_or_else(|| self.server.buffer_pool.take())
+    }
+
+    #[inline]
+    fn put_buf(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > MAX_RETAINED_CAP {
+            return;
+        }
+        buf.clear();
+        if self.local_bufs.len() < MAX_LOCAL_BUFS {
+            self.local_bufs.push(buf);
+        } else {
+            self.server.buffer_pool.put(buf);
+        }
+    }
+
+    fn run_loop(&mut self) {
+        loop {
+            self.drain_responses();
+
+            let shutdown = self.server.shutdown.load(Ordering::Acquire);
+            if shutdown {
+                if self.shutdown_deadline.is_none() {
+                    self.shutdown_deadline = Some(Instant::now() + Duration::from_secs(2));
+                }
+                self.discard_inbox_and_idle();
+                if self.active_conns == 0 {
+                    break;
+                }
+                if self
+                    .shutdown_deadline
+                    .is_some_and(|dl| Instant::now() >= dl)
+                {
+                    self.close_all_conns();
+                    break;
+                }
+            } else {
+                self.accept_new_conns();
+                self.drain_ready();
+            }
+
+            let mut timeout = if !self.ready_queue.is_empty() {
+                Some(Duration::ZERO)
+            } else if shutdown {
+                Some(Duration::from_millis(10))
+            } else {
+                Some(Duration::from_millis(50))
+            };
+
+            if timeout != Some(Duration::ZERO) {
+                self.handle.sleeping.store(true, Ordering::SeqCst);
+                if self.handle.pending.load(Ordering::SeqCst) > 0
+                    || self.server.shutdown.load(Ordering::SeqCst)
+                {
+                    self.handle.sleeping.store(false, Ordering::Release);
+                    timeout = Some(Duration::ZERO);
+                }
+            }
+
+            if let Err(e) = self.poll.poll(&mut self.events, timeout) {
+                if e.kind() != ErrorKind::Interrupted {
+                    break;
+                }
+            }
+            self.handle.sleeping.store(false, Ordering::Release);
+
+            self.drain_responses();
+            self.process_events();
+        }
+    }
+
+    fn discard_inbox_and_idle(&mut self) {
+        let cleared = {
+            let mut inbox = self.handle.new_conns.lock();
+            let n = inbox.len();
+            inbox.clear();
+            n
+        };
+        if cleared > 0 {
+            self.handle.pending.fetch_sub(cleared, Ordering::SeqCst);
+        }
+        self.ready_queue.clear();
+        for conn_id in 0..self.conns.len() {
+            let is_reading = matches!(
+                self.conns[conn_id].as_ref().map(|c| c.state),
+                Some(ConnState::Reading)
+            );
+            if is_reading {
+                self.close_conn(conn_id);
+            }
+        }
+    }
+
+    fn close_all_conns(&mut self) {
+        for conn_id in 0..self.conns.len() {
+            if self.conns[conn_id].is_some() {
+                self.close_conn(conn_id);
+            }
+        }
+    }
+
+    fn accept_new_conns(&mut self) {
+        let mut drained = std::mem::take(&mut self.scratch_new_conns);
+        drained.clear();
+        {
+            let mut inbox = self.handle.new_conns.lock();
+            if !inbox.is_empty() {
+                drained.extend(inbox.drain(..));
+            }
+        }
+        let drained_count = drained.len();
+        if drained_count > 0 {
+            self.handle
+                .pending
+                .fetch_sub(drained_count, Ordering::SeqCst);
+            for stream in drained.drain(..) {
+                let (conn_id, gen) = if let Some(id) = self.free_ids.pop() {
+                    let g = self.gens[id].wrapping_add(1);
+                    self.gens[id] = g;
+                    (id, g)
+                } else {
+                    let id = self.conns.len();
+                    self.conns.push(None);
+                    self.gens.push(1);
+                    (id, 1)
+                };
+                let read_buf = self.take_buf();
+                let mut conn = Conn::new(stream, gen, read_buf);
+                if self
+                    .poll
+                    .registry()
+                    .register(&mut conn.stream, Token(conn_id), Interest::READABLE)
+                    .is_ok()
+                {
+                    self.conns[conn_id] = Some(conn);
+                    self.active_conns += 1;
+                    self.handle.active_conns.fetch_add(1, Ordering::Relaxed);
+                    self.ready_queue.push_back(conn_id);
+                } else {
+                    self.put_buf(conn.read_buf);
+                    self.free_ids.push(conn_id);
+                }
+            }
+        }
+        self.scratch_new_conns = drained;
+    }
+
+    fn drain_responses(&mut self) {
+        let mut resps = std::mem::take(&mut self.scratch_resps);
+        resps.clear();
+        {
+            let mut inbox = self.handle.resp_inbox.lock();
+            if !inbox.is_empty() {
+                resps.extend(inbox.drain(..));
+            }
+        }
+        let count = resps.len();
+        if count > 0 {
+            self.handle.pending.fetch_sub(count, Ordering::SeqCst);
+            for resp in resps.drain(..) {
+                let valid = match self.conns.get(resp.conn_id).and_then(|c| c.as_ref()) {
+                    Some(conn) => conn.gen == resp.gen && conn.state == ConnState::InFlight,
+                    None => false,
+                };
+                if !valid {
+                    self.put_buf(resp.buf);
+                    continue;
+                }
+
+                let old = {
+                    let conn = self.conns[resp.conn_id].as_mut().unwrap();
+                    let old = conn.write_buf.replace(resp.buf);
+                    conn.write_pos = 0;
+                    conn.keep_alive = resp.keep_alive;
+                    old
+                };
+                if let Some(old_buf) = old {
+                    self.put_buf(old_buf);
+                }
+                self.finish_write_or_arm(resp.conn_id);
+            }
+        }
+        self.scratch_resps = resps;
+    }
+
+    fn process_events(&mut self) {
+        self.to_read.clear();
+        self.to_write.clear();
+        self.to_close.clear();
+
+        for event in self.events.iter() {
+            let token = event.token();
+            if token == WAKER_TOKEN {
+                continue;
+            }
+            let conn_id = token.0;
+            let Some(conn) = self.conns.get(conn_id).and_then(|c| c.as_ref()) else {
+                continue;
+            };
+            if event.is_error() {
+                self.to_close.push(conn_id);
+                continue;
+            }
+            if event.is_writable() && conn.state == ConnState::Writing {
+                self.to_write.push(conn_id);
+            }
+            if (event.is_readable() || event.is_read_closed()) && conn.state == ConnState::Reading {
+                self.to_read.push(conn_id);
+            }
+        }
+
+        for i in 0..self.to_close.len() {
+            self.close_conn(self.to_close[i]);
+        }
+        for i in 0..self.to_write.len() {
+            self.flush_writing_conn(self.to_write[i]);
+        }
+        for i in 0..self.to_read.len() {
+            self.handle_readable(self.to_read[i]);
+        }
+    }
+
+    fn drain_ready(&mut self) {
+        while let Some(conn_id) = self.ready_queue.pop_front() {
+            self.handle_readable(conn_id);
+        }
+    }
+
+    fn close_conn(&mut self, conn_id: usize) {
+        if let Some(slot) = self.conns.get_mut(conn_id) {
+            if let Some(mut conn) = slot.take() {
+                let _ = self.poll.registry().deregister(&mut conn.stream);
+                self.put_buf(conn.read_buf);
+                if let Some(wb) = conn.write_buf {
+                    self.put_buf(wb);
+                }
+                self.free_ids.push(conn_id);
+                self.active_conns = self.active_conns.saturating_sub(1);
+                self.handle.active_conns.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn flush_writing_conn(&mut self, conn_id: usize) {
+        let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) else {
+            return;
+        };
+        if conn.state != ConnState::Writing {
+            return;
+        }
+        match flush_conn_write(conn) {
+            Ok(true) => {
+                if !conn.keep_alive || self.server.shutdown.load(Ordering::Relaxed) {
+                    self.close_conn(conn_id);
+                    return;
+                }
+                let recycled = conn.write_buf.take();
+                conn.write_pos = 0;
+                conn.state = ConnState::Reading;
+                let _ = self.poll.registry().reregister(
+                    &mut conn.stream,
+                    Token(conn_id),
+                    Interest::READABLE,
+                );
+                if conn.read_pos < conn.read_buf.len() {
+                    self.ready_queue.push_back(conn_id);
+                }
+                if let Some(wb) = recycled {
+                    self.put_buf(wb);
+                }
+            }
+            Ok(false) => {}
+            Err(()) => self.close_conn(conn_id),
+        }
+    }
+
+    fn finish_write_or_arm(&mut self, conn_id: usize) {
+        let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) else {
+            return;
+        };
+        match flush_conn_write(conn) {
+            Ok(true) => {
+                if !conn.keep_alive || self.server.shutdown.load(Ordering::Relaxed) {
+                    self.close_conn(conn_id);
+                    return;
+                }
+                let recycled = conn.write_buf.take();
+                conn.write_pos = 0;
+                conn.state = ConnState::Reading;
+                if conn.read_pos < conn.read_buf.len() {
+                    self.ready_queue.push_back(conn_id);
+                }
+                if let Some(wb) = recycled {
+                    self.put_buf(wb);
+                }
+            }
+            Ok(false) => {
+                conn.state = ConnState::Writing;
+                let _ = self.poll.registry().reregister(
+                    &mut conn.stream,
+                    Token(conn_id),
+                    Interest::READABLE | Interest::WRITABLE,
+                );
+            }
+            Err(()) => self.close_conn(conn_id),
+        }
+    }
+
+    fn send_error_and_close(&mut self, conn_id: usize, err: ParseError) {
+        let mut wb = self.take_buf();
+        wb.clear();
+        write_error_response(err, &mut wb);
+        if let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) {
+            conn.write_buf = Some(wb);
+            conn.write_pos = 0;
+            conn.keep_alive = false;
+            let _ = flush_conn_write(conn);
+        } else {
+            self.put_buf(wb);
+        }
+        self.close_conn(conn_id);
+    }
+
+    fn handle_readable(&mut self, conn_id: usize) {
+        let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) else {
+            return;
+        };
+        if conn.state != ConnState::Reading {
+            return;
+        }
+
+        let mut eof = false;
+        loop {
+            match conn.stream.read(self.scratch_read_buf.as_mut()) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    if conn.read_buf.len() - conn.read_pos + n > MAX_REQUEST_BYTES {
+                        self.send_error_and_close(conn_id, ParseError::ContentTooLarge);
+                        return;
+                    }
+                    conn.read_buf.extend_from_slice(&self.scratch_read_buf[..n]);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.close_conn(conn_id);
+                    return;
+                }
+            }
+        }
+
+        loop {
+            let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) else {
+                return;
+            };
+            if conn.read_pos >= conn.read_buf.len() {
+                conn.read_buf.clear();
+                conn.read_pos = 0;
+                if eof {
+                    self.close_conn(conn_id);
+                }
+                return;
+            }
+
+            let slice = &conn.read_buf[conn.read_pos..];
+            let mut frame = match parse_http_frame(slice, MAX_REQUEST_BYTES) {
+                FrameParseResult::Complete(f) => f,
+                FrameParseResult::Partial => {
+                    if conn.read_pos > 0 {
+                        conn.read_buf.drain(..conn.read_pos);
+                        conn.read_pos = 0;
+                    }
+                    if eof {
+                        self.close_conn(conn_id);
+                    }
+                    return;
+                }
+                FrameParseResult::Error(err) => {
+                    self.send_error_and_close(conn_id, err);
+                    return;
+                }
+            };
+
+            // Pre-Ruby Rust CORS Preflight handled directly in I/O Shard!
+            if self.server.cors.has_rules() && frame.is_preflight {
+                if let (Some(orig_span), Some(acrm_span)) =
+                    (frame.preflight_origin, frame.preflight_acrm)
+                {
+                    let mut wb = self
+                        .local_bufs
+                        .pop()
+                        .unwrap_or_else(|| self.server.buffer_pool.take());
+                    wb.clear();
+                    let slice = &self.conns[conn_id].as_ref().unwrap().read_buf
+                        [self.conns[conn_id].as_ref().unwrap().read_pos..];
+                    let path_bytes = frame.path_info.slice(slice);
+                    let origin_bytes = orig_span.slice(slice);
+                    let acrm_bytes = acrm_span.slice(slice);
+                    let acrh_bytes = frame
+                        .preflight_acrh
+                        .filter(|s| s.len > 0)
+                        .map(|s| s.slice(slice));
+
+                    current_http_date(|date_str| {
+                        self.server.cors.write_preflight_response(
+                            path_bytes,
+                            origin_bytes,
+                            acrm_bytes,
+                            acrh_bytes,
+                            frame.req_pna,
+                            frame.keep_alive,
+                            date_str,
+                            &mut wb,
+                        );
+                    });
+
+                    let conn = self.conns[conn_id].as_mut().unwrap();
+                    conn.write_buf = Some(wb);
+                    conn.write_pos = 0;
+                    conn.read_pos += frame.total_req_len;
+                    conn.keep_alive = frame.keep_alive;
+                    match flush_conn_write(conn) {
+                        Ok(true) => {
+                            let recycled = conn.write_buf.take();
+                            conn.write_pos = 0;
+                            if let Some(b) = recycled {
+                                self.put_buf(b);
+                            }
+                            if !frame.keep_alive {
+                                self.close_conn(conn_id);
+                                return;
+                            }
+                            continue;
+                        }
+                        Ok(false) => {
+                            conn.state = ConnState::Writing;
+                            let _ = self.poll.registry().reregister(
+                                &mut conn.stream,
+                                Token(conn_id),
+                                Interest::READABLE | Interest::WRITABLE,
+                            );
+                            return;
+                        }
+                        Err(()) => {
+                            self.close_conn(conn_id);
+                            return;
+                        }
+                    }
+                }
+            }
+
+            let slice = &conn.read_buf[conn.read_pos..];
+            let pending_cors = frame.origin_span.and_then(|orig| {
+                self.server
+                    .cors
+                    .evaluate_actual(frame.path_info.slice(slice), orig.slice(slice))
+            });
+
+            // Zero-copy swap when this request occupies the entire read_buf at offset 0!
+            let next_buf = self
+                .local_bufs
+                .pop()
+                .unwrap_or_else(|| self.server.buffer_pool.take());
+            let raw_buf = if conn.read_pos == 0 && frame.total_req_len == conn.read_buf.len() {
+                std::mem::replace(&mut conn.read_buf, next_buf)
+            } else {
+                let mut b = next_buf;
+                b.extend_from_slice(
+                    &conn.read_buf[conn.read_pos..conn.read_pos + frame.total_req_len],
+                );
+                conn.read_pos += frame.total_req_len;
+                if conn.read_pos >= conn.read_buf.len() {
+                    conn.read_buf.clear();
+                    conn.read_pos = 0;
+                }
+                b
+            };
+
+            conn.keep_alive = frame.keep_alive;
+            conn.state = ConnState::InFlight;
+
+            let parsed_req = ParsedRequest {
+                req_id: pack_req_id(self.shard_id, conn.gen, conn_id),
+                raw_buf,
+                method: frame.method,
+                path_info: frame.path_info,
+                query_string: frame.query_string,
+                headers: frame.headers,
+                body: frame.body,
+                decoded_body: frame.decoded_body.take(),
+                http11: frame.http11,
+                keep_alive: frame.keep_alive,
+                is_head: frame.is_head,
+                pending_cors,
+            };
+
+            self.server.dispatcher.dispatch(parsed_req);
+            return;
+        }
+    }
+}
+
+#[inline]
+fn flush_conn_write(conn: &mut Conn) -> Result<bool, ()> {
+    let Some(ref buf) = conn.write_buf else {
+        return Ok(true);
+    };
+    while conn.write_pos < buf.len() {
+        match conn.stream.write(&buf[conn.write_pos..]) {
+            Ok(0) => return Err(()),
+            Ok(n) => conn.write_pos += n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(true)
+}

@@ -1,0 +1,809 @@
+use crate::env_strings;
+use crate::gvl::{thread_schedule, without_gvl_worker};
+use crate::server::{get_server, ServerState};
+use ferrox_core::cors::PendingCors;
+use ferrox_core::date::current_http_date;
+use ferrox_core::dispatch::{
+    unpack_req_id, HeaderKeyKind, MethodKind, ParsedRequest, ReadyResponse,
+};
+use ferrox_core::http::{write_merged_vary, write_status_line};
+use magnus::r_hash::ForEach;
+use magnus::{prelude::*, Error, RArray, RHash, RString, Ruby, Value};
+use std::cell::RefCell;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const MAX_WORKER_BUFS: usize = 16;
+const MAX_RETAINED_CAP: usize = 64 * 1024;
+
+struct RequestMeta {
+    keep_alive: bool,
+    is_head: bool,
+    pending_cors: Option<PendingCors>,
+}
+
+struct WorkerInner {
+    gvl_since: Instant,
+    in_flight_meta: Vec<(u64, RequestMeta)>,
+    local_bufs: Vec<Vec<u8>>,
+}
+
+impl WorkerInner {
+    #[inline]
+    fn take_buf(&mut self, server: &ServerState) -> Vec<u8> {
+        self.local_bufs
+            .pop()
+            .unwrap_or_else(|| server.buffer_pool.take())
+    }
+
+    #[inline]
+    fn put_buf(&mut self, server: &ServerState, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > MAX_RETAINED_CAP {
+            return;
+        }
+        buf.clear();
+        if self.local_bufs.len() < MAX_WORKER_BUFS {
+            self.local_bufs.push(buf);
+        } else {
+            server.buffer_pool.put(buf);
+        }
+    }
+}
+
+#[magnus::wrap(class = "Ferrox::Native::Worker", free_immediately)]
+pub struct NativeWorker {
+    server: Arc<ServerState>,
+    worker_id: usize,
+    threaded: bool,
+    inner: RefCell<WorkerInner>,
+}
+
+impl NativeWorker {
+    pub fn new(
+        ruby: &Ruby,
+        server_id: u64,
+        worker_id: usize,
+        threaded: bool,
+    ) -> Result<Self, Error> {
+        let server = get_server(server_id).ok_or_else(|| {
+            Error::new(
+                ruby.exception_arg_error(),
+                format!("Unknown server_id {server_id}"),
+            )
+        })?;
+        if worker_id >= server.num_workers {
+            return Err(Error::new(
+                ruby.exception_arg_error(),
+                format!("Invalid worker_id {worker_id}"),
+            ));
+        }
+
+        server.ready_workers.fetch_add(1, Ordering::Release);
+
+        Ok(Self {
+            server,
+            worker_id,
+            threaded,
+            inner: RefCell::new(WorkerInner {
+                gvl_since: Instant::now(),
+                in_flight_meta: Vec::with_capacity(32),
+                local_bufs: Vec::with_capacity(MAX_WORKER_BUFS),
+            }),
+        })
+    }
+
+    pub fn wake(&self) {
+        self.server.dispatcher.wake_worker(self.worker_id);
+    }
+
+    pub fn fiber_parked(&self) {}
+
+    pub fn fiber_resumed(&self) {}
+
+    fn do_take_one_us(&self, ruby: &Ruby, timeout_us: i64, out_slot: RArray) -> Result<i32, Error> {
+        if self.threaded {
+            let elapsed = self.inner.borrow().gvl_since.elapsed();
+            if elapsed >= Duration::from_millis(1) {
+                thread_schedule();
+                self.inner.borrow_mut().gvl_since = Instant::now();
+            }
+        }
+
+        let mut req_opt = self.server.dispatcher.try_take();
+
+        if req_opt.is_none() {
+            if self.server.shutdown.load(Ordering::Acquire) {
+                return Ok(-1);
+            }
+            if timeout_us != 0 {
+                let timeout = if timeout_us > 0 {
+                    Some(Duration::from_micros(timeout_us as u64))
+                } else {
+                    None
+                };
+                req_opt = without_gvl_worker(&self.server.dispatcher, self.worker_id, || {
+                    self.server
+                        .dispatcher
+                        .wait_take(self.worker_id, timeout, &self.server.shutdown)
+                });
+                if self.threaded {
+                    self.inner.borrow_mut().gvl_since = Instant::now();
+                }
+            }
+        }
+
+        let Some(mut req) = req_opt else {
+            return if self.server.shutdown.load(Ordering::Acquire) {
+                Ok(-1)
+            } else {
+                Ok(0)
+            };
+        };
+
+        let req_id = req.req_id;
+        let meta = RequestMeta {
+            keep_alive: req.keep_alive,
+            is_head: req.is_head,
+            pending_cors: req.pending_cors.take(),
+        };
+
+        let env_res = build_rack_env(ruby, &req);
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.put_buf(&self.server, req.raw_buf);
+            if env_res.is_ok() {
+                inner.in_flight_meta.push((req_id, meta));
+            }
+        }
+
+        let env = env_res?;
+        out_slot.store(0, ruby.integer_from_u64(req_id))?;
+        out_slot.store(1, env)?;
+        Ok(1)
+    }
+
+    fn do_respond(
+        &self,
+        ruby: &Ruby,
+        req_id: u64,
+        status: u16,
+        headers: RHash,
+        body: Value,
+    ) -> Result<(), Error> {
+        let (meta, mut write_buf) = {
+            let mut inner = self.inner.borrow_mut();
+            let pos = inner
+                .in_flight_meta
+                .iter()
+                .position(|(id, _)| *id == req_id);
+            let Some(idx) = pos else {
+                return Ok(());
+            };
+            let meta = inner.in_flight_meta.swap_remove(idx).1;
+            let buf = inner.take_buf(&self.server);
+            (meta, buf)
+        };
+        write_buf.clear();
+
+        write_status_line(status, &mut write_buf);
+        current_http_date(|date_str| {
+            write_buf.extend_from_slice(b"date: ");
+            write_buf.extend_from_slice(date_str.as_bytes());
+            write_buf.extend_from_slice(b"\r\n");
+        });
+        if meta.keep_alive {
+            write_buf.extend_from_slice(b"connection: keep-alive\r\n");
+        } else {
+            write_buf.extend_from_slice(b"connection: close\r\n");
+        }
+
+        let mut saw_acao = false;
+        let mut saw_acac = false;
+        let mut saw_aceh = false;
+        let mut saw_content_length = false;
+        let mut existing_vary: Option<String> = None;
+        let has_cors = meta.pending_cors.is_some();
+
+        headers.foreach(|key: RString, val: Value| -> Result<ForEach, Error> {
+            if val.is_nil() {
+                return Ok(ForEach::Continue);
+            }
+            let kbytes = unsafe { key.as_slice() };
+            if kbytes.eq_ignore_ascii_case(b"connection")
+                || kbytes.eq_ignore_ascii_case(b"transfer-encoding")
+            {
+                return Ok(ForEach::Continue);
+            }
+            if kbytes.eq_ignore_ascii_case(b"content-length") {
+                saw_content_length = true;
+            } else if kbytes.eq_ignore_ascii_case(b"access-control-allow-origin") {
+                saw_acao = true;
+            } else if kbytes.eq_ignore_ascii_case(b"access-control-allow-credentials") {
+                saw_acac = true;
+            } else if kbytes.eq_ignore_ascii_case(b"access-control-expose-headers") {
+                saw_aceh = true;
+            } else if kbytes.eq_ignore_ascii_case(b"vary") && has_cors {
+                if let Some(vs) = RString::from_value(val) {
+                    let s = unsafe { std::str::from_utf8(vs.as_slice()) }
+                        .unwrap_or("")
+                        .to_string();
+                    existing_vary = Some(s);
+                    return Ok(ForEach::Continue);
+                }
+            }
+
+            if let Some(vs) = RString::from_value(val) {
+                let vbytes = unsafe { vs.as_slice() };
+                if !vbytes.contains(&b'\n') {
+                    write_buf.extend_from_slice(kbytes);
+                    write_buf.extend_from_slice(b": ");
+                    write_buf.extend_from_slice(vbytes);
+                    write_buf.extend_from_slice(b"\r\n");
+                } else {
+                    for line in vbytes.split(|&b| b == b'\n') {
+                        write_buf.extend_from_slice(kbytes);
+                        write_buf.extend_from_slice(b": ");
+                        write_buf.extend_from_slice(line);
+                        write_buf.extend_from_slice(b"\r\n");
+                    }
+                }
+            } else if let Some(arr) = RArray::from_value(val) {
+                for elem in unsafe { arr.as_slice() } {
+                    if let Some(vs) = RString::from_value(*elem) {
+                        let vbytes = unsafe { vs.as_slice() };
+                        write_buf.extend_from_slice(kbytes);
+                        write_buf.extend_from_slice(b": ");
+                        write_buf.extend_from_slice(vbytes);
+                        write_buf.extend_from_slice(b"\r\n");
+                    }
+                }
+            } else {
+                let vs = val.to_r_string()?;
+                let vbytes = unsafe { vs.as_slice() };
+                write_buf.extend_from_slice(kbytes);
+                write_buf.extend_from_slice(b": ");
+                write_buf.extend_from_slice(vbytes);
+                write_buf.extend_from_slice(b"\r\n");
+            }
+            Ok(ForEach::Continue)
+        })?;
+
+        if let Some(cors) = meta.pending_cors {
+            if let Some(acao) = cors.allow_origin {
+                if !saw_acao {
+                    write_buf.extend_from_slice(b"access-control-allow-origin: ");
+                    write_buf.extend_from_slice(acao.as_bytes());
+                    write_buf.extend_from_slice(b"\r\n");
+                }
+                if cors.credentials && !saw_acac {
+                    write_buf.extend_from_slice(b"access-control-allow-credentials: true\r\n");
+                }
+                if let Some(expose) = cors.expose_header {
+                    if !saw_aceh {
+                        write_buf.extend_from_slice(b"access-control-expose-headers: ");
+                        write_buf.extend_from_slice(expose.as_bytes());
+                        write_buf.extend_from_slice(b"\r\n");
+                    }
+                }
+            }
+            write_buf.extend_from_slice(b"vary: ");
+            if let Some(existing) = existing_vary {
+                write_merged_vary(&existing, &cors.vary, &mut write_buf);
+            } else {
+                write_buf.extend_from_slice(cors.vary.as_bytes());
+            }
+            write_buf.extend_from_slice(b"\r\n");
+        }
+
+        if status == 204 || status == 304 || meta.is_head {
+            if meta.is_head && !saw_content_length {
+                write_buf.extend_from_slice(b"content-length: 0\r\n");
+            }
+            write_buf.extend_from_slice(b"\r\n");
+        } else if let Some(s) = RString::from_value(body) {
+            let slice = unsafe { s.as_slice() };
+            if !saw_content_length {
+                write_buf.extend_from_slice(b"content-length: ");
+                let mut buf = itoa::Buffer::new();
+                write_buf.extend_from_slice(buf.format(slice.len()).as_bytes());
+                write_buf.extend_from_slice(b"\r\n");
+            }
+            write_buf.extend_from_slice(b"\r\n");
+            write_buf.extend_from_slice(slice);
+        } else if let Some(ary) = RArray::from_value(body) {
+            let slice = unsafe { ary.as_slice() };
+            let mut total_len = 0usize;
+            for item in slice {
+                if let Some(s) = RString::from_value(*item) {
+                    total_len += s.len();
+                }
+            }
+            if !saw_content_length {
+                write_buf.extend_from_slice(b"content-length: ");
+                let mut buf = itoa::Buffer::new();
+                write_buf.extend_from_slice(buf.format(total_len).as_bytes());
+                write_buf.extend_from_slice(b"\r\n");
+            }
+            write_buf.extend_from_slice(b"\r\n");
+            write_buf.reserve(total_len);
+            for item in slice {
+                if let Some(s) = RString::from_value(*item) {
+                    write_buf.extend_from_slice(unsafe { s.as_slice() });
+                } else {
+                    let s = item.to_r_string()?;
+                    write_buf.extend_from_slice(unsafe { s.as_slice() });
+                }
+            }
+        } else {
+            let collected = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+            let collected_cb = Arc::clone(&collected);
+            let proc = ruby.proc_from_fn(move |_ruby, args, _block| {
+                let mut guard = collected_cb.lock();
+                for v in args {
+                    if let Some(s) = RString::from_value(*v) {
+                        guard.extend_from_slice(unsafe { s.as_slice() });
+                    }
+                }
+                Ok(())
+            });
+            body.funcall_with_block::<_, _, Value>("each", (), proc)?;
+            if body.respond_to("close", false)? {
+                let _ = body.funcall::<_, _, Value>("close", ());
+            }
+
+            let data = collected.lock();
+            if !saw_content_length {
+                write_buf.extend_from_slice(b"content-length: ");
+                let mut buf = itoa::Buffer::new();
+                write_buf.extend_from_slice(buf.format(data.len()).as_bytes());
+                write_buf.extend_from_slice(b"\r\n");
+            }
+            write_buf.extend_from_slice(b"\r\n");
+            write_buf.extend_from_slice(&data);
+        }
+
+        let (shard_id, gen, conn_id) = unpack_req_id(req_id);
+        if let Some(shard) = self.server.io_shards.get(shard_id) {
+            shard.push_response(ReadyResponse {
+                conn_id,
+                gen,
+                keep_alive: meta.keep_alive,
+                buf: write_buf,
+            });
+        } else {
+            self.inner.borrow_mut().put_buf(&self.server, write_buf);
+        }
+        Ok(())
+    }
+
+    pub fn take_one(
+        ruby: &Ruby,
+        rb_self: &Self,
+        timeout_ms: i64,
+        out_slot: RArray,
+    ) -> Result<i32, Error> {
+        rb_self.do_take_one_us(ruby, timeout_ms.saturating_mul(1000), out_slot)
+    }
+
+    pub fn take_one_us(
+        ruby: &Ruby,
+        rb_self: &Self,
+        timeout_us: i64,
+        out_slot: RArray,
+    ) -> Result<i32, Error> {
+        rb_self.do_take_one_us(ruby, timeout_us, out_slot)
+    }
+
+    pub fn respond(
+        ruby: &Ruby,
+        rb_self: &Self,
+        req_id: u64,
+        status: u16,
+        headers: RHash,
+        body: Value,
+    ) -> Result<(), Error> {
+        rb_self.do_respond(ruby, req_id, status, headers, body)
+    }
+
+    // Exposed directly to Ruby as a 6-argument fused response/poll FFI method.
+    #[allow(clippy::too_many_arguments)]
+    pub fn respond_and_take_one(
+        ruby: &Ruby,
+        rb_self: &Self,
+        req_id: u64,
+        status: u16,
+        headers: RHash,
+        body: Value,
+        timeout_us: i64,
+        out_slot: RArray,
+    ) -> Result<i32, Error> {
+        rb_self.do_respond(ruby, req_id, status, headers, body)?;
+        rb_self.do_take_one_us(ruby, timeout_us, out_slot)
+    }
+}
+
+#[inline]
+fn set_or_merge_known(
+    ruby: &Ruby,
+    env: RHash,
+    key: RString,
+    val: RString,
+    seen_mask: &mut u32,
+    bit_idx: u8,
+    sep: &[u8],
+) -> Result<(), Error> {
+    let bit = 1u32 << bit_idx;
+    if (*seen_mask & bit) == 0 {
+        *seen_mask |= bit;
+        env.aset(key, val)
+    } else {
+        merge_env_header(ruby, env, key, val, sep)
+    }
+}
+
+fn merge_env_header(
+    ruby: &Ruby,
+    env: RHash,
+    key: RString,
+    new_val: RString,
+    sep: &[u8],
+) -> Result<(), Error> {
+    if let Some(existing_val) = env.get(key) {
+        if let Some(existing_str) = RString::from_value(existing_val) {
+            let a = unsafe { existing_str.as_slice() };
+            let b = unsafe { new_val.as_slice() };
+            let mut merged = Vec::with_capacity(a.len() + sep.len() + b.len());
+            merged.extend_from_slice(a);
+            merged.extend_from_slice(sep);
+            merged.extend_from_slice(b);
+            return env.aset(key, ruby.str_from_slice(&merged));
+        }
+    }
+    env.aset(key, new_val)
+}
+
+fn build_rack_env(ruby: &Ruby, req: &ParsedRequest) -> Result<RHash, Error> {
+    let es = env_strings::get();
+    let raw = &req.raw_buf;
+    let header_slice = req.headers.as_slice();
+    let env = ruby.hash_new_capa(14 + header_slice.len());
+
+    let method_val = match req.method {
+        MethodKind::Get => ruby.get_inner(es.v_get),
+        MethodKind::Post => ruby.get_inner(es.v_post),
+        MethodKind::Put => ruby.get_inner(es.v_put),
+        MethodKind::Patch => ruby.get_inner(es.v_patch),
+        MethodKind::Delete => ruby.get_inner(es.v_delete),
+        MethodKind::Options => ruby.get_inner(es.v_options),
+        MethodKind::Head => ruby.get_inner(es.v_head),
+        MethodKind::Query => ruby.get_inner(es.v_query),
+        MethodKind::Other(span) => ruby.str_from_slice(span.slice(raw)),
+    };
+    env.aset(ruby.get_inner(es.k_request_method), method_val)?;
+    env.aset(
+        ruby.get_inner(es.k_path_info),
+        ruby.str_from_slice(req.path_info.slice(raw)),
+    )?;
+    if req.query_string.len == 0 {
+        env.aset(
+            ruby.get_inner(es.k_query_string),
+            ruby.get_inner(es.v_empty),
+        )?;
+    } else {
+        env.aset(
+            ruby.get_inner(es.k_query_string),
+            ruby.str_from_slice(req.query_string.slice(raw)),
+        )?;
+    }
+    env.aset(ruby.get_inner(es.k_script_name), ruby.get_inner(es.v_empty))?;
+    env.aset(
+        ruby.get_inner(es.k_server_name),
+        ruby.get_inner(es.v_server_name),
+    )?;
+    env.aset(
+        ruby.get_inner(es.k_server_port),
+        ruby.get_inner(es.v_server_port),
+    )?;
+    env.aset(
+        ruby.get_inner(es.k_server_protocol),
+        if req.http11 {
+            ruby.get_inner(es.v_http11)
+        } else {
+            ruby.get_inner(es.v_http10)
+        },
+    )?;
+    env.aset(
+        ruby.get_inner(es.k_rack_url_scheme),
+        ruby.get_inner(es.v_http),
+    )?;
+    env.aset(
+        ruby.get_inner(es.k_rack_errors),
+        ruby.get_inner(es.v_errors_stream),
+    )?;
+    env.aset(ruby.get_inner(es.k_rack_hijack_q), ruby.qfalse())?;
+    env.aset(
+        ruby.get_inner(es.k_remote_addr),
+        ruby.get_inner(es.v_remote_addr),
+    )?;
+
+    if let Some(ref decoded) = req.decoded_body {
+        if decoded.is_empty() {
+            env.aset(
+                ruby.get_inner(es.k_rack_input),
+                ruby.get_inner(es.v_empty_input),
+            )?;
+        } else {
+            let stringio_cls = ruby.get_inner(es.c_stringio);
+            let body_rstr = ruby.str_from_slice(decoded);
+            let input_io = stringio_cls.funcall::<_, _, Value>("new", (body_rstr,))?;
+            env.aset(ruby.get_inner(es.k_rack_input), input_io)?;
+        }
+    } else if req.body.len == 0 {
+        env.aset(
+            ruby.get_inner(es.k_rack_input),
+            ruby.get_inner(es.v_empty_input),
+        )?;
+    } else {
+        let stringio_cls = ruby.get_inner(es.c_stringio);
+        let body_rstr = ruby.str_from_slice(req.body.slice(raw));
+        let input_io = stringio_cls.funcall::<_, _, Value>("new", (body_rstr,))?;
+        env.aset(ruby.get_inner(es.k_rack_input), input_io)?;
+    }
+
+    let mut seen_known: u32 = 0;
+    let mut key_buf = [0u8; 128];
+    for &(kind, val_span) in header_slice {
+        let vbytes = val_span.slice(raw);
+        match kind {
+            HeaderKeyKind::Host => {
+                let val = if vbytes == es.host_header_bytes.as_bytes() {
+                    ruby.get_inner(es.v_host_header)
+                } else {
+                    ruby.str_from_slice(vbytes)
+                };
+                set_or_merge_known(
+                    ruby,
+                    env,
+                    ruby.get_inner(es.k_http_host),
+                    val,
+                    &mut seen_known,
+                    0,
+                    b", ",
+                )?;
+            }
+            HeaderKeyKind::UserAgent => {
+                set_or_merge_known(
+                    ruby,
+                    env,
+                    ruby.get_inner(es.k_http_user_agent),
+                    ruby.str_from_slice(vbytes),
+                    &mut seen_known,
+                    1,
+                    b", ",
+                )?;
+            }
+            HeaderKeyKind::Accept => {
+                let val = if vbytes == b"*/*" {
+                    ruby.get_inner(es.v_any_accept)
+                } else {
+                    ruby.str_from_slice(vbytes)
+                };
+                set_or_merge_known(
+                    ruby,
+                    env,
+                    ruby.get_inner(es.k_http_accept),
+                    val,
+                    &mut seen_known,
+                    2,
+                    b", ",
+                )?;
+            }
+            HeaderKeyKind::AcceptEncoding => {
+                set_or_merge_known(
+                    ruby,
+                    env,
+                    ruby.get_inner(es.k_http_accept_encoding),
+                    ruby.str_from_slice(vbytes),
+                    &mut seen_known,
+                    3,
+                    b", ",
+                )?;
+            }
+            HeaderKeyKind::AcceptLanguage => {
+                set_or_merge_known(
+                    ruby,
+                    env,
+                    ruby.get_inner(es.k_http_accept_language),
+                    ruby.str_from_slice(vbytes),
+                    &mut seen_known,
+                    4,
+                    b", ",
+                )?;
+            }
+            HeaderKeyKind::Connection => {
+                let val = if vbytes == b"keep-alive" {
+                    ruby.get_inner(es.v_keep_alive)
+                } else if vbytes == b"close" {
+                    ruby.get_inner(es.v_close)
+                } else {
+                    ruby.str_from_slice(vbytes)
+                };
+                set_or_merge_known(
+                    ruby,
+                    env,
+                    ruby.get_inner(es.k_http_connection),
+                    val,
+                    &mut seen_known,
+                    5,
+                    b", ",
+                )?;
+            }
+            HeaderKeyKind::Origin => {
+                set_or_merge_known(
+                    ruby,
+                    env,
+                    ruby.get_inner(es.k_http_origin),
+                    ruby.str_from_slice(vbytes),
+                    &mut seen_known,
+                    6,
+                    b", ",
+                )?;
+            }
+            HeaderKeyKind::Cookie => {
+                set_or_merge_known(
+                    ruby,
+                    env,
+                    ruby.get_inner(es.k_http_cookie),
+                    ruby.str_from_slice(vbytes),
+                    &mut seen_known,
+                    7,
+                    b"; ",
+                )?;
+            }
+            HeaderKeyKind::ContentType => {
+                let val = if vbytes == b"application/json" {
+                    ruby.get_inner(es.v_app_json)
+                } else if vbytes == b"text/plain" {
+                    ruby.get_inner(es.v_text_plain)
+                } else if vbytes == b"application/x-www-form-urlencoded" {
+                    ruby.get_inner(es.v_form_urlencoded)
+                } else {
+                    ruby.str_from_slice(vbytes)
+                };
+                set_or_merge_known(
+                    ruby,
+                    env,
+                    ruby.get_inner(es.k_content_type),
+                    val,
+                    &mut seen_known,
+                    8,
+                    b", ",
+                )?;
+            }
+            HeaderKeyKind::ContentLength => {
+                let val = if vbytes == b"0" {
+                    ruby.get_inner(es.v_zero)
+                } else if vbytes == b"1" {
+                    ruby.get_inner(es.v_one)
+                } else {
+                    ruby.str_from_slice(vbytes)
+                };
+                set_or_merge_known(
+                    ruby,
+                    env,
+                    ruby.get_inner(es.k_content_length),
+                    val,
+                    &mut seen_known,
+                    9,
+                    b", ",
+                )?;
+            }
+            HeaderKeyKind::Authorization => {
+                set_or_merge_known(
+                    ruby,
+                    env,
+                    ruby.get_inner(es.k_http_authorization),
+                    ruby.str_from_slice(vbytes),
+                    &mut seen_known,
+                    10,
+                    b", ",
+                )?;
+            }
+            HeaderKeyKind::CacheControl => {
+                set_or_merge_known(
+                    ruby,
+                    env,
+                    ruby.get_inner(es.k_http_cache_control),
+                    ruby.str_from_slice(vbytes),
+                    &mut seen_known,
+                    11,
+                    b", ",
+                )?;
+            }
+            HeaderKeyKind::Acrm => {
+                set_or_merge_known(
+                    ruby,
+                    env,
+                    ruby.get_inner(es.k_http_acrm),
+                    ruby.str_from_slice(vbytes),
+                    &mut seen_known,
+                    12,
+                    b", ",
+                )?;
+            }
+            HeaderKeyKind::Acrh => {
+                set_or_merge_known(
+                    ruby,
+                    env,
+                    ruby.get_inner(es.k_http_acrh),
+                    ruby.str_from_slice(vbytes),
+                    &mut seen_known,
+                    13,
+                    b", ",
+                )?;
+            }
+            HeaderKeyKind::XForwardedFor => {
+                set_or_merge_known(
+                    ruby,
+                    env,
+                    ruby.get_inner(es.k_http_x_forwarded_for),
+                    ruby.str_from_slice(vbytes),
+                    &mut seen_known,
+                    14,
+                    b", ",
+                )?;
+            }
+            HeaderKeyKind::XForwardedProto => {
+                set_or_merge_known(
+                    ruby,
+                    env,
+                    ruby.get_inner(es.k_http_x_forwarded_proto),
+                    ruby.str_from_slice(vbytes),
+                    &mut seen_known,
+                    15,
+                    b", ",
+                )?;
+            }
+            HeaderKeyKind::XRequestId => {
+                set_or_merge_known(
+                    ruby,
+                    env,
+                    ruby.get_inner(es.k_http_x_request_id),
+                    ruby.str_from_slice(vbytes),
+                    &mut seen_known,
+                    16,
+                    b", ",
+                )?;
+            }
+            HeaderKeyKind::Other(name_span) => {
+                let name_bytes = name_span.slice(raw);
+                let key_val = if 5 + name_bytes.len() <= key_buf.len() {
+                    key_buf[..5].copy_from_slice(b"HTTP_");
+                    for (i, &b) in name_bytes.iter().enumerate() {
+                        key_buf[5 + i] = if b == b'-' {
+                            b'_'
+                        } else {
+                            b.to_ascii_uppercase()
+                        };
+                    }
+                    ruby.str_from_slice(&key_buf[..5 + name_bytes.len()])
+                } else {
+                    let mut s = Vec::with_capacity(5 + name_bytes.len());
+                    s.extend_from_slice(b"HTTP_");
+                    for &b in name_bytes {
+                        s.push(if b == b'-' {
+                            b'_'
+                        } else {
+                            b.to_ascii_uppercase()
+                        });
+                    }
+                    ruby.str_from_slice(&s)
+                };
+                merge_env_header(ruby, env, key_val, ruby.str_from_slice(vbytes), b", ")?;
+            }
+        }
+    }
+
+    Ok(env)
+}

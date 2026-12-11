@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, ferrox-core tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy -p ferrox-core --all-targets -- -D warnings
+      - name: Run ferrox-core tests
+        run: cargo test -p ferrox-core
+
+  ruby:
+    name: Ruby 4.0 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+      - name: Compile native extension (release)
+        env:
+          RB_SYS_CARGO_PROFILE: release
+        run: bundle exec rake compile
+      - name: Run Ruby test suite with coverage
+        env:
+          COVERAGE: "1"
+        run: bundle exec rake test
+      - name: Verify gem packaging
+        run: gem build ferrox.gemspec && rm -f ferrox-*.gem

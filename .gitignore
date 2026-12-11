@@ -1,0 +1,15 @@
+/target/
+/tmp/
+/pkg/
+/*.gem
+/lib/ferrox/*.bundle
+/lib/ferrox/*.so
+/lib/ferrox/*.dll
+/Gemfile.lock
+/examples/rails-hello/Gemfile.lock
+/examples/rails-hello/storage/*.sqlite3
+/examples/rails-hello/storage/*.sqlite3-*
+/coverage/
+*.profraw
+*.profdata
+.DS_Store

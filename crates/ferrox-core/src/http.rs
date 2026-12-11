@@ -1,0 +1,460 @@
+use crate::dispatch::{HeaderKeyKind, MethodKind, ParsedHeaders, Span, INLINE_HEADERS};
+
+pub const MAX_HEADERS: usize = 64;
+pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParseError {
+    BadRequest,
+    TooManyHeaders,
+    ContentTooLarge,
+    NotImplemented,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ChunkedStatus {
+    Complete { consumed: usize, body: Vec<u8> },
+    Partial,
+    Invalid,
+    TooLarge,
+}
+
+pub struct ParsedFrame {
+    pub total_req_len: usize,
+    pub method: MethodKind,
+    pub path_info: Span,
+    pub query_string: Span,
+    pub headers: ParsedHeaders,
+    pub body: Span,
+    pub decoded_body: Option<Vec<u8>>,
+    pub http11: bool,
+    pub keep_alive: bool,
+    pub is_head: bool,
+    pub is_preflight: bool,
+    pub preflight_origin: Option<Span>,
+    pub preflight_acrm: Option<Span>,
+    pub preflight_acrh: Option<Span>,
+    pub req_pna: bool,
+    pub origin_span: Option<Span>,
+}
+
+// Kept unboxed so the hot parse path never heap-allocates ParsedFrame.
+#[allow(clippy::large_enum_variant)]
+pub enum FrameParseResult {
+    Complete(ParsedFrame),
+    Partial,
+    Error(ParseError),
+}
+
+#[inline]
+fn find_crlf(bytes: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\r' && bytes[i + 1] == b'\n' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body (including extensions and trailers).
+pub fn decode_chunked(input: &[u8], max_body_bytes: usize) -> ChunkedStatus {
+    let mut pos = 0usize;
+    let mut body = Vec::new();
+
+    loop {
+        let rest = &input[pos..];
+        let Some(line_end) = find_crlf(rest) else {
+            return ChunkedStatus::Partial;
+        };
+
+        let line = &rest[..line_end];
+        if line.contains(&b'\r') || line.contains(&b'\n') {
+            return ChunkedStatus::Invalid;
+        }
+
+        let size_bytes = match line.iter().position(|&b| b == b';') {
+            Some(semi) => &line[..semi],
+            None => line,
+        };
+
+        // RFC 9112: trim optional BWS before ';' only
+        let size_trimmed = trim_ows(size_bytes);
+        if size_trimmed.is_empty() {
+            return ChunkedStatus::Invalid;
+        }
+        let Ok(size_str) = std::str::from_utf8(size_trimmed) else {
+            return ChunkedStatus::Invalid;
+        };
+        let Ok(chunk_size) = usize::from_str_radix(size_str, 16) else {
+            return ChunkedStatus::Invalid;
+        };
+
+        pos += line_end + 2;
+
+        if chunk_size == 0 {
+            // Parse zero or more trailer field lines until empty CRLF line
+            loop {
+                let trailer_rest = &input[pos..];
+                if trailer_rest.starts_with(b"\r\n") {
+                    pos += 2;
+                    return ChunkedStatus::Complete {
+                        consumed: pos,
+                        body,
+                    };
+                }
+                if trailer_rest.len() < 2 {
+                    return ChunkedStatus::Partial;
+                }
+                let Some(t_end) = find_crlf(trailer_rest) else {
+                    if trailer_rest.contains(&b'\n') {
+                        return ChunkedStatus::Invalid;
+                    }
+                    return ChunkedStatus::Partial;
+                };
+                let t_line = &trailer_rest[..t_end];
+                if !t_line.contains(&b':') || t_line.contains(&b'\r') || t_line.contains(&b'\n') {
+                    return ChunkedStatus::Invalid;
+                }
+                pos += t_end + 2;
+            }
+        }
+
+        let Some(new_len) = body.len().checked_add(chunk_size) else {
+            return ChunkedStatus::TooLarge;
+        };
+        if new_len > max_body_bytes {
+            return ChunkedStatus::TooLarge;
+        }
+
+        let Some(needed) = pos.checked_add(chunk_size).and_then(|v| v.checked_add(2)) else {
+            return ChunkedStatus::TooLarge;
+        };
+        if input.len() < needed {
+            return ChunkedStatus::Partial;
+        }
+
+        body.extend_from_slice(&input[pos..pos + chunk_size]);
+        pos += chunk_size;
+        if &input[pos..pos + 2] != b"\r\n" {
+            return ChunkedStatus::Invalid;
+        }
+        pos += 2;
+    }
+}
+
+#[inline]
+fn trim_ows(mut b: &[u8]) -> &[u8] {
+    while let Some(&first) = b.first() {
+        if first == b' ' || first == b'\t' {
+            b = &b[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = b.last() {
+        if last == b' ' || last == b'\t' {
+            b = &b[..b.len() - 1];
+        } else {
+            break;
+        }
+    }
+    b
+}
+
+#[inline]
+fn parse_content_length_value(val: &[u8]) -> Option<usize> {
+    let trimmed = trim_ows(val);
+    if trimmed.is_empty() || !trimmed.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    std::str::from_utf8(trimmed).ok()?.parse::<usize>().ok()
+}
+
+pub fn parse_http_frame(slice: &[u8], max_request_bytes: usize) -> FrameParseResult {
+    let slice_ptr = slice.as_ptr() as usize;
+    let rel = |bytes: &[u8]| -> Span {
+        if bytes.is_empty() {
+            Span::empty()
+        } else {
+            Span {
+                start: (bytes.as_ptr() as usize - slice_ptr) as u32,
+                len: bytes.len() as u32,
+            }
+        }
+    };
+
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut req = httparse::Request::new(&mut headers);
+
+    let hdr_len = match req.parse(slice) {
+        Ok(httparse::Status::Complete(len)) => len,
+        Ok(httparse::Status::Partial) => {
+            if slice.len() > max_request_bytes {
+                return FrameParseResult::Error(ParseError::ContentTooLarge);
+            }
+            return FrameParseResult::Partial;
+        }
+        Err(httparse::Error::TooManyHeaders) => {
+            return FrameParseResult::Error(ParseError::TooManyHeaders);
+        }
+        Err(_) => {
+            return FrameParseResult::Error(ParseError::BadRequest);
+        }
+    };
+
+    let method_str = req.method.unwrap_or("GET");
+    let raw_target = req.path.unwrap_or("/");
+    let version = req.version.unwrap_or(1);
+
+    let mut content_length: Option<usize> = None;
+    let mut saw_transfer_encoding = false;
+    let mut is_chunked = false;
+    let mut keep_alive = version == 1;
+    let mut origin_span: Option<Span> = None;
+    let mut acrm_span: Option<Span> = None;
+    let mut acrh_span: Option<Span> = None;
+    let mut req_pna = false;
+
+    for h in req.headers.iter() {
+        if h.name.eq_ignore_ascii_case("content-length") {
+            let Some(len) = parse_content_length_value(h.value) else {
+                return FrameParseResult::Error(ParseError::BadRequest);
+            };
+            if let Some(prev) = content_length {
+                if prev != len {
+                    return FrameParseResult::Error(ParseError::BadRequest);
+                }
+            }
+            content_length = Some(len);
+        } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            saw_transfer_encoding = true;
+            let trimmed = trim_ows(h.value);
+            if trimmed.eq_ignore_ascii_case(b"chunked") {
+                is_chunked = true;
+            } else {
+                return FrameParseResult::Error(ParseError::BadRequest);
+            }
+        } else if h.name.eq_ignore_ascii_case("connection") {
+            let trimmed = trim_ows(h.value);
+            if trimmed.eq_ignore_ascii_case(b"close") {
+                keep_alive = false;
+            } else if trimmed.eq_ignore_ascii_case(b"keep-alive") {
+                keep_alive = true;
+            }
+        } else if h.name.eq_ignore_ascii_case("origin") {
+            origin_span = Some(rel(h.value));
+        } else if h.name.eq_ignore_ascii_case("access-control-request-method") {
+            acrm_span = Some(rel(h.value));
+        } else if h
+            .name
+            .eq_ignore_ascii_case("access-control-request-headers")
+        {
+            acrh_span = Some(rel(h.value));
+        } else if h
+            .name
+            .eq_ignore_ascii_case("access-control-request-private-network")
+        {
+            req_pna = trim_ows(h.value) == b"true";
+        }
+    }
+
+    // RFC 9112: Reject requests carrying both Content-Length and Transfer-Encoding (smuggling defense)
+    if saw_transfer_encoding && content_length.is_some() {
+        return FrameParseResult::Error(ParseError::BadRequest);
+    }
+
+    let (total_req_len, body_span, decoded_body) = if is_chunked {
+        let max_body = max_request_bytes.saturating_sub(hdr_len);
+        match decode_chunked(&slice[hdr_len..], max_body) {
+            ChunkedStatus::Partial => return FrameParseResult::Partial,
+            ChunkedStatus::Invalid => return FrameParseResult::Error(ParseError::BadRequest),
+            ChunkedStatus::TooLarge => return FrameParseResult::Error(ParseError::ContentTooLarge),
+            ChunkedStatus::Complete { consumed, body } => {
+                (hdr_len + consumed, Span::empty(), Some(body))
+            }
+        }
+    } else {
+        let cl = content_length.unwrap_or(0);
+        let Some(total) = hdr_len.checked_add(cl) else {
+            return FrameParseResult::Error(ParseError::ContentTooLarge);
+        };
+        if total > max_request_bytes {
+            return FrameParseResult::Error(ParseError::ContentTooLarge);
+        }
+        if slice.len() < total {
+            return FrameParseResult::Partial;
+        }
+        let body = if cl > 0 {
+            Span {
+                start: hdr_len as u32,
+                len: cl as u32,
+            }
+        } else {
+            Span::empty()
+        };
+        (total, body, None)
+    };
+
+    let (path_str, query_str) = match raw_target.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (raw_target, ""),
+    };
+
+    let method = match method_str {
+        "GET" => MethodKind::Get,
+        "POST" => MethodKind::Post,
+        "PUT" => MethodKind::Put,
+        "PATCH" => MethodKind::Patch,
+        "DELETE" => MethodKind::Delete,
+        "OPTIONS" => MethodKind::Options,
+        "HEAD" => MethodKind::Head,
+        "QUERY" => MethodKind::Query,
+        other => MethodKind::Other(rel(other.as_bytes())),
+    };
+
+    let parsed_headers = if req.headers.len() <= INLINE_HEADERS {
+        let mut buf = [(HeaderKeyKind::Host, Span::empty()); INLINE_HEADERS];
+        for (i, h) in req.headers.iter().enumerate() {
+            let kind = classify_header(h.name, rel(h.name.as_bytes()));
+            buf[i] = (kind, rel(h.value));
+        }
+        ParsedHeaders::Inline {
+            buf,
+            len: req.headers.len(),
+        }
+    } else {
+        let mut v = Vec::with_capacity(req.headers.len());
+        for h in req.headers.iter() {
+            let kind = classify_header(h.name, rel(h.name.as_bytes()));
+            v.push((kind, rel(h.value)));
+        }
+        ParsedHeaders::Heap(v)
+    };
+
+    let is_head = method_str == "HEAD";
+    let is_preflight =
+        method_str == "OPTIONS" && origin_span.is_some() && acrm_span.is_some_and(|s| s.len > 0);
+
+    FrameParseResult::Complete(ParsedFrame {
+        total_req_len,
+        method,
+        path_info: rel(path_str.as_bytes()),
+        query_string: rel(query_str.as_bytes()),
+        headers: parsed_headers,
+        body: body_span,
+        decoded_body,
+        http11: version == 1,
+        keep_alive,
+        is_head,
+        is_preflight,
+        preflight_origin: origin_span,
+        preflight_acrm: acrm_span,
+        preflight_acrh: acrh_span,
+        req_pna,
+        origin_span,
+    })
+}
+
+#[inline]
+pub fn classify_header(name: &str, span: Span) -> HeaderKeyKind {
+    if name.eq_ignore_ascii_case("host") {
+        HeaderKeyKind::Host
+    } else if name.eq_ignore_ascii_case("user-agent") {
+        HeaderKeyKind::UserAgent
+    } else if name.eq_ignore_ascii_case("accept") {
+        HeaderKeyKind::Accept
+    } else if name.eq_ignore_ascii_case("accept-encoding") {
+        HeaderKeyKind::AcceptEncoding
+    } else if name.eq_ignore_ascii_case("accept-language") {
+        HeaderKeyKind::AcceptLanguage
+    } else if name.eq_ignore_ascii_case("connection") {
+        HeaderKeyKind::Connection
+    } else if name.eq_ignore_ascii_case("origin") {
+        HeaderKeyKind::Origin
+    } else if name.eq_ignore_ascii_case("cookie") {
+        HeaderKeyKind::Cookie
+    } else if name.eq_ignore_ascii_case("content-type") {
+        HeaderKeyKind::ContentType
+    } else if name.eq_ignore_ascii_case("content-length") {
+        HeaderKeyKind::ContentLength
+    } else if name.eq_ignore_ascii_case("authorization") {
+        HeaderKeyKind::Authorization
+    } else if name.eq_ignore_ascii_case("cache-control") {
+        HeaderKeyKind::CacheControl
+    } else if name.eq_ignore_ascii_case("access-control-request-method") {
+        HeaderKeyKind::Acrm
+    } else if name.eq_ignore_ascii_case("access-control-request-headers") {
+        HeaderKeyKind::Acrh
+    } else if name.eq_ignore_ascii_case("x-forwarded-for") {
+        HeaderKeyKind::XForwardedFor
+    } else if name.eq_ignore_ascii_case("x-forwarded-proto") {
+        HeaderKeyKind::XForwardedProto
+    } else if name.eq_ignore_ascii_case("x-request-id") {
+        HeaderKeyKind::XRequestId
+    } else {
+        HeaderKeyKind::Other(span)
+    }
+}
+
+#[inline]
+pub fn write_status_line(status: u16, out: &mut Vec<u8>) {
+    match status {
+        200 => out.extend_from_slice(b"HTTP/1.1 200 OK\r\n"),
+        201 => out.extend_from_slice(b"HTTP/1.1 201 Created\r\n"),
+        204 => out.extend_from_slice(b"HTTP/1.1 204 No Content\r\n"),
+        304 => out.extend_from_slice(b"HTTP/1.1 304 Not Modified\r\n"),
+        400 => out.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\n"),
+        403 => out.extend_from_slice(b"HTTP/1.1 403 Forbidden\r\n"),
+        404 => out.extend_from_slice(b"HTTP/1.1 404 Not Found\r\n"),
+        500 => out.extend_from_slice(b"HTTP/1.1 500 Internal Server Error\r\n"),
+        _ => {
+            out.extend_from_slice(b"HTTP/1.1 ");
+            let mut buf = itoa::Buffer::new();
+            out.extend_from_slice(buf.format(status).as_bytes());
+            out.extend_from_slice(b" OK\r\n");
+        }
+    }
+}
+
+pub fn write_merged_vary(existing: &str, extra: &str, out: &mut Vec<u8>) {
+    let mut parts: Vec<&str> = Vec::new();
+    for raw in existing.split(',') {
+        let t = raw.trim();
+        if !t.is_empty() && !parts.iter().any(|p| p.eq_ignore_ascii_case(t)) {
+            parts.push(t);
+        }
+    }
+    for raw in extra.split(',') {
+        let t = raw.trim();
+        if !t.is_empty() && !parts.iter().any(|p| p.eq_ignore_ascii_case(t)) {
+            parts.push(t);
+        }
+    }
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 {
+            out.extend_from_slice(b", ");
+        }
+        out.extend_from_slice(p.as_bytes());
+    }
+}
+
+#[inline]
+pub fn write_error_response(err: ParseError, out: &mut Vec<u8>) {
+    let head: &[u8] = match err {
+        ParseError::BadRequest => {
+            b"HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+        }
+        ParseError::TooManyHeaders => {
+            b"HTTP/1.1 431 Request Header Fields Too Large\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+        }
+        ParseError::ContentTooLarge => {
+            b"HTTP/1.1 413 Content Too Large\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+        }
+        ParseError::NotImplemented => {
+            b"HTTP/1.1 501 Not Implemented\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+        }
+    };
+    out.extend_from_slice(head);
+}

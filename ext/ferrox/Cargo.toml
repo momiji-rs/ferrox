@@ -1,0 +1,17 @@
+[package]
+name = "ferrox"
+version = "0.0.1"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ferrox-core = { path = "../../crates/ferrox-core" }
+magnus = { version = "0.9", features = ["rb-sys"] }
+rb-sys = "0.9"
+mio = { version = "1", features = ["os-poll", "net"] }
+mimalloc = { version = "0.1", default-features = false }
+parking_lot = "0.12"
+socket2 = "0.5"
+itoa = "1.0"

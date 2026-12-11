@@ -1,0 +1,58 @@
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+mod cache;
+mod env_strings;
+mod gvl;
+mod io_shard;
+mod server;
+mod worker;
+
+use magnus::{function, method, prelude::*, Error, Ruby};
+
+#[magnus::init]
+fn init(ruby: &Ruby) -> Result<(), Error> {
+    unsafe { rb_sys::rb_ext_ractor_safe(true) };
+
+    let module = ruby.define_module("Ferrox")?;
+    let native = module.define_module("Native")?;
+
+    native.define_singleton_method("init_env_cache", function!(env_strings::init_env_cache, 5))?;
+    native.define_singleton_method("server_start", function!(server::server_start, 4))?;
+    native.define_singleton_method("workers_ready?", function!(server::workers_ready, 1))?;
+    native.define_singleton_method("server_stop", function!(server::server_stop, 1))?;
+
+    native.define_singleton_method("cache_create", function!(cache::cache_create, 1))?;
+    native.define_singleton_method("cache_read", function!(cache::cache_read, 2))?;
+    native.define_singleton_method("cache_write", function!(cache::cache_write, 4))?;
+    native.define_singleton_method("cache_delete", function!(cache::cache_delete, 2))?;
+    native.define_singleton_method("cache_exist?", function!(cache::cache_exist, 2))?;
+    native.define_singleton_method("cache_clear", function!(cache::cache_clear, 1))?;
+    native.define_singleton_method("cache_size", function!(cache::cache_size, 1))?;
+    native.define_singleton_method("cache_destroy", function!(cache::cache_destroy, 1))?;
+
+    let worker_class = native.define_class("Worker", ruby.class_object())?;
+    worker_class.define_singleton_method("new", function!(worker::NativeWorker::new, 3))?;
+    worker_class.define_method("take_one", method!(worker::NativeWorker::take_one, 2))?;
+    worker_class.define_method("take_one_us", method!(worker::NativeWorker::take_one_us, 2))?;
+    worker_class.define_method("respond", method!(worker::NativeWorker::respond, 4))?;
+    worker_class.define_method(
+        "respond_and_take_one",
+        method!(worker::NativeWorker::respond_and_take_one, 6),
+    )?;
+    worker_class.define_method("wake", method!(worker::NativeWorker::wake, 0))?;
+    worker_class.define_method(
+        "fiber_parked",
+        method!(worker::NativeWorker::fiber_parked, 0),
+    )?;
+    worker_class.define_method(
+        "fiber_resumed",
+        method!(worker::NativeWorker::fiber_resumed, 0),
+    )?;
+
+    // Eagerly initialize Magnus's TypedData class cache on the Main Ractor
+    // so Worker Ractors never race on OnceLock during YJIT Ractor spawn barriers.
+    let _ = <worker::NativeWorker as magnus::TypedData>::class(ruby);
+
+    Ok(())
+}

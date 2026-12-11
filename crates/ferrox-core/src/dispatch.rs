@@ -1,0 +1,257 @@
+use crate::cors::PendingCors;
+use parking_lot::{Condvar, Mutex};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+const MAX_POOLED_BUFFERS: usize = 256;
+const MAX_RETAINED_CAP: usize = 64 * 1024;
+const DEFAULT_BUF_CAP: usize = 4096;
+pub const INLINE_HEADERS: usize = 16;
+
+#[derive(Default)]
+pub struct BufferPool {
+    bufs: Mutex<Vec<Vec<u8>>>,
+}
+
+impl BufferPool {
+    #[inline]
+    pub fn take(&self) -> Vec<u8> {
+        let mut guard = self.bufs.lock();
+        guard
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(DEFAULT_BUF_CAP))
+    }
+
+    #[inline]
+    pub fn put(&self, mut buf: Vec<u8>) {
+        if buf.capacity() > MAX_RETAINED_CAP || buf.capacity() == 0 {
+            return;
+        }
+        buf.clear();
+        let mut guard = self.bufs.lock();
+        if guard.len() < MAX_POOLED_BUFFERS {
+            guard.push(buf);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl Span {
+    #[inline]
+    pub fn empty() -> Self {
+        Self { start: 0, len: 0 }
+    }
+
+    #[inline]
+    pub fn slice(self, buf: &[u8]) -> &[u8] {
+        let s = self.start as usize;
+        &buf[s..s + (self.len as usize)]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MethodKind {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Options,
+    Head,
+    Query,
+    Other(Span),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderKeyKind {
+    Host,
+    UserAgent,
+    Accept,
+    AcceptEncoding,
+    AcceptLanguage,
+    Connection,
+    Origin,
+    Cookie,
+    ContentType,
+    ContentLength,
+    Authorization,
+    CacheControl,
+    Acrm,
+    Acrh,
+    XForwardedFor,
+    XForwardedProto,
+    XRequestId,
+    Other(Span),
+}
+
+// Unboxed inline array avoids a heap allocation on the common (<= 16 headers) request path.
+#[allow(clippy::large_enum_variant)]
+pub enum ParsedHeaders {
+    Inline {
+        buf: [(HeaderKeyKind, Span); INLINE_HEADERS],
+        len: usize,
+    },
+    Heap(Vec<(HeaderKeyKind, Span)>),
+}
+
+impl ParsedHeaders {
+    #[inline]
+    pub fn as_slice(&self) -> &[(HeaderKeyKind, Span)] {
+        match self {
+            ParsedHeaders::Inline { buf, len } => &buf[..*len],
+            ParsedHeaders::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+pub struct ParsedRequest {
+    pub req_id: u64,
+    pub raw_buf: Vec<u8>,
+    pub method: MethodKind,
+    pub path_info: Span,
+    pub query_string: Span,
+    pub headers: ParsedHeaders,
+    pub body: Span,
+    pub decoded_body: Option<Vec<u8>>,
+    pub http11: bool,
+    pub keep_alive: bool,
+    pub is_head: bool,
+    pub pending_cors: Option<PendingCors>,
+}
+
+pub struct ReadyResponse {
+    pub conn_id: usize,
+    pub gen: u16,
+    pub keep_alive: bool,
+    pub buf: Vec<u8>,
+}
+
+#[inline]
+pub fn pack_req_id(shard_id: usize, gen: u16, conn_id: usize) -> u64 {
+    ((shard_id as u64) << 48) | ((gen as u64) << 32) | (conn_id as u64 & 0xffff_ffff)
+}
+
+#[inline]
+pub fn unpack_req_id(req_id: u64) -> (usize, u16, usize) {
+    let shard_id = ((req_id >> 48) & 0xffff) as usize;
+    let gen = ((req_id >> 32) & 0xffff) as u16;
+    let conn_id = (req_id & 0xffff_ffff) as usize;
+    (shard_id, gen, conn_id)
+}
+
+pub struct WorkerSlot {
+    pub cv: Condvar,
+    pub interrupt: AtomicBool,
+}
+
+impl WorkerSlot {
+    fn new() -> Self {
+        Self {
+            cv: Condvar::new(),
+            interrupt: AtomicBool::new(false),
+        }
+    }
+}
+
+struct QueueState {
+    queue: VecDeque<ParsedRequest>,
+    idle_stack: Vec<usize>,
+}
+
+pub struct Dispatcher {
+    state: Mutex<QueueState>,
+    pub slots: Vec<WorkerSlot>,
+}
+
+impl Dispatcher {
+    pub fn new(workers: usize) -> Self {
+        let mut slots = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            slots.push(WorkerSlot::new());
+        }
+        Self {
+            state: Mutex::new(QueueState {
+                queue: VecDeque::with_capacity(256),
+                idle_stack: Vec::with_capacity(workers),
+            }),
+            slots,
+        }
+    }
+
+    #[inline]
+    pub fn dispatch(&self, req: ParsedRequest) {
+        let wake_wid = {
+            let mut st = self.state.lock();
+            st.queue.push_back(req);
+            st.idle_stack.pop()
+        };
+        if let Some(wid) = wake_wid {
+            self.slots[wid].cv.notify_one();
+        }
+    }
+
+    #[inline]
+    pub fn try_take(&self) -> Option<ParsedRequest> {
+        self.state.lock().queue.pop_front()
+    }
+
+    pub fn wait_take(
+        &self,
+        worker_id: usize,
+        timeout: Option<Duration>,
+        shutdown: &AtomicBool,
+    ) -> Option<ParsedRequest> {
+        let slot = &self.slots[worker_id];
+        let mut st = self.state.lock();
+
+        if let Some(req) = st.queue.pop_front() {
+            return Some(req);
+        }
+        if shutdown.load(Ordering::Acquire) || slot.interrupt.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+
+        st.idle_stack.push(worker_id);
+        match timeout {
+            Some(dur) => {
+                let _ = slot.cv.wait_for(&mut st, dur);
+            }
+            None => {
+                slot.cv.wait(&mut st);
+            }
+        }
+        if let Some(pos) = st.idle_stack.iter().position(|&id| id == worker_id) {
+            st.idle_stack.swap_remove(pos);
+        }
+        slot.interrupt.store(false, Ordering::Release);
+        st.queue.pop_front()
+    }
+
+    #[inline]
+    pub fn wake_worker(&self, worker_id: usize) {
+        let slot = &self.slots[worker_id];
+        slot.interrupt.store(true, Ordering::SeqCst);
+        {
+            let _g = self.state.lock();
+        }
+        slot.cv.notify_one();
+    }
+
+    pub fn wake_all(&self) {
+        for slot in &self.slots {
+            slot.interrupt.store(true, Ordering::SeqCst);
+        }
+        {
+            let _g = self.state.lock();
+        }
+        for slot in &self.slots {
+            slot.cv.notify_one();
+        }
+    }
+}

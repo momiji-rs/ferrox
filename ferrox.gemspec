@@ -1,0 +1,36 @@
+# frozen_string_literal: true
+
+Gem::Specification.new do |spec|
+  spec.name = "ferrox"
+  spec.version = "0.0.1"
+  spec.authors = ["Lawrence Lin"]
+  spec.email = ["deduce@gmail.com"]
+  spec.homepage = "https://github.com/momiji-rs/ferrox"
+  spec.summary = "Thread-per-core Ractor-native Rack 3 server backed by Rust mio and a per-Ractor Fiber Scheduler"
+  spec.description = "Ferrox is an experimental Ruby 4.0+ Ractor-native Rack 3 web server powered by Rust (mio + httparse + mimalloc), featuring a built-in per-Ractor Fiber Scheduler and a zero-Ruby pre-Rack CORS engine."
+  spec.license = "MIT"
+  spec.required_ruby_version = ">= 4.0"
+
+  spec.metadata = {
+    "source_code_uri" => spec.homepage,
+    "bug_tracker_uri" => "#{spec.homepage}/issues",
+    "changelog_uri" => "#{spec.homepage}/blob/main/CHANGELOG.md",
+    "rubygems_mfa_required" => "true"
+  }
+
+  spec.files = Dir[
+    "lib/**/*.rb",
+    "crates/**/*.{rs,toml}",
+    "ext/**/*.{rs,rb,toml}",
+    "Cargo.toml",
+    "Cargo.lock",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE.txt"
+  ]
+  spec.require_paths = ["lib"]
+  spec.extensions = ["ext/ferrox/extconf.rb"]
+
+  spec.add_dependency "rack", ">= 3.0"
+  spec.add_dependency "rb_sys", "~> 0.9"
+end
