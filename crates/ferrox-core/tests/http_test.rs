@@ -504,7 +504,21 @@ fn serialization_helpers() {
         (403, "HTTP/1.1 403 Forbidden\r\n"),
         (404, "HTTP/1.1 404 Not Found\r\n"),
         (500, "HTTP/1.1 500 Internal Server Error\r\n"),
-        (418, "HTTP/1.1 418 OK\r\n"),
+        (301, "HTTP/1.1 301 Moved Permanently\r\n"),
+        (302, "HTTP/1.1 302 Found\r\n"),
+        (307, "HTTP/1.1 307 Temporary Redirect\r\n"),
+        (308, "HTTP/1.1 308 Permanent Redirect\r\n"),
+        (401, "HTTP/1.1 401 Unauthorized\r\n"),
+        (405, "HTTP/1.1 405 Method Not Allowed\r\n"),
+        (413, "HTTP/1.1 413 Content Too Large\r\n"),
+        (418, "HTTP/1.1 418 I'm a Teapot\r\n"),
+        (422, "HTTP/1.1 422 Unprocessable Content\r\n"),
+        (429, "HTTP/1.1 429 Too Many Requests\r\n"),
+        (431, "HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+        (502, "HTTP/1.1 502 Bad Gateway\r\n"),
+        (503, "HTTP/1.1 503 Service Unavailable\r\n"),
+        (504, "HTTP/1.1 504 Gateway Timeout\r\n"),
+        (599, "HTTP/1.1 599 \r\n"),
     ];
     for (code, expected) in status_cases {
         let mut out = Vec::new();

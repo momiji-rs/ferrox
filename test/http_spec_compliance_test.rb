@@ -234,4 +234,32 @@ class HttpSpecComplianceTest < Minitest::Test
       end
     end
   end
+
+  def test_http11_status_lines_use_rfc_reason_phrases_and_empty_unknown
+    expected = {
+      301 => "HTTP/1.1 301 Moved Permanently",
+      302 => "HTTP/1.1 302 Found",
+      422 => "HTTP/1.1 422 Unprocessable Content",
+      429 => "HTTP/1.1 429 Too Many Requests",
+      502 => "HTTP/1.1 502 Bad Gateway",
+      503 => "HTTP/1.1 503 Service Unavailable",
+      599 => "HTTP/1.1 599 "
+    }
+
+    %i[ractor threaded].each do |mode|
+      server = Ferrox::Server.new(self.class.compliance_app, host: "127.0.0.1", port: 0, workers: 1, mode: mode).start
+      begin
+        expected.each do |code, expected_line|
+          TCPSocket.open("127.0.0.1", server.port) do |sock|
+            sock.write("GET /status/#{code} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            line, _hdrs, body = read_h1_raw(sock)
+            assert_equal expected_line, line
+            assert_equal "s", body
+          end
+        end
+      ensure
+        server.stop
+      end
+    end
+  end
 end
