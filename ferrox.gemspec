@@ -2,7 +2,7 @@
 
 Gem::Specification.new do |spec|
   spec.name = "ferrox"
-  spec.version = "0.4.0"
+  spec.version = "0.5.0"
   spec.authors = ["Lawrence Lin"]
   spec.email = ["deduce@gmail.com"]
   spec.homepage = "https://github.com/momiji-rs/ferrox"

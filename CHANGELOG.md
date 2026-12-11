@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-11
+
+- **Streaming Backpressure across HTTP/1.1 & HTTP/2 (`#9`)**: Added bounded streaming flow control (`StreamControl` with 512 KiB high / 256 KiB low watermarks), GVL release during blocking backpressure waits, non-blocking Fiber wake-pipe parking when `Fiber.scheduler` is active, 128 KiB HTTP/2 outbound framing caps, and `IOError` wakeups on client disconnect or `RST_STREAM`.
+- **Configurable `max_body_size`, Tempfile Spill & Lingering `413` Close (`#5`)**: Changed default `max_body_size` to unlimited (configurable via DSL, `--max-body-size`, and Rackup handler) while keeping the 64 KiB header cap (`431`), added incremental 112 KiB request body spill to unlinked tempfiles backed by `Ferrox::FileInput` across HTTP/1.1 (`Content-Length` and `chunked`) and HTTP/2, and added lingering half-close drains after `413` responses.
+- **`Expect: 100-continue` Support (`#7`)**: Emits `HTTP/1.1 100 Continue` or HTTP/2 `:status: 100` for requests carrying `Expect: 100-continue` while the body is pending, rejects unsupported `Expect` tokens with `417 Expectation Failed`, and prioritizes `413` size limits before sending `100 Continue`.
+- **Activity-Based `body_timeout` & Configurable `shutdown_timeout` (`#6`, `#8`)**: Separated initial `header_timeout` from activity-reset `body_timeout` (`--body-timeout`) so slow but active uploads succeed while stalled bodies time out with `408`; unified `shutdown_timeout` (`--shutdown-timeout`, defaulting to `request_timeout`) across I/O shards and multi-process drains.
+- **Rails & Rackup Ergonomics, Non-Destructive `mode: :auto` & Fiber Scheduler Defaults (`#1`, `#2`, `#10`, `#11`)**: Fixed Fiber Scheduler GC segfault for blocked fibers without timeouts; disabled `fiber_scheduler` by default in `:threaded` mode with `--[no-]fiber-scheduler` CLI control; switched `mode: :auto` probing to non-destructive `Ferrox::Check.analyze` with `Ractor::Error` fallback; defaulted `Rackup::Handler::Ferrox` to `:threaded` under Rails with automatic `config/ferrox.rb` loading and actionable Ractor shareability error messages.
+- **HTTP & CGI Protocol Compliance (`#3`, `#4`, `#12`, `#13`)**: Populated `REMOTE_ADDR` from the accepted peer socket address, dropped request header names containing underscores to prevent CGI env key collisions, complied with RFC 9110 `HEAD` `Content-Length` semantics, and implemented the full RFC 9110 status reason phrase table (with empty reason phrase for unknown codes).
+- **Verification**: Verified 99 Rust tests across 14 suites (`cargo test`, 0 `clippy` warnings) and 236 Ruby runs (`4,514+` assertions, `bundle exec rake test` passing cleanly).
+
 ## [0.4.0] - 2026-12-11
 
 - **Hung-Worker Watchdog & RSS-Based Zero-Downtime Worker Rotation**: Added `worker_timeout` (`--worker-timeout`) to detect stalled/hung worker child processes and automatically replace them (`watchdog_kills`), and `max_worker_rss` (`--max-worker-rss`) to smoothly rotate memory-bloated child processes via zero-downtime replacement (`rss_rotations`), exposing `worker_rss_bytes` and `worker_last_heartbeat_age_ms` in `/stats` and Prometheus `/metrics`.
