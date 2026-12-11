@@ -15,6 +15,9 @@ module Rackup
       OPTION_SPECS = [
         [:host, :Host, :to_s],
         [:port, :Port, :Integer],
+        [:unix, nil, :to_s],
+        [:tls_cert, nil, :to_s],
+        [:tls_key, nil, :to_s],
         [:workers, :Workers, :Integer],
         [:mode, :Mode, :to_sym],
         [:max_connections, nil, :Integer],
@@ -45,6 +48,9 @@ module Rackup
         {
           "Host=HOST" => "Hostname to listen on (default: 127.0.0.1)",
           "Port=PORT" => "Port to listen on (default: 9292)",
+          "unix=PATH" => "Unix domain socket path to listen on",
+          "tls_cert=PATH" => "Path to PEM TLS certificate chain",
+          "tls_key=PATH" => "Path to PEM TLS private key",
           "Workers=N" => "Number of worker Ractors/threads (default: 8)",
           "Mode=MODE" => "Concurrency mode: ractor, threaded, or auto (default: ractor)",
           "max_connections=N" => "Maximum concurrent connections (default: 1024)",

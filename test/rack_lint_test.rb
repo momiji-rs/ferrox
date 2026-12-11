@@ -20,8 +20,10 @@ end
 # Make them Ractor-shareable so Rack::Lint can run directly inside worker Ractors.
 [Rack, Rack::Utils, Rack::Lint, Rack::Lint::Wrapper, Rack::Lint::Wrapper::StreamWrapper].each do |mod|
   mod.constants(false).each do |const_name|
+    next if mod.autoload?(const_name)
+
     val = mod.const_get(const_name)
-    next if val.is_a?(Module)
+    next if val.is_a?(Module) || val.is_a?(Proc)
 
     Ractor.make_shareable(val) unless Ractor.shareable?(val)
   end

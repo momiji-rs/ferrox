@@ -110,6 +110,25 @@ class CliAndRackupTest < Minitest::Test
     from_env = Ferrox::CLI.parse([], { "PORT" => "4567" })
     assert_equal 4567, from_env[:port]
     assert_equal "config.ru", from_env[:rackup_file]
+
+    unix_parsed = Ferrox::CLI.parse(
+      %w[-b unix:///tmp/ferrox-test.sock --tls-cert /tmp/cert.pem --tls-key /tmp/key.pem],
+      {}
+    )
+    assert_equal "/tmp/ferrox-test.sock", unix_parsed[:unix]
+    assert_equal "/tmp/cert.pem", unix_parsed[:tls_cert]
+    assert_equal "/tmp/key.pem", unix_parsed[:tls_key]
+
+    unix_flag = Ferrox::CLI.parse(%w[--unix /tmp/alt.sock], {})
+    assert_equal "/tmp/alt.sock", unix_flag[:unix]
+
+    tls_cfg = Ferrox::Configuration.new do
+      bind "unix:///tmp/dsl.sock"
+      tls cert: "/tmp/dsl-cert.pem", key: "/tmp/dsl-key.pem"
+    end
+    assert_equal "/tmp/dsl.sock", tls_cfg.to_h[:unix]
+    assert_equal "/tmp/dsl-cert.pem", tls_cfg.to_h[:tls_cert]
+    assert_equal "/tmp/dsl-key.pem", tls_cfg.to_h[:tls_key]
   end
 
   def test_cli_run_version_help_and_error_exits

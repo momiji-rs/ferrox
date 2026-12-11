@@ -470,3 +470,32 @@ pub fn write_error_response(err: ParseError, out: &mut Vec<u8>) {
     };
     out.extend_from_slice(head);
 }
+
+pub const FINAL_CHUNK: &[u8] = b"0\r\n\r\n";
+
+/// Encodes a non-empty HTTP/1.1 Transfer-Encoding chunk frame using a stack buffer.
+#[inline]
+pub fn write_chunk_frame(chunk: &[u8], out: &mut Vec<u8>) {
+    if chunk.is_empty() {
+        return;
+    }
+    let mut hex = [0u8; 16];
+    let mut pos = hex.len();
+    let mut n = chunk.len();
+    while n > 0 {
+        pos -= 1;
+        let digit = (n & 0xf) as u8;
+        hex[pos] = if digit < 10 {
+            b'0' + digit
+        } else {
+            b'a' + (digit - 10)
+        };
+        n >>= 4;
+    }
+    let len_bytes = &hex[pos..];
+    out.reserve(len_bytes.len() + 2 + chunk.len() + 2);
+    out.extend_from_slice(len_bytes);
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(chunk);
+    out.extend_from_slice(b"\r\n");
+}

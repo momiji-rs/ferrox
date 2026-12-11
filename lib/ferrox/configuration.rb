@@ -19,6 +19,13 @@ module Ferrox
       raise ArgumentError, "bind value cannot be empty" if str.empty?
 
       if str.match?(%r{\A[a-z][a-z0-9+.-]*://}i)
+        if str.start_with?("unix://")
+          path = str.delete_prefix("unix://")
+          raise ArgumentError, "unix socket path cannot be empty in #{value.inspect}" if path.empty?
+
+          return [:unix, path]
+        end
+
         raise ArgumentError, "unsupported bind scheme in #{value.inspect}" unless str.start_with?("tcp://")
 
         str = str.delete_prefix("tcp://")
@@ -82,9 +89,13 @@ module Ferrox
 
     def bind(host_or_url, port_num = nil)
       if port_num.nil?
-        parsed_host, parsed_port = self.class.parse_bind(host_or_url)
-        host(parsed_host)
-        port(parsed_port) if parsed_port
+        first, second = self.class.parse_bind(host_or_url)
+        if first == :unix
+          unix(second)
+        else
+          host(first)
+          port(second) if second
+        end
       else
         host(host_or_url)
         port(port_num)
@@ -156,6 +167,30 @@ module Ferrox
       return @options[:pidfile] if val.equal?(UNSET)
 
       @options[:pidfile] = val&.to_s
+    end
+
+    def unix(val = UNSET)
+      return @options[:unix] if val.equal?(UNSET)
+
+      @options[:unix] = val&.to_s
+    end
+
+    def tls_cert(val = UNSET)
+      return @options[:tls_cert] if val.equal?(UNSET)
+
+      @options[:tls_cert] = val&.to_s
+    end
+
+    def tls_key(val = UNSET)
+      return @options[:tls_key] if val.equal?(UNSET)
+
+      @options[:tls_key] = val&.to_s
+    end
+
+    def tls(cert:, key:)
+      tls_cert(cert)
+      tls_key(key)
+      self
     end
 
     def log_requests(val = UNSET)

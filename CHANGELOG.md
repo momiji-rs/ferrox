@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- True incremental Rack 3 response streaming (`#each` enumerables and callable `#call(stream)` SSE bodies via `Ferrox::ResponseStream`) with zero-allocation `Transfer-Encoding: chunked` framing, client disconnect detection, and `Rack::Lint` compliance.
+- Native non-blocking TLS termination via Rust `rustls` (`tls_cert:`, `tls_key:`, `--tls-cert`, `--tls-key`, `rack.url_scheme = "https"`).
+- Unix domain socket listener support (`unix:`, `-b unix:///path`, `--unix`) with stale socket cleanup and removal on stop.
 - Bounded dispatch queue backpressure (`queue_depth` -> `503 Service Unavailable`) and connection cap (`max_connections` -> `503`).
 - Non-blocking per-connection I/O shard timeouts: `header_timeout` (`408 Request Timeout`), `keepalive_timeout` (clean idle close), and generation-safe `request_timeout` (`504 Gateway Timeout`).
 - Live atomic server metrics (`Ferrox::Server#stats`, `#format_stats_line`, and `SIGUSR1` stats reporting), optional `log_requests`, `mode: :auto` fallback (`:ractor` -> `:threaded`), and safe `pidfile` ownership management.

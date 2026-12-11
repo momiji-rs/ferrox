@@ -1,4 +1,5 @@
 use crate::server::ServerState;
+use crate::transport::ConnStream;
 use ferrox_core::date::current_http_date;
 use ferrox_core::dispatch::{pack_req_id, ParsedRequest, ReadyResponse};
 use ferrox_core::http::{
@@ -7,7 +8,7 @@ use ferrox_core::http::{
 use mio::{Events, Interest, Poll, Token, Waker};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::io::{ErrorKind, Read, Write};
+use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ const MAX_LOCAL_BUFS: usize = 64;
 const MAX_RETAINED_CAP: usize = 64 * 1024;
 
 pub struct IoShardHandle {
-    pub new_conns: Mutex<VecDeque<mio::net::TcpStream>>,
+    pub new_conns: Mutex<VecDeque<ConnStream>>,
     pub resp_inbox: Mutex<VecDeque<ReadyResponse>>,
     pub sleeping: AtomicBool,
     pub pending: AtomicUsize,
@@ -39,7 +40,7 @@ impl IoShardHandle {
     }
 
     #[inline]
-    pub fn push_new_conn(&self, stream: mio::net::TcpStream) {
+    pub fn push_new_conn(&self, stream: ConnStream) {
         self.active_conns.fetch_add(1, Ordering::Relaxed);
         {
             self.new_conns.lock().push_back(stream);
@@ -67,36 +68,43 @@ enum ConnState {
     Reading,
     InFlight,
     Writing,
+    Streaming,
 }
 
 struct Conn {
-    stream: mio::net::TcpStream,
+    stream: ConnStream,
     gen: u16,
     read_buf: Vec<u8>,
     read_pos: usize,
     write_buf: Option<Vec<u8>>,
+    write_queue: VecDeque<Vec<u8>>,
     write_pos: usize,
     state: ConnState,
     state_since: Instant,
     served_requests: u64,
     keep_alive: bool,
     pending_read: bool,
+    stream_done: bool,
+    stream_closed: Option<Arc<AtomicBool>>,
 }
 
 impl Conn {
-    fn new(stream: mio::net::TcpStream, gen: u16, read_buf: Vec<u8>, now: Instant) -> Self {
+    fn new(stream: ConnStream, gen: u16, read_buf: Vec<u8>, now: Instant) -> Self {
         Self {
             stream,
             gen,
             read_buf,
             read_pos: 0,
             write_buf: None,
+            write_queue: VecDeque::new(),
             write_pos: 0,
             state: ConnState::Reading,
             state_since: now,
             served_requests: 0,
             keep_alive: true,
             pending_read: false,
+            stream_done: false,
+            stream_closed: None,
         }
     }
 }
@@ -121,7 +129,7 @@ struct ShardRunner {
     to_mark_readable: Vec<usize>,
     local_bufs: Vec<Vec<u8>>,
     scratch_resps: Vec<ReadyResponse>,
-    scratch_new_conns: Vec<mio::net::TcpStream>,
+    scratch_new_conns: Vec<ConnStream>,
     shutdown_deadline: Option<Instant>,
     sweep_interval: Option<Duration>,
     next_sweep: Instant,
@@ -360,32 +368,94 @@ impl ShardRunner {
         if count > 0 {
             self.handle.pending.fetch_sub(count, Ordering::SeqCst);
             for resp in resps.drain(..) {
-                let valid = match self.conns.get(resp.conn_id).and_then(|c| c.as_ref()) {
-                    Some(conn) => conn.gen == resp.gen && conn.state == ConnState::InFlight,
-                    None => false,
-                };
-                if !valid {
-                    self.put_buf(resp.buf);
-                    continue;
-                }
+                let state_opt = self
+                    .conns
+                    .get(resp.conn_id)
+                    .and_then(|c| c.as_ref())
+                    .filter(|c| c.gen == resp.gen)
+                    .map(|c| c.state);
 
-                self.server
-                    .stats
-                    .in_flight_requests
-                    .fetch_sub(1, Ordering::Relaxed);
-                let old = {
-                    let conn = self.conns[resp.conn_id].as_mut().unwrap();
-                    conn.state = ConnState::Writing;
-                    conn.state_since = Instant::now();
-                    let old = conn.write_buf.replace(resp.buf);
-                    conn.write_pos = 0;
-                    conn.keep_alive = resp.keep_alive;
-                    old
-                };
-                if let Some(old_buf) = old {
-                    self.put_buf(old_buf);
+                match state_opt {
+                    Some(ConnState::InFlight) if resp.abort => {
+                        self.put_buf(resp.buf);
+                        self.close_conn(resp.conn_id);
+                    }
+                    Some(ConnState::InFlight) if resp.is_final => {
+                        self.server
+                            .stats
+                            .in_flight_requests
+                            .fetch_sub(1, Ordering::Relaxed);
+                        let old = {
+                            let conn = self.conns[resp.conn_id].as_mut().unwrap();
+                            conn.state = ConnState::Writing;
+                            conn.state_since = Instant::now();
+                            let old = conn.write_buf.replace(resp.buf);
+                            conn.write_pos = 0;
+                            conn.keep_alive = resp.keep_alive;
+                            old
+                        };
+                        if let Some(old_buf) = old {
+                            self.put_buf(old_buf);
+                        }
+                        self.finish_write_or_arm(resp.conn_id);
+                    }
+                    Some(ConnState::InFlight) => {
+                        let resp_buf = resp.buf;
+                        let (old, empty_to_recycle) = {
+                            let conn = self.conns[resp.conn_id].as_mut().unwrap();
+                            conn.state = ConnState::Streaming;
+                            conn.state_since = Instant::now();
+                            conn.stream_done = false;
+                            conn.keep_alive = resp.keep_alive;
+                            conn.stream_closed = resp.stream_closed;
+                            conn.write_pos = 0;
+                            if resp_buf.is_empty() {
+                                (conn.write_buf.take(), Some(resp_buf))
+                            } else {
+                                (conn.write_buf.replace(resp_buf), None)
+                            }
+                        };
+                        if let Some(b) = empty_to_recycle {
+                            self.put_buf(b);
+                        }
+                        if let Some(old_buf) = old {
+                            self.put_buf(old_buf);
+                        }
+                        self.flush_streaming_conn(resp.conn_id);
+                    }
+                    Some(ConnState::Streaming) if resp.abort => {
+                        self.put_buf(resp.buf);
+                        self.close_conn(resp.conn_id);
+                    }
+                    Some(ConnState::Streaming) => {
+                        let resp_buf = resp.buf;
+                        let empty_to_recycle = {
+                            let conn = self.conns[resp.conn_id].as_mut().unwrap();
+                            conn.state_since = Instant::now();
+                            if resp.is_final {
+                                conn.stream_done = true;
+                            }
+                            if resp_buf.is_empty() {
+                                Some(resp_buf)
+                            } else {
+                                if conn.write_buf.is_none() {
+                                    conn.write_buf = Some(resp_buf);
+                                    conn.write_pos = 0;
+                                } else {
+                                    conn.write_queue.push_back(resp_buf);
+                                }
+                                None
+                            }
+                        };
+                        if let Some(b) = empty_to_recycle {
+                            self.put_buf(b);
+                        }
+                        self.flush_streaming_conn(resp.conn_id);
+                    }
+                    _ => {
+                        self.put_buf(resp.buf);
+                    }
                 }
-                self.finish_write_or_arm(resp.conn_id);
             }
         }
         self.scratch_resps = resps;
@@ -406,11 +476,14 @@ impl ShardRunner {
             let Some(conn) = self.conns.get(conn_id).and_then(|c| c.as_ref()) else {
                 continue;
             };
-            if event.is_error() {
+            if event.is_error() || (conn.state == ConnState::Streaming && event.is_write_closed()) {
                 self.to_close.push(conn_id);
                 continue;
             }
-            if (event.is_writable() || event.is_write_closed()) && conn.state == ConnState::Writing
+            if (event.is_writable() || event.is_write_closed())
+                && (conn.state == ConnState::Writing
+                    || conn.state == ConnState::Streaming
+                    || conn.stream.wants_write())
             {
                 self.to_write.push(conn_id);
             }
@@ -450,15 +523,21 @@ impl ShardRunner {
     fn close_conn(&mut self, conn_id: usize) {
         if let Some(slot) = self.conns.get_mut(conn_id) {
             if let Some(mut conn) = slot.take() {
-                if conn.state == ConnState::InFlight {
+                if conn.state == ConnState::InFlight || conn.state == ConnState::Streaming {
                     self.server
                         .stats
                         .in_flight_requests
                         .fetch_sub(1, Ordering::Relaxed);
                 }
+                if let Some(flag) = conn.stream_closed.take() {
+                    flag.store(true, Ordering::Release);
+                }
                 let _ = self.poll.registry().deregister(&mut conn.stream);
                 self.put_buf(conn.read_buf);
                 if let Some(wb) = conn.write_buf {
+                    self.put_buf(wb);
+                }
+                for wb in conn.write_queue.drain(..) {
                     self.put_buf(wb);
                 }
                 self.free_ids.push(conn_id);
@@ -501,6 +580,15 @@ impl ShardRunner {
                         self.to_timeout_504.push(conn_id);
                     }
                 }
+                ConnState::Streaming => {
+                    if request_ms > 0 && elapsed_ms >= request_ms {
+                        self.server
+                            .stats
+                            .requests_timed_out
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.to_close.push(conn_id);
+                    }
+                }
                 ConnState::Writing => {}
             }
         }
@@ -526,10 +614,120 @@ impl ShardRunner {
         }
     }
 
+    fn flush_streaming_conn(&mut self, conn_id: usize) {
+        loop {
+            let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) else {
+                return;
+            };
+            if conn.state != ConnState::Streaming {
+                return;
+            }
+            match flush_conn_write(conn) {
+                Ok(true) => {
+                    let recycled = conn.write_buf.take();
+                    conn.write_pos = 0;
+                    let next = conn.write_queue.pop_front();
+                    if let Some(next_buf) = next {
+                        conn.write_buf = Some(next_buf);
+                        if let Some(wb) = recycled {
+                            self.put_buf(wb);
+                        }
+                        continue;
+                    }
+                    if let Some(wb) = recycled {
+                        self.put_buf(wb);
+                    }
+                    let conn = self.conns[conn_id].as_mut().unwrap();
+                    match conn.stream.flush_tls() {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let _ = self.poll.registry().reregister(
+                                &mut conn.stream,
+                                Token(conn_id),
+                                Interest::READABLE | Interest::WRITABLE,
+                            );
+                            return;
+                        }
+                        Err(_) => {
+                            self.close_conn(conn_id);
+                            return;
+                        }
+                    }
+                    if conn.stream_done {
+                        self.server
+                            .stats
+                            .in_flight_requests
+                            .fetch_sub(1, Ordering::Relaxed);
+                        conn.state = ConnState::Reading;
+                        conn.stream_done = false;
+                        conn.stream_closed = None;
+                        if !conn.keep_alive || self.server.shutdown.load(Ordering::Relaxed) {
+                            self.close_conn(conn_id);
+                            return;
+                        }
+                        conn.state_since = Instant::now();
+                        let _ = self.poll.registry().reregister(
+                            &mut conn.stream,
+                            Token(conn_id),
+                            Interest::READABLE,
+                        );
+                        if conn.read_pos < conn.read_buf.len() || conn.pending_read {
+                            conn.pending_read = false;
+                            self.ready_queue.push_back(conn_id);
+                        }
+                        return;
+                    }
+                    let _ = self.poll.registry().reregister(
+                        &mut conn.stream,
+                        Token(conn_id),
+                        Interest::READABLE,
+                    );
+                    return;
+                }
+                Ok(false) => {
+                    let _ = self.poll.registry().reregister(
+                        &mut conn.stream,
+                        Token(conn_id),
+                        Interest::READABLE | Interest::WRITABLE,
+                    );
+                    return;
+                }
+                Err(()) => {
+                    self.close_conn(conn_id);
+                    return;
+                }
+            }
+        }
+    }
+
     fn flush_writing_conn(&mut self, conn_id: usize) {
+        let state = match self.conns.get(conn_id).and_then(|c| c.as_ref()) {
+            Some(c) => c.state,
+            None => return,
+        };
+        if state == ConnState::Streaming {
+            self.flush_streaming_conn(conn_id);
+            return;
+        }
         let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) else {
             return;
         };
+        if conn.state == ConnState::Reading {
+            if conn.stream.wants_write() {
+                match conn.stream.flush_tls() {
+                    Ok(true) => {
+                        let _ = self.poll.registry().reregister(
+                            &mut conn.stream,
+                            Token(conn_id),
+                            Interest::READABLE,
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(_) => self.close_conn(conn_id),
+                }
+            }
+            return;
+        }
         if conn.state != ConnState::Writing {
             return;
         }
@@ -624,7 +822,7 @@ impl ShardRunner {
         let mut eof = false;
         let mut read_any = false;
         loop {
-            match conn.stream.read(self.scratch_read_buf.as_mut()) {
+            match conn.stream.read_plain(self.scratch_read_buf.as_mut()) {
                 Ok(0) => {
                     eof = true;
                     break;
@@ -658,6 +856,12 @@ impl ShardRunner {
                 conn.read_pos = 0;
                 if eof {
                     self.close_conn(conn_id);
+                } else if conn.stream.wants_write() {
+                    let _ = self.poll.registry().reregister(
+                        &mut conn.stream,
+                        Token(conn_id),
+                        Interest::READABLE | Interest::WRITABLE,
+                    );
                 }
                 return;
             }
@@ -672,6 +876,12 @@ impl ShardRunner {
                     }
                     if eof {
                         self.close_conn(conn_id);
+                    } else if conn.stream.wants_write() {
+                        let _ = self.poll.registry().reregister(
+                            &mut conn.stream,
+                            Token(conn_id),
+                            Interest::READABLE | Interest::WRITABLE,
+                        );
                     }
                     return;
                 }
@@ -832,17 +1042,19 @@ impl ShardRunner {
 
 #[inline]
 fn flush_conn_write(conn: &mut Conn) -> Result<bool, ()> {
-    let Some(ref buf) = conn.write_buf else {
-        return Ok(true);
-    };
-    while conn.write_pos < buf.len() {
-        match conn.stream.write(&buf[conn.write_pos..]) {
-            Ok(0) => return Err(()),
-            Ok(n) => conn.write_pos += n,
-            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return Err(()),
+    if let Some(ref buf) = conn.write_buf {
+        while conn.write_pos < buf.len() {
+            match conn.stream.write_plain(&buf[conn.write_pos..]) {
+                Ok(0) => return Err(()),
+                Ok(n) => conn.write_pos += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return Err(()),
+            }
         }
     }
-    Ok(true)
+    match conn.stream.flush_tls() {
+        Ok(done) => Ok(done),
+        Err(_) => Err(()),
+    }
 }

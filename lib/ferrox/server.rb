@@ -36,6 +36,81 @@ module Ferrox
     INSTANCE = Ractor.make_shareable(new.freeze)
   end
 
+  class ResponseStream
+    def initialize(worker, cid)
+      @worker = worker
+      @cid = cid
+      @closed = false
+      @read_closed = false
+    end
+
+    def read(length = nil, outbuf = nil)
+      raise IOError, "closed stream" if @closed || @read_closed
+
+      EmptyInput::INSTANCE.read(length, outbuf)
+    end
+
+    def write(data)
+      raise IOError, "closed stream" if @closed
+
+      str = data.is_a?(String) ? data : data.to_s
+      return 0 if str.empty?
+
+      raise IOError, "broken pipe" unless @worker.stream_write(@cid, str)
+
+      str.bytesize
+    end
+
+    def <<(data)
+      write(data)
+      self
+    end
+
+    def puts(*args)
+      if args.empty?
+        write("\n")
+      else
+        args.each do |arg|
+          str = arg.is_a?(String) ? arg : arg.to_s
+          write(str.end_with?("\n") ? str : "#{str}\n")
+        end
+      end
+      nil
+    end
+
+    def flush
+      raise IOError, "closed stream" if @closed
+
+      self
+    end
+
+    def close_read
+      @read_closed = true
+      nil
+    end
+
+    def close_write
+      return nil if @closed
+
+      @closed = true
+      @worker.stream_finish(@cid, true)
+      nil
+    end
+    alias close close_write
+
+    def closed?
+      @closed
+    end
+
+    def abort!
+      return nil if @closed
+
+      @closed = true
+      @worker.stream_finish(@cid, false)
+      nil
+    end
+  end
+
   class Server
     ERROR_HEADERS = Ractor.make_shareable({ "content-type" => "text/plain" }.freeze)
     ERROR_BODY = Ractor.make_shareable(["Internal Server Error\n".freeze].freeze)
@@ -56,10 +131,13 @@ module Ferrox
       request_timeout: 30.0,
       queue_depth: 1024,
       pidfile: nil,
-      log_requests: false
+      log_requests: false,
+      unix: nil,
+      tls_cert: nil,
+      tls_key: nil
     }.freeze
 
-    attr_reader :host, :port, :workers, :mode, :pidfile
+    attr_reader :host, :port, :workers, :mode, :pidfile, :unix, :tls_cert, :tls_key
 
     def initialize(
       app,
@@ -76,6 +154,9 @@ module Ferrox
       queue_depth: UNSET,
       pidfile: UNSET,
       log_requests: UNSET,
+      unix: UNSET,
+      tls_cert: UNSET,
+      tls_key: UNSET,
       config_file: nil
     )
       cfg_opts = if config_file
@@ -117,12 +198,22 @@ module Ferrox
       @request_timeout = resolve.call(request_timeout, :request_timeout)
       @queue_depth = resolve.call(queue_depth, :queue_depth)
       @pidfile = resolve.call(pidfile, :pidfile)
+      @unix = resolve.call(unix, :unix)
+      @tls_cert = resolve.call(tls_cert, :tls_cert)
+      @tls_key = resolve.call(tls_key, :tls_key)
+      if @tls_cert.nil? ^ @tls_key.nil?
+        raise ArgumentError, "both tls_cert and tls_key must be provided together"
+      end
+
       @native_options = {
         max_connections: @max_connections,
         header_timeout: @header_timeout,
         keepalive_timeout: @keepalive_timeout,
         request_timeout: @request_timeout,
-        queue_depth: @queue_depth
+        queue_depth: @queue_depth,
+        unix: @unix,
+        tls_cert: @tls_cert,
+        tls_key: @tls_key
       }
       @pidfile_owned = false
       @started_at = nil
@@ -145,6 +236,10 @@ module Ferrox
       @threads = []
       @stop_mutex = Mutex.new
       @stop_thread = nil
+    end
+
+    def tls?
+      !@tls_cert.nil?
     end
 
     def start
@@ -269,10 +364,48 @@ module Ferrox
       chunks || first || EMPTY_STRING
     end
 
+    def self.stream_response(worker, cid, status, headers, body)
+      unless worker.stream_start(cid, status, headers)
+        body.close if body.respond_to?(:close)
+        return
+      end
+
+      stream = ResponseStream.new(worker, cid)
+      completed = false
+      begin
+        if !body.respond_to?(:each) && body.respond_to?(:call)
+          body.call(stream)
+        else
+          body.each do |chunk|
+            stream.write(chunk) unless chunk.nil? || chunk.empty?
+          end
+        end
+        completed = true
+      ensure
+        body.close if body.respond_to?(:close)
+        if completed
+          stream.close
+        else
+          stream.abort!
+        end
+      end
+    end
+
     def self.dispatch_request(worker, cid, env, app)
       status, headers, body = app.call(env)
-      payload = prepare_response_body(status, body, env["REQUEST_METHOD"] == "HEAD")
-      worker.respond(cid, status, headers, payload)
+      is_head = env["REQUEST_METHOD"] == "HEAD"
+      if is_head || status == 204 || status == 304
+        body.close if body.respond_to?(:close)
+        worker.respond(cid, status, headers, EMPTY_STRING)
+      elsif body.instance_of?(Array)
+        worker.respond(cid, status, headers, body)
+      elsif body.respond_to?(:to_ary)
+        payload = body.to_ary
+        body.close if body.respond_to?(:close)
+        worker.respond(cid, status, headers, payload)
+      else
+        stream_response(worker, cid, status, headers, body)
+      end
     rescue StandardError
       worker.respond(cid, 500, ERROR_HEADERS, ERROR_BODY)
     end
@@ -292,8 +425,20 @@ module Ferrox
             out_slot[1] = nil
             begin
               status, headers, body = app.call(env)
-              payload = prepare_response_body(status, body, env["REQUEST_METHOD"] == "HEAD")
-              res = worker.respond_and_take_one(cid, status, headers, payload, 50_000, out_slot)
+              is_head = env["REQUEST_METHOD"] == "HEAD"
+              if is_head || status == 204 || status == 304
+                body.close if body.respond_to?(:close)
+                res = worker.respond_and_take_one(cid, status, headers, EMPTY_STRING, 50_000, out_slot)
+              elsif body.instance_of?(Array)
+                res = worker.respond_and_take_one(cid, status, headers, body, 50_000, out_slot)
+              elsif body.respond_to?(:to_ary)
+                payload = body.to_ary
+                body.close if body.respond_to?(:close)
+                res = worker.respond_and_take_one(cid, status, headers, payload, 50_000, out_slot)
+              else
+                stream_response(worker, cid, status, headers, body)
+                res = worker.take_one_us(50_000, out_slot)
+              end
             rescue StandardError
               res = worker.respond_and_take_one(cid, 500, ERROR_HEADERS, ERROR_BODY, 50_000, out_slot)
             end

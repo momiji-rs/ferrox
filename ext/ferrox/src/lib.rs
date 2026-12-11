@@ -6,6 +6,7 @@ mod env_strings;
 mod gvl;
 mod io_shard;
 mod server;
+mod transport;
 mod worker;
 
 use magnus::{function, method, prelude::*, Error, Ruby};
@@ -40,6 +41,18 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     worker_class.define_method(
         "respond_and_take_one",
         method!(worker::NativeWorker::respond_and_take_one, 6),
+    )?;
+    worker_class.define_method(
+        "stream_start",
+        method!(worker::NativeWorker::stream_start, 3),
+    )?;
+    worker_class.define_method(
+        "stream_write",
+        method!(worker::NativeWorker::stream_write, 2),
+    )?;
+    worker_class.define_method(
+        "stream_finish",
+        method!(worker::NativeWorker::stream_finish, 2),
     )?;
     worker_class.define_method("wake", method!(worker::NativeWorker::wake, 0))?;
     worker_class.define_method(

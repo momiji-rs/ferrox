@@ -2,6 +2,7 @@ use crate::cors::PendingCors;
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_POOLED_BUFFERS: usize = 256;
@@ -129,7 +130,25 @@ pub struct ReadyResponse {
     pub conn_id: usize,
     pub gen: u16,
     pub keep_alive: bool,
+    pub is_final: bool,
+    pub abort: bool,
+    pub stream_closed: Option<Arc<AtomicBool>>,
     pub buf: Vec<u8>,
+}
+
+impl ReadyResponse {
+    #[inline]
+    pub fn single(conn_id: usize, gen: u16, keep_alive: bool, buf: Vec<u8>) -> Self {
+        Self {
+            conn_id,
+            gen,
+            keep_alive,
+            is_final: true,
+            abort: false,
+            stream_closed: None,
+            buf,
+        }
+    }
 }
 
 #[inline]

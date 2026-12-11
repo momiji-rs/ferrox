@@ -6,11 +6,11 @@ use ferrox_core::date::current_http_date;
 use ferrox_core::dispatch::{
     unpack_req_id, HeaderKeyKind, MethodKind, ParsedRequest, ReadyResponse,
 };
-use ferrox_core::http::{write_merged_vary, write_status_line};
+use ferrox_core::http::{write_chunk_frame, write_merged_vary, write_status_line, FINAL_CHUNK};
 use magnus::r_hash::ForEach;
 use magnus::{prelude::*, Error, RArray, RHash, RString, Ruby, Value};
 use std::cell::RefCell;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,10 @@ const MAX_RETAINED_CAP: usize = 64 * 1024;
 
 struct RequestMeta {
     keep_alive: bool,
+    http11: bool,
     is_head: bool,
+    chunked: bool,
+    stream_closed: Option<Arc<AtomicBool>>,
     pending_cors: Option<PendingCors>,
 }
 
@@ -144,11 +147,14 @@ impl NativeWorker {
         let req_id = req.req_id;
         let meta = RequestMeta {
             keep_alive: req.keep_alive,
+            http11: req.http11,
             is_head: req.is_head,
+            chunked: false,
+            stream_closed: None,
             pending_cors: req.pending_cors.take(),
         };
 
-        let env_res = build_rack_env(ruby, &req);
+        let env_res = build_rack_env(ruby, &req, self.server.tls_config.is_some());
         {
             let mut inner = self.inner.borrow_mut();
             inner.put_buf(&self.server, req.raw_buf);
@@ -186,115 +192,8 @@ impl NativeWorker {
         };
         write_buf.clear();
 
-        write_status_line(status, &mut write_buf);
-        current_http_date(|date_str| {
-            write_buf.extend_from_slice(b"date: ");
-            write_buf.extend_from_slice(date_str.as_bytes());
-            write_buf.extend_from_slice(b"\r\n");
-        });
-        if meta.keep_alive {
-            write_buf.extend_from_slice(b"connection: keep-alive\r\n");
-        } else {
-            write_buf.extend_from_slice(b"connection: close\r\n");
-        }
-
-        let mut saw_acao = false;
-        let mut saw_acac = false;
-        let mut saw_aceh = false;
-        let mut saw_content_length = false;
-        let mut existing_vary: Option<String> = None;
-        let has_cors = meta.pending_cors.is_some();
-
-        headers.foreach(|key: RString, val: Value| -> Result<ForEach, Error> {
-            if val.is_nil() {
-                return Ok(ForEach::Continue);
-            }
-            let kbytes = unsafe { key.as_slice() };
-            if kbytes.eq_ignore_ascii_case(b"connection")
-                || kbytes.eq_ignore_ascii_case(b"transfer-encoding")
-            {
-                return Ok(ForEach::Continue);
-            }
-            if kbytes.eq_ignore_ascii_case(b"content-length") {
-                saw_content_length = true;
-            } else if kbytes.eq_ignore_ascii_case(b"access-control-allow-origin") {
-                saw_acao = true;
-            } else if kbytes.eq_ignore_ascii_case(b"access-control-allow-credentials") {
-                saw_acac = true;
-            } else if kbytes.eq_ignore_ascii_case(b"access-control-expose-headers") {
-                saw_aceh = true;
-            } else if kbytes.eq_ignore_ascii_case(b"vary") && has_cors {
-                if let Some(vs) = RString::from_value(val) {
-                    let s = unsafe { std::str::from_utf8(vs.as_slice()) }
-                        .unwrap_or("")
-                        .to_string();
-                    existing_vary = Some(s);
-                    return Ok(ForEach::Continue);
-                }
-            }
-
-            if let Some(vs) = RString::from_value(val) {
-                let vbytes = unsafe { vs.as_slice() };
-                if !vbytes.contains(&b'\n') {
-                    write_buf.extend_from_slice(kbytes);
-                    write_buf.extend_from_slice(b": ");
-                    write_buf.extend_from_slice(vbytes);
-                    write_buf.extend_from_slice(b"\r\n");
-                } else {
-                    for line in vbytes.split(|&b| b == b'\n') {
-                        write_buf.extend_from_slice(kbytes);
-                        write_buf.extend_from_slice(b": ");
-                        write_buf.extend_from_slice(line);
-                        write_buf.extend_from_slice(b"\r\n");
-                    }
-                }
-            } else if let Some(arr) = RArray::from_value(val) {
-                for elem in unsafe { arr.as_slice() } {
-                    if let Some(vs) = RString::from_value(*elem) {
-                        let vbytes = unsafe { vs.as_slice() };
-                        write_buf.extend_from_slice(kbytes);
-                        write_buf.extend_from_slice(b": ");
-                        write_buf.extend_from_slice(vbytes);
-                        write_buf.extend_from_slice(b"\r\n");
-                    }
-                }
-            } else {
-                let vs = val.to_r_string()?;
-                let vbytes = unsafe { vs.as_slice() };
-                write_buf.extend_from_slice(kbytes);
-                write_buf.extend_from_slice(b": ");
-                write_buf.extend_from_slice(vbytes);
-                write_buf.extend_from_slice(b"\r\n");
-            }
-            Ok(ForEach::Continue)
-        })?;
-
-        if let Some(cors) = meta.pending_cors {
-            if let Some(acao) = cors.allow_origin {
-                if !saw_acao {
-                    write_buf.extend_from_slice(b"access-control-allow-origin: ");
-                    write_buf.extend_from_slice(acao.as_bytes());
-                    write_buf.extend_from_slice(b"\r\n");
-                }
-                if cors.credentials && !saw_acac {
-                    write_buf.extend_from_slice(b"access-control-allow-credentials: true\r\n");
-                }
-                if let Some(expose) = cors.expose_header {
-                    if !saw_aceh {
-                        write_buf.extend_from_slice(b"access-control-expose-headers: ");
-                        write_buf.extend_from_slice(expose.as_bytes());
-                        write_buf.extend_from_slice(b"\r\n");
-                    }
-                }
-            }
-            write_buf.extend_from_slice(b"vary: ");
-            if let Some(existing) = existing_vary {
-                write_merged_vary(&existing, &cors.vary, &mut write_buf);
-            } else {
-                write_buf.extend_from_slice(cors.vary.as_bytes());
-            }
-            write_buf.extend_from_slice(b"\r\n");
-        }
+        let (saw_content_length, _) =
+            write_response_head(status, headers, &meta, false, &mut write_buf)?;
 
         if status == 204 || status == 304 || meta.is_head {
             if meta.is_head && !saw_content_length {
@@ -365,14 +264,188 @@ impl NativeWorker {
 
         let (shard_id, gen, conn_id) = unpack_req_id(req_id);
         if let Some(shard) = self.server.io_shards.get(shard_id) {
+            shard.push_response(ReadyResponse::single(
+                conn_id,
+                gen,
+                meta.keep_alive,
+                write_buf,
+            ));
+        } else {
+            self.inner.borrow_mut().put_buf(&self.server, write_buf);
+        }
+        Ok(())
+    }
+
+    pub fn stream_start(
+        rb_self: &Self,
+        req_id: u64,
+        status: u16,
+        headers: RHash,
+    ) -> Result<bool, Error> {
+        let (meta_snapshot, mut write_buf) = {
+            let mut inner = rb_self.inner.borrow_mut();
+            let pos = inner
+                .in_flight_meta
+                .iter()
+                .position(|(id, _)| *id == req_id);
+            let Some(idx) = pos else {
+                return Ok(false);
+            };
+            let m = &inner.in_flight_meta[idx].1;
+            let snapshot = RequestMeta {
+                keep_alive: m.keep_alive,
+                http11: m.http11,
+                is_head: m.is_head,
+                chunked: false,
+                stream_closed: None,
+                pending_cors: m.pending_cors.clone(),
+            };
+            let buf = inner.take_buf(&rb_self.server);
+            (snapshot, buf)
+        };
+        write_buf.clear();
+
+        let (saw_content_length, effective_keep_alive) =
+            match write_response_head(status, headers, &meta_snapshot, true, &mut write_buf) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    rb_self
+                        .inner
+                        .borrow_mut()
+                        .put_buf(&rb_self.server, write_buf);
+                    return Err(e);
+                }
+            };
+
+        let chunked = meta_snapshot.http11 && !saw_content_length;
+        if chunked {
+            write_buf.extend_from_slice(b"transfer-encoding: chunked\r\n");
+        }
+        write_buf.extend_from_slice(b"\r\n");
+
+        let closed_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut inner = rb_self.inner.borrow_mut();
+            if let Some((_, m)) = inner
+                .in_flight_meta
+                .iter_mut()
+                .find(|(id, _)| *id == req_id)
+            {
+                m.chunked = chunked;
+                m.keep_alive = effective_keep_alive;
+                m.stream_closed = Some(Arc::clone(&closed_flag));
+            } else {
+                inner.put_buf(&rb_self.server, write_buf);
+                return Ok(false);
+            }
+        }
+
+        let (shard_id, gen, conn_id) = unpack_req_id(req_id);
+        if let Some(shard) = rb_self.server.io_shards.get(shard_id) {
+            shard.push_response(ReadyResponse {
+                conn_id,
+                gen,
+                keep_alive: effective_keep_alive,
+                is_final: false,
+                abort: false,
+                stream_closed: Some(closed_flag),
+                buf: write_buf,
+            });
+            Ok(true)
+        } else {
+            rb_self
+                .inner
+                .borrow_mut()
+                .put_buf(&rb_self.server, write_buf);
+            Ok(false)
+        }
+    }
+
+    pub fn stream_write(rb_self: &Self, req_id: u64, chunk: RString) -> Result<bool, Error> {
+        let (_chunked, keep_alive, write_buf) = {
+            let mut inner = rb_self.inner.borrow_mut();
+            let Some((_, meta)) = inner.in_flight_meta.iter().find(|(id, _)| *id == req_id) else {
+                return Ok(false);
+            };
+            if meta
+                .stream_closed
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire))
+            {
+                return Ok(false);
+            }
+            let chunked = meta.chunked;
+            let keep_alive = meta.keep_alive;
+            let slice = unsafe { chunk.as_slice() };
+            if slice.is_empty() {
+                return Ok(true);
+            }
+            let mut buf = inner.take_buf(&rb_self.server);
+            buf.clear();
+            if chunked {
+                write_chunk_frame(slice, &mut buf);
+            } else {
+                buf.extend_from_slice(slice);
+            }
+            (chunked, keep_alive, buf)
+        };
+
+        let (shard_id, gen, conn_id) = unpack_req_id(req_id);
+        if let Some(shard) = rb_self.server.io_shards.get(shard_id) {
+            shard.push_response(ReadyResponse {
+                conn_id,
+                gen,
+                keep_alive,
+                is_final: false,
+                abort: false,
+                stream_closed: None,
+                buf: write_buf,
+            });
+            Ok(true)
+        } else {
+            rb_self
+                .inner
+                .borrow_mut()
+                .put_buf(&rb_self.server, write_buf);
+            Ok(false)
+        }
+    }
+
+    pub fn stream_finish(rb_self: &Self, req_id: u64, clean: bool) -> Result<(), Error> {
+        let (meta, write_buf) = {
+            let mut inner = rb_self.inner.borrow_mut();
+            let pos = inner
+                .in_flight_meta
+                .iter()
+                .position(|(id, _)| *id == req_id);
+            let Some(idx) = pos else {
+                return Ok(());
+            };
+            let meta = inner.in_flight_meta.swap_remove(idx).1;
+            let mut buf = inner.take_buf(&rb_self.server);
+            buf.clear();
+            if clean && meta.chunked {
+                buf.extend_from_slice(FINAL_CHUNK);
+            }
+            (meta, buf)
+        };
+
+        let (shard_id, gen, conn_id) = unpack_req_id(req_id);
+        if let Some(shard) = rb_self.server.io_shards.get(shard_id) {
             shard.push_response(ReadyResponse {
                 conn_id,
                 gen,
                 keep_alive: meta.keep_alive,
+                is_final: true,
+                abort: !clean,
+                stream_closed: None,
                 buf: write_buf,
             });
         } else {
-            self.inner.borrow_mut().put_buf(&self.server, write_buf);
+            rb_self
+                .inner
+                .borrow_mut()
+                .put_buf(&rb_self.server, write_buf);
         }
         Ok(())
     }
@@ -424,6 +497,133 @@ impl NativeWorker {
 }
 
 #[inline]
+fn write_response_head(
+    status: u16,
+    headers: RHash,
+    meta: &RequestMeta,
+    is_streaming: bool,
+    write_buf: &mut Vec<u8>,
+) -> Result<(bool, bool), Error> {
+    write_status_line(status, write_buf);
+    current_http_date(|date_str| {
+        write_buf.extend_from_slice(b"date: ");
+        write_buf.extend_from_slice(date_str.as_bytes());
+        write_buf.extend_from_slice(b"\r\n");
+    });
+
+    let mut saw_acao = false;
+    let mut saw_acac = false;
+    let mut saw_aceh = false;
+    let mut saw_content_length = false;
+    let mut existing_vary: Option<String> = None;
+    let has_cors = meta.pending_cors.is_some();
+
+    headers.foreach(|key: RString, val: Value| -> Result<ForEach, Error> {
+        if val.is_nil() {
+            return Ok(ForEach::Continue);
+        }
+        let kbytes = unsafe { key.as_slice() };
+        if kbytes.eq_ignore_ascii_case(b"connection")
+            || kbytes.eq_ignore_ascii_case(b"transfer-encoding")
+        {
+            return Ok(ForEach::Continue);
+        }
+        if kbytes.eq_ignore_ascii_case(b"content-length") {
+            saw_content_length = true;
+        } else if kbytes.eq_ignore_ascii_case(b"access-control-allow-origin") {
+            saw_acao = true;
+        } else if kbytes.eq_ignore_ascii_case(b"access-control-allow-credentials") {
+            saw_acac = true;
+        } else if kbytes.eq_ignore_ascii_case(b"access-control-expose-headers") {
+            saw_aceh = true;
+        } else if kbytes.eq_ignore_ascii_case(b"vary") && has_cors {
+            if let Some(vs) = RString::from_value(val) {
+                let s = unsafe { std::str::from_utf8(vs.as_slice()) }
+                    .unwrap_or("")
+                    .to_string();
+                existing_vary = Some(s);
+                return Ok(ForEach::Continue);
+            }
+        }
+
+        if let Some(vs) = RString::from_value(val) {
+            let vbytes = unsafe { vs.as_slice() };
+            if !vbytes.contains(&b'\n') {
+                write_buf.extend_from_slice(kbytes);
+                write_buf.extend_from_slice(b": ");
+                write_buf.extend_from_slice(vbytes);
+                write_buf.extend_from_slice(b"\r\n");
+            } else {
+                for line in vbytes.split(|&b| b == b'\n') {
+                    write_buf.extend_from_slice(kbytes);
+                    write_buf.extend_from_slice(b": ");
+                    write_buf.extend_from_slice(line);
+                    write_buf.extend_from_slice(b"\r\n");
+                }
+            }
+        } else if let Some(arr) = RArray::from_value(val) {
+            for elem in unsafe { arr.as_slice() } {
+                if let Some(vs) = RString::from_value(*elem) {
+                    let vbytes = unsafe { vs.as_slice() };
+                    write_buf.extend_from_slice(kbytes);
+                    write_buf.extend_from_slice(b": ");
+                    write_buf.extend_from_slice(vbytes);
+                    write_buf.extend_from_slice(b"\r\n");
+                }
+            }
+        } else {
+            let vs = val.to_r_string()?;
+            let vbytes = unsafe { vs.as_slice() };
+            write_buf.extend_from_slice(kbytes);
+            write_buf.extend_from_slice(b": ");
+            write_buf.extend_from_slice(vbytes);
+            write_buf.extend_from_slice(b"\r\n");
+        }
+        Ok(ForEach::Continue)
+    })?;
+
+    let effective_keep_alive = if is_streaming && !meta.http11 && !saw_content_length {
+        false
+    } else {
+        meta.keep_alive
+    };
+    if effective_keep_alive {
+        write_buf.extend_from_slice(b"connection: keep-alive\r\n");
+    } else {
+        write_buf.extend_from_slice(b"connection: close\r\n");
+    }
+
+    if let Some(ref cors) = meta.pending_cors {
+        if let Some(ref acao) = cors.allow_origin {
+            if !saw_acao {
+                write_buf.extend_from_slice(b"access-control-allow-origin: ");
+                write_buf.extend_from_slice(acao.as_bytes());
+                write_buf.extend_from_slice(b"\r\n");
+            }
+            if cors.credentials && !saw_acac {
+                write_buf.extend_from_slice(b"access-control-allow-credentials: true\r\n");
+            }
+            if let Some(ref expose) = cors.expose_header {
+                if !saw_aceh {
+                    write_buf.extend_from_slice(b"access-control-expose-headers: ");
+                    write_buf.extend_from_slice(expose.as_bytes());
+                    write_buf.extend_from_slice(b"\r\n");
+                }
+            }
+        }
+        write_buf.extend_from_slice(b"vary: ");
+        if let Some(existing) = existing_vary {
+            write_merged_vary(&existing, &cors.vary, write_buf);
+        } else {
+            write_buf.extend_from_slice(cors.vary.as_bytes());
+        }
+        write_buf.extend_from_slice(b"\r\n");
+    }
+
+    Ok((saw_content_length, effective_keep_alive))
+}
+
+#[inline]
 fn set_or_merge_known(
     ruby: &Ruby,
     env: RHash,
@@ -463,7 +663,7 @@ fn merge_env_header(
     env.aset(key, new_val)
 }
 
-fn build_rack_env(ruby: &Ruby, req: &ParsedRequest) -> Result<RHash, Error> {
+fn build_rack_env(ruby: &Ruby, req: &ParsedRequest, is_tls: bool) -> Result<RHash, Error> {
     let es = env_strings::get();
     let raw = &req.raw_buf;
     let header_slice = req.headers.as_slice();
@@ -515,7 +715,11 @@ fn build_rack_env(ruby: &Ruby, req: &ParsedRequest) -> Result<RHash, Error> {
     )?;
     env.aset(
         ruby.get_inner(es.k_rack_url_scheme),
-        ruby.get_inner(es.v_http),
+        if is_tls {
+            ruby.get_inner(es.v_https)
+        } else {
+            ruby.get_inner(es.v_http)
+        },
     )?;
     env.aset(
         ruby.get_inner(es.k_rack_errors),

@@ -1,0 +1,305 @@
+use mio::event::Source;
+use mio::{Interest, Registry, Token};
+#[allow(deprecated)]
+use rustls::crypto::ring::default_provider;
+use rustls::{ServerConfig, ServerConnection};
+use std::fs::File;
+use std::io::{self, BufReader, ErrorKind, Read, Write};
+use std::sync::Arc;
+
+pub enum Listener {
+    Tcp(mio::net::TcpListener),
+    #[cfg(unix)]
+    Unix(mio::net::UnixListener),
+}
+
+impl Listener {
+    pub fn accept(&self) -> io::Result<RawStream> {
+        match self {
+            Listener::Tcp(l) => l.accept().map(|(s, _)| RawStream::Tcp(s)),
+            #[cfg(unix)]
+            Listener::Unix(l) => l.accept().map(|(s, _)| RawStream::Unix(s)),
+        }
+    }
+}
+
+impl Source for Listener {
+    fn register(
+        &mut self,
+        registry: &Registry,
+        token: Token,
+        interests: Interest,
+    ) -> io::Result<()> {
+        match self {
+            Listener::Tcp(l) => l.register(registry, token, interests),
+            #[cfg(unix)]
+            Listener::Unix(l) => l.register(registry, token, interests),
+        }
+    }
+
+    fn reregister(
+        &mut self,
+        registry: &Registry,
+        token: Token,
+        interests: Interest,
+    ) -> io::Result<()> {
+        match self {
+            Listener::Tcp(l) => l.reregister(registry, token, interests),
+            #[cfg(unix)]
+            Listener::Unix(l) => l.reregister(registry, token, interests),
+        }
+    }
+
+    fn deregister(&mut self, registry: &Registry) -> io::Result<()> {
+        match self {
+            Listener::Tcp(l) => l.deregister(registry),
+            #[cfg(unix)]
+            Listener::Unix(l) => l.deregister(registry),
+        }
+    }
+}
+
+pub enum RawStream {
+    Tcp(mio::net::TcpStream),
+    #[cfg(unix)]
+    Unix(mio::net::UnixStream),
+}
+
+impl RawStream {
+    #[inline]
+    pub fn set_nodelay(&self, nodelay: bool) {
+        match self {
+            RawStream::Tcp(s) => {
+                let _ = s.set_nodelay(nodelay);
+            }
+            #[cfg(unix)]
+            RawStream::Unix(_) => {}
+        }
+    }
+}
+
+impl Read for RawStream {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            RawStream::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            RawStream::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for RawStream {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            RawStream::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            RawStream::Unix(s) => s.write(buf),
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            RawStream::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            RawStream::Unix(s) => s.flush(),
+        }
+    }
+}
+
+impl Source for RawStream {
+    fn register(
+        &mut self,
+        registry: &Registry,
+        token: Token,
+        interests: Interest,
+    ) -> io::Result<()> {
+        match self {
+            RawStream::Tcp(s) => s.register(registry, token, interests),
+            #[cfg(unix)]
+            RawStream::Unix(s) => s.register(registry, token, interests),
+        }
+    }
+
+    fn reregister(
+        &mut self,
+        registry: &Registry,
+        token: Token,
+        interests: Interest,
+    ) -> io::Result<()> {
+        match self {
+            RawStream::Tcp(s) => s.reregister(registry, token, interests),
+            #[cfg(unix)]
+            RawStream::Unix(s) => s.reregister(registry, token, interests),
+        }
+    }
+
+    fn deregister(&mut self, registry: &Registry) -> io::Result<()> {
+        match self {
+            RawStream::Tcp(s) => s.deregister(registry),
+            #[cfg(unix)]
+            RawStream::Unix(s) => s.deregister(registry),
+        }
+    }
+}
+
+pub enum ConnStream {
+    Plain(RawStream),
+    Tls {
+        io: RawStream,
+        tls: Box<ServerConnection>,
+    },
+}
+
+impl ConnStream {
+    #[inline]
+    pub fn wants_write(&self) -> bool {
+        match self {
+            ConnStream::Plain(_) => false,
+            ConnStream::Tls { tls, .. } => tls.wants_write(),
+        }
+    }
+
+    #[inline]
+    fn flush_tls_pair(io: &mut RawStream, tls: &mut ServerConnection) -> io::Result<bool> {
+        while tls.wants_write() {
+            match tls.write_tls(io) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        ErrorKind::WriteZero,
+                        "tls write_tls returned 0",
+                    ))
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
+    }
+
+    #[inline]
+    pub fn flush_tls(&mut self) -> io::Result<bool> {
+        match self {
+            ConnStream::Plain(_) => Ok(true),
+            ConnStream::Tls { io, tls } => Self::flush_tls_pair(io, tls),
+        }
+    }
+
+    #[inline]
+    pub fn read_plain(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            ConnStream::Plain(io) => io.read(buf),
+            ConnStream::Tls { io, tls } => {
+                match tls.reader().read(buf) {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+
+                loop {
+                    match tls.read_tls(io) {
+                        Ok(0) => return Ok(0),
+                        Ok(_) => {
+                            tls.process_new_packets()
+                                .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+                            Self::flush_tls_pair(io, tls)?;
+                            match tls.reader().read(buf) {
+                                Ok(n) => return Ok(n),
+                                Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            Self::flush_tls_pair(io, tls)?;
+                            return Err(io::Error::from(ErrorKind::WouldBlock));
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn write_plain(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            ConnStream::Plain(io) => io.write(buf),
+            ConnStream::Tls { io, tls } => {
+                if buf.is_empty() {
+                    Self::flush_tls_pair(io, tls)?;
+                    return Ok(0);
+                }
+                let n = tls.writer().write(buf)?;
+                Self::flush_tls_pair(io, tls)?;
+                Ok(n)
+            }
+        }
+    }
+}
+
+impl Source for ConnStream {
+    fn register(
+        &mut self,
+        registry: &Registry,
+        token: Token,
+        interests: Interest,
+    ) -> io::Result<()> {
+        match self {
+            ConnStream::Plain(io) => io.register(registry, token, interests),
+            ConnStream::Tls { io, .. } => io.register(registry, token, interests),
+        }
+    }
+
+    fn reregister(
+        &mut self,
+        registry: &Registry,
+        token: Token,
+        interests: Interest,
+    ) -> io::Result<()> {
+        match self {
+            ConnStream::Plain(io) => io.reregister(registry, token, interests),
+            ConnStream::Tls { io, .. } => io.reregister(registry, token, interests),
+        }
+    }
+
+    fn deregister(&mut self, registry: &Registry) -> io::Result<()> {
+        match self {
+            ConnStream::Plain(io) => io.deregister(registry),
+            ConnStream::Tls { io, .. } => io.deregister(registry),
+        }
+    }
+}
+
+#[allow(deprecated)]
+pub fn load_tls_config(cert_path: &str, key_path: &str) -> Result<Arc<ServerConfig>, String> {
+    let cert_file =
+        File::open(cert_path).map_err(|e| format!("Failed to open tls_cert {cert_path}: {e}"))?;
+    let mut cert_reader = BufReader::new(cert_file);
+    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Failed to parse tls_cert {cert_path}: {e}"))?;
+    if certs.is_empty() {
+        return Err(format!("No certificates found in tls_cert {cert_path}"));
+    }
+
+    let key_file =
+        File::open(key_path).map_err(|e| format!("Failed to open tls_key {key_path}: {e}"))?;
+    let mut key_reader = BufReader::new(key_file);
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|e| format!("Failed to parse tls_key {key_path}: {e}"))?
+        .ok_or_else(|| format!("No private key found in tls_key {key_path}"))?;
+
+    let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS protocol config failed: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("TLS certificate/key mismatch: {e}"))?;
+
+    Ok(Arc::new(config))
+}

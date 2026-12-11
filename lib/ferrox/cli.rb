@@ -9,6 +9,9 @@ module Ferrox
     SERVER_OPTION_KEYS = %i[
       host
       port
+      unix
+      tls_cert
+      tls_key
       workers
       mode
       fiber_scheduler
@@ -30,10 +33,26 @@ module Ferrox
       parser = OptionParser.new do |opts|
         opts.banner = "Usage: ferrox [options] [rackup_file]"
 
-        opts.on("-b", "--bind HOST_OR_URL", "Bind host or URL (tcp://host:port, host:port, or host)") do |val|
-          parsed_host, parsed_port = Ferrox::Configuration.parse_bind(val)
-          options[:host] = parsed_host
-          options[:port] = parsed_port if parsed_port
+        opts.on("-b", "--bind HOST_OR_URL", "Bind host or URL (tcp://host:port, unix:///path, host:port, or host)") do |val|
+          first, second = Ferrox::Configuration.parse_bind(val)
+          if first == :unix
+            options[:unix] = second
+          else
+            options[:host] = first
+            options[:port] = second if second
+          end
+        end
+
+        opts.on("--unix PATH", "Unix domain socket path to listen on") do |val|
+          options[:unix] = val
+        end
+
+        opts.on("--tls-cert PATH", "Path to PEM TLS certificate chain") do |val|
+          options[:tls_cert] = val
+        end
+
+        opts.on("--tls-key PATH", "Path to PEM TLS private key") do |val|
+          options[:tls_key] = val
         end
 
         opts.on("-o", "--host HOST", "Host to listen on (default: 127.0.0.1)") do |val|
