@@ -8,6 +8,7 @@ module Ferrox
       @min_deadline = nil
       @ready = []
       @waiting_ios = []
+      @blocked = {}.compare_by_identity
       @batch_pending = false
     end
 
@@ -17,7 +18,13 @@ module Ferrox
 
     def kernel_sleep(duration = nil)
       if duration.nil?
-        Fiber.yield
+        fiber = Fiber.current
+        @blocked[fiber] = true
+        begin
+          Fiber.yield
+        ensure
+          @blocked.delete(fiber)
+        end
         return
       end
 
@@ -29,9 +36,14 @@ module Ferrox
       end
 
       deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + secs
-      @timers << [deadline, Fiber.current]
+      timer_entry = [deadline, Fiber.current, true]
+      @timers << timer_entry
       @min_deadline = deadline if @min_deadline.nil? || deadline < @min_deadline
-      Fiber.yield
+      begin
+        Fiber.yield
+      ensure
+        timer_entry[2] = false
+      end
     end
 
     def io_wait(io, events, timeout)
@@ -41,12 +53,21 @@ module Ferrox
     end
 
     def block(_blocker, timeout = nil)
+      fiber = Fiber.current
+      @blocked[fiber] = true
+      timer_entry = nil
       if timeout
         deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout.to_f
-        @timers << [deadline, Fiber.current]
+        timer_entry = [deadline, fiber, true]
+        @timers << timer_entry
         @min_deadline = deadline if @min_deadline.nil? || deadline < @min_deadline
       end
-      Fiber.yield
+      begin
+        Fiber.yield
+      ensure
+        @blocked.delete(fiber)
+        timer_entry[2] = false if timer_entry
+      end
     end
 
     def unblock(_blocker, fiber)
@@ -59,7 +80,7 @@ module Ferrox
     end
 
     def has_pending?
-      @batch_pending || !@timers.empty? || !@ready.empty? || !@waiting_ios.empty?
+      @batch_pending || !@timers.empty? || !@ready.empty? || !@waiting_ios.empty? || !@blocked.empty?
     end
 
     def next_timeout_us(default_us = 50_000)
@@ -93,6 +114,8 @@ module Ferrox
           new_min = nil
 
           @timers.each do |entry|
+            next unless entry[2]
+
             d = entry[0]
             if d <= now
               @ready << entry[1]
