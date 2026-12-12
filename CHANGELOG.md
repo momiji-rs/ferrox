@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-12
+
+- **Opt-in Native HTTP/3 over QUIC (`http3: true` / `--http3` / `ssl_bind(..., http3: true)`)**: Added an RFC 9114 + RFC 9204 QPACK sans-I/O state machine (`crates/ferrox-core/src/h3.rs`), `quinn-proto` + `rustls` TLS 1.3 (`ALPN: h3`) UDP shards (`ext/ferrox/src/h3_shard.rs`), `Ferrox::Native::H3Client`, automatic `Alt-Svc: h3=":<port>"; ma=86400` advertisement on companion TLS listeners, `103 Early Hints`, request/response trailers, opt-in full-duplex `stream_input`, multi-cert SNI, mTLS (`SSL_CLIENT_VERIFY`), Pre-Rack Rust CORS, JSON/CLF access logs, and multi-process cluster `h3_ports` (`SO_REUSEPORT`).
+- **Opt-in Full-Duplex Streaming `rack.input` (`stream_input: true` / `--stream-input`)**: Added `Ferrox::StreamInput` with bounded high/low-water backpressure (`crates/ferrox-core/src/body_stream.rs`), HTTP/1.1 pause/resume, HTTP/2 per-stream `WINDOW_UPDATE` withholding/replenishment, Fiber Scheduler wakeup pipe, and `StreamInput#trailers`, preserving zero overhead when disabled by default.
+- **RFC 9110 / 9112 / 9113 HTTP/1.1 & HTTP/2 Request and Response Trailers**: Added `env["rack.trailers"]`, `env["rack.response_trailers"]`, enumerable `body.trailers`, `ResponseStream#write_trailers`, and `ResponseStream#close(trailers:)` with RFC 9110 §6.5.1 forbidden trailer filtering.
+- **Per-Listener `ssl_bind` & Multi-Certificate SNI**: Added `ssl_bind` / `ssl://` listeners alongside plaintext `tcp://` and `unix://` binds, and exact + single-label wildcard multi-certificate SNI (`sni:`) powered by `rustls::server::ResolvesServerCert`.
+- **Native Rust Async Structured Access Logger (`access_log`)**: Added lock-free batched async access logging in `:json`, `:clf`, `:combined`, and `:text` formats with `reopen_logs` / `SIGHUP` logrotate support.
+- **Lightweight Plugin System & Sidecar Process Supervisor**: Added `Ferrox::Plugin` (`plugin :solid_queue`, `plugin :tmp_restart`, custom `Ferrox::Plugin.create`) and `supervise` sidecar process supervision with crash-backoff respawn and clean `SIGTERM` teardown.
+- **HTTP/2 + TLS Graceful Shutdown, `state_path` Ordering & Chaos Soak Hardening**: Flushed HTTP/2 `GOAWAY(NO_ERROR)` and TLS `close_notify` cleanly before closing sockets during shutdown/refork, added a 50ms grace window for freshly accepted HTTP/2 connections, wrote `state_path` prior to publishing scaled process counts to Control Plane `/stats`, extended `--tls` soak with live HTTP/3 (`QUIC`) traffic, and hardened TLS/mTLS tests for OpenSSL 3.2+/4.0.
+- **Verification**: Verified 129 Rust tests across 19 suites (`cargo test`, 0 `clippy` warnings) and 300 Ruby runs (`6,046+` assertions, `bundle exec rake test` passing cleanly across Linux & macOS CI).
+
 ## [0.6.0] - 2026-12-11
 
 - **`ferroxctl` / `ferrox ctl` CLI & `state_path` Lifecycle**: Added `state_path` (`-S` / `--state`, `0600` JSON metadata with resolved ephemeral control ports, tokens, binds, and PID lifecycle ownership), `Server#halt`, Control Plane `POST /stop` & `POST /halt`, and the standalone `ferroxctl` / `ferrox ctl` operational CLI (`status`, `stats`, `metrics`, `phased-restart`, `hot-restart`, `refork`, `scale`, `add-worker`, `remove-worker`, `stop`, `halt`).
