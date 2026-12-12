@@ -25,6 +25,7 @@ jobs:
   ruby:
     name: Ruby 4.0 (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -43,6 +44,7 @@ jobs:
       - name: Run Ruby test suite with coverage
         env:
           COVERAGE: "1"
+          TESTOPTS: "--verbose"
         run: bundle exec rake test
       - name: Verify source gem packaging
         run: gem build ferrox.gemspec && rm -f ferrox-*.gem
