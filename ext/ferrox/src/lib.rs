@@ -80,6 +80,10 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
         function!(server::server_bound_ports, 1),
     )?;
     native.define_singleton_method("server_stop", function!(server::server_stop, 1))?;
+    native.define_singleton_method(
+        "server_reopen_access_log",
+        function!(server::server_reopen_access_log, 1),
+    )?;
     native.define_singleton_method("record_respawn", function!(server::record_respawn, 1))?;
     native.define_singleton_method("mark_draining", function!(server::mark_draining, 1))?;
     native.define_singleton_method(

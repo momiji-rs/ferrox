@@ -44,6 +44,8 @@ module Ferrox
       restart_command
       restart_file
       log_requests
+      access_log
+      access_log_format
       config_file
     ].freeze
 
@@ -81,6 +83,8 @@ module Ferrox
               --worker-timeout SEC         Kill and replace hung child worker processes after SEC seconds
               --max-worker-rss SIZE        Gracefully rotate child worker process above SIZE (e.g. 512MB)
               --[no-]log-requests          Log each request to stderr
+              --access-log TARGET          Native Rust async access log (path, stdout, or stderr)
+              --access-log-format FORMAT   Access log format: json, clf, combined, or text (default: json)
               --[no-]fiber-scheduler       Enable per-worker Fiber Scheduler (default: on in :ractor, off in :threaded)
               --restart-file PATH          Touch PATH (e.g. tmp/restart.txt) to trigger automatic reload
               --[no-]early-hints           Enable Rack 103 Early Hints (env["rack.early_hints"])
@@ -136,6 +140,8 @@ module Ferrox
       --worker-timeout
       --max-worker-rss
       --restart-file
+      --access-log
+      --access-log-format
     ].freeze
 
     def self.parse(argv, env = ENV)
@@ -383,6 +389,10 @@ module Ferrox
         options[:max_worker_rss] = Ferrox::Configuration.validate_byte_size("max_worker_rss", val)
       when "--restart-file"
         options[:restart_file] = val
+      when "--access-log"
+        options[:access_log] = Ferrox::Configuration.validate_access_log(val)
+      when "--access-log-format"
+        options[:access_log_format] = Ferrox::Configuration.validate_access_log_format(val)
       end
     end
     private_class_method :apply_option

@@ -1,8 +1,11 @@
 use crate::server::ServerState;
 use crate::transport::ConnStream;
+use ferrox_core::access_log::{format_access_log, AccessLogRecord};
 use ferrox_core::body::{BodyBuffer, FinishedBody, BODY_SPILL_THRESHOLD};
 use ferrox_core::date::current_http_date;
-use ferrox_core::dispatch::{pack_req_id, ParsedRequest, ReadyResponse, StreamControl};
+use ferrox_core::dispatch::{
+    pack_req_id, HeaderKeyKind, ParsedRequest, ReadyResponse, StreamControl,
+};
 use ferrox_core::h2::{
     h2_request_to_parsed, H2Conn, H2Event, CLIENT_PREFACE, ERR_INTERNAL_ERROR, ERR_NO_ERROR,
 };
@@ -1865,6 +1868,61 @@ impl ShardRunner {
                             &mut wb,
                         );
                     });
+
+                    if let Some((fmt, ref logger)) = self.server.access_log {
+                        let status = wb
+                            .get(9..12)
+                            .and_then(|b| std::str::from_utf8(b).ok())
+                            .and_then(|s| s.parse::<u16>().ok())
+                            .unwrap_or(204);
+                        let conn_ref = self.conns[conn_id].as_ref().unwrap();
+                        let path_s = String::from_utf8_lossy(path_bytes);
+                        let query_s = String::from_utf8_lossy(head.query_string.slice(slice));
+                        let mut request_id = None;
+                        let mut user_agent = None;
+                        let mut referer = None;
+                        for &(kind, val_span) in head.headers.as_slice() {
+                            match kind {
+                                HeaderKeyKind::XRequestId if request_id.is_none() => {
+                                    request_id =
+                                        Some(String::from_utf8_lossy(val_span.slice(slice)));
+                                }
+                                HeaderKeyKind::UserAgent if user_agent.is_none() => {
+                                    user_agent =
+                                        Some(String::from_utf8_lossy(val_span.slice(slice)));
+                                }
+                                HeaderKeyKind::Other(nspan)
+                                    if referer.is_none()
+                                        && nspan.slice(slice).eq_ignore_ascii_case(b"referer") =>
+                                {
+                                    referer = Some(String::from_utf8_lossy(val_span.slice(slice)));
+                                }
+                                _ => {}
+                            }
+                        }
+                        let rec = AccessLogRecord {
+                            remote_addr: conn_ref.remote_addr.as_deref().unwrap_or("127.0.0.1"),
+                            method: "OPTIONS",
+                            path: &path_s,
+                            query: &query_s,
+                            protocol: if head.http11 { "HTTP/1.1" } else { "HTTP/1.0" },
+                            scheme: if conn_ref.stream.is_tls() {
+                                "https"
+                            } else {
+                                "http"
+                            },
+                            status,
+                            bytes: 0,
+                            duration_us: 0,
+                            queue_wait_us: 0,
+                            request_id: request_id.as_deref(),
+                            user_agent: user_agent.as_deref(),
+                            referer: referer.as_deref(),
+                        };
+                        let mut log_line = Vec::with_capacity(256);
+                        format_access_log(&rec, fmt, &mut log_line);
+                        logger.write(&log_line);
+                    }
 
                     let conn = self.conns[conn_id].as_mut().unwrap();
                     conn.write_buf = Some(wb);

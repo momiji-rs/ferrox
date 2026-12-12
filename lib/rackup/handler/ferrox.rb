@@ -37,6 +37,8 @@ module Rackup
         [:cors, nil, :identity],
         [:proxy_protocol, nil, :proxy_protocol],
         [:log_requests, nil, :bool],
+        [:access_log, nil, :access_log],
+        [:access_log_format, nil, :access_log_format],
         [:fiber_scheduler, nil, :bool]
       ].freeze
       private_constant :OPTION_SPECS
@@ -83,6 +85,8 @@ module Rackup
           "control_token=TOKEN" => "Bearer token for control /stats, /metrics, and actions",
           "proxy_protocol=MODE" => "Enable HAProxy PROXY protocol (v1, v2, auto, or off)",
           "log_requests=BOOL" => "Log requests to stderr (default: false)",
+          "access_log=TARGET" => "Native Rust async access log (path, stdout, or stderr)",
+          "access_log_format=FORMAT" => "Access log format: json, clf, combined, or text (default: json)",
           "config_file=PATH" => "Path to Ferrox configuration file",
           "fiber_scheduler=BOOL" => "Enable per-worker Fiber Scheduler (default: true in :ractor, false in :threaded)"
         }
@@ -118,6 +122,8 @@ module Rackup
         when :Float then Float(val)
         when :optional_byte_size then ::Ferrox::Configuration.validate_optional_byte_size("max_body_size", val)
         when :proxy_protocol then ::Ferrox::Configuration.validate_proxy_protocol(val)
+        when :access_log then ::Ferrox::Configuration.validate_access_log(val)
+        when :access_log_format then ::Ferrox::Configuration.validate_access_log_format(val)
         when :bool then parse_bool(val)
         when :identity then val
         end

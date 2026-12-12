@@ -1,3 +1,4 @@
+pub mod access_log;
 pub mod async_log;
 pub mod body;
 pub mod cache;

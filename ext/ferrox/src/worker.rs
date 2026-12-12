@@ -2,6 +2,7 @@ use crate::env_strings;
 use crate::gvl::{thread_schedule, without_gvl, without_gvl_stream, without_gvl_worker};
 use crate::io_shard::HijackRequest;
 use crate::server::{get_server, ServerState};
+use ferrox_core::access_log::{format_access_log, AccessLogRecord};
 use ferrox_core::cors::PendingCors;
 use ferrox_core::date::current_http_date;
 use ferrox_core::dispatch::{
@@ -22,6 +23,115 @@ use std::time::{Duration, Instant};
 const MAX_WORKER_BUFS: usize = 16;
 const MAX_RETAINED_CAP: usize = 64 * 1024;
 
+struct AccessLogMeta {
+    remote_addr: Option<Arc<str>>,
+    method: String,
+    path: String,
+    query: String,
+    protocol: &'static str,
+    scheme: &'static str,
+    request_id: Option<String>,
+    user_agent: Option<String>,
+    referer: Option<String>,
+    enqueued_at_ns: u64,
+    queue_wait_ns: u64,
+    stream_status: u16,
+    stream_bytes: u64,
+}
+
+fn extract_access_log_meta(req: &ParsedRequest, queue_wait_ns: u64) -> Box<AccessLogMeta> {
+    let raw = &req.raw_buf;
+    let method = match req.method {
+        MethodKind::Get => "GET".to_string(),
+        MethodKind::Post => "POST".to_string(),
+        MethodKind::Put => "PUT".to_string(),
+        MethodKind::Patch => "PATCH".to_string(),
+        MethodKind::Delete => "DELETE".to_string(),
+        MethodKind::Options => "OPTIONS".to_string(),
+        MethodKind::Head => "HEAD".to_string(),
+        MethodKind::Query => "QUERY".to_string(),
+        MethodKind::Other(span) => String::from_utf8_lossy(span.slice(raw)).into_owned(),
+    };
+    let path = String::from_utf8_lossy(req.path_info.slice(raw)).into_owned();
+    let query = String::from_utf8_lossy(req.query_string.slice(raw)).into_owned();
+    let protocol = if req.h2_stream_id != 0 {
+        "HTTP/2"
+    } else if req.http11 {
+        "HTTP/1.1"
+    } else {
+        "HTTP/1.0"
+    };
+    let scheme = if req.is_tls { "https" } else { "http" };
+
+    let mut request_id = None;
+    let mut user_agent = None;
+    let mut referer = None;
+    for &(kind, val_span) in req.headers.as_slice() {
+        match kind {
+            HeaderKeyKind::XRequestId if request_id.is_none() => {
+                request_id = Some(String::from_utf8_lossy(val_span.slice(raw)).into_owned());
+            }
+            HeaderKeyKind::UserAgent if user_agent.is_none() => {
+                user_agent = Some(String::from_utf8_lossy(val_span.slice(raw)).into_owned());
+            }
+            HeaderKeyKind::Other(name_span)
+                if referer.is_none() && name_span.slice(raw).eq_ignore_ascii_case(b"referer") =>
+            {
+                referer = Some(String::from_utf8_lossy(val_span.slice(raw)).into_owned());
+            }
+            _ => {}
+        }
+    }
+
+    Box::new(AccessLogMeta {
+        remote_addr: req.remote_addr.clone(),
+        method,
+        path,
+        query,
+        protocol,
+        scheme,
+        request_id,
+        user_agent,
+        referer,
+        enqueued_at_ns: req.enqueued_at_ns,
+        queue_wait_ns,
+        stream_status: 200,
+        stream_bytes: 0,
+    })
+}
+
+fn emit_access_log(
+    server: &ServerState,
+    log_meta: Option<Box<AccessLogMeta>>,
+    status: u16,
+    bytes: u64,
+) {
+    let (Some((fmt, ref logger)), Some(m)) = (&server.access_log, log_meta) else {
+        return;
+    };
+    let duration_us = server.elapsed_ns().saturating_sub(m.enqueued_at_ns) / 1_000;
+    let queue_wait_us = m.queue_wait_ns / 1_000;
+    let remote = m.remote_addr.as_deref().unwrap_or("127.0.0.1");
+    let rec = AccessLogRecord {
+        remote_addr: remote,
+        method: &m.method,
+        path: &m.path,
+        query: &m.query,
+        protocol: m.protocol,
+        scheme: m.scheme,
+        status,
+        bytes,
+        duration_us,
+        queue_wait_us,
+        request_id: m.request_id.as_deref(),
+        user_agent: m.user_agent.as_deref(),
+        referer: m.referer.as_deref(),
+    };
+    let mut line = Vec::with_capacity(256);
+    format_access_log(&rec, *fmt, &mut line);
+    logger.write(&line);
+}
+
 struct RequestMeta {
     req_id: u64,
     h2_stream_id: u32,
@@ -33,6 +143,7 @@ struct RequestMeta {
     early_hints_sent: bool,
     stream_ctrl: Option<Arc<StreamControl>>,
     pending_cors: Option<PendingCors>,
+    access_log: Option<Box<AccessLogMeta>>,
 }
 
 struct WorkerInner {
@@ -319,6 +430,16 @@ impl NativeWorker {
 
         let req_id = req.req_id;
         let enqueued_at_ns = req.enqueued_at_ns;
+        let queue_wait_ns = if enqueued_at_ns > 0 {
+            self.server.elapsed_ns().saturating_sub(enqueued_at_ns)
+        } else {
+            0
+        };
+        let access_log = if self.server.access_log.is_some() {
+            Some(extract_access_log_meta(&req, queue_wait_ns))
+        } else {
+            None
+        };
         let is_tls = req.is_tls;
         let meta = RequestMeta {
             req_id,
@@ -331,6 +452,7 @@ impl NativeWorker {
             early_hints_sent: false,
             stream_ctrl: None,
             pending_cors: req.pending_cors.take(),
+            access_log,
         };
 
         let env_res = build_rack_env(ruby, &mut req, is_tls);
@@ -433,6 +555,7 @@ impl NativeWorker {
                 }
             }
 
+            let body_bytes = write_buf.len() as u64;
             let (shard_id, gen, conn_id) = unpack_req_id(meta.req_id);
             if let Some(shard) = self.server.io_shards.get(shard_id) {
                 shard.push_response(ReadyResponse {
@@ -453,12 +576,14 @@ impl NativeWorker {
             } else {
                 self.inner.lock().put_buf(&self.server, write_buf);
             }
+            emit_access_log(&self.server, meta.access_log, status, body_bytes);
             return Ok(());
         }
 
         let (saw_content_length, _) =
             write_response_head(status, headers, &meta, false, &mut write_buf)?;
 
+        let mut body_bytes = 0u64;
         if status == 204 || status == 304 {
             write_buf.extend_from_slice(b"\r\n");
         } else if meta.is_head {
@@ -479,6 +604,7 @@ impl NativeWorker {
             write_buf.extend_from_slice(b"\r\n");
         } else if let Some(s) = RString::from_value(body) {
             let slice = unsafe { s.as_slice() };
+            body_bytes = slice.len() as u64;
             if !saw_content_length {
                 write_buf.extend_from_slice(b"content-length: ");
                 let mut buf = itoa::Buffer::new();
@@ -502,6 +628,7 @@ impl NativeWorker {
                 write_buf.extend_from_slice(b"\r\n");
             }
             write_buf.extend_from_slice(b"\r\n");
+            let head_end = write_buf.len();
             write_buf.reserve(total_len);
             for item in slice {
                 if let Some(s) = RString::from_value(*item) {
@@ -511,6 +638,7 @@ impl NativeWorker {
                     write_buf.extend_from_slice(unsafe { s.as_slice() });
                 }
             }
+            body_bytes = (write_buf.len() - head_end) as u64;
         } else {
             let collected = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
             let collected_cb = Arc::clone(&collected);
@@ -529,6 +657,7 @@ impl NativeWorker {
             }
 
             let data = collected.lock();
+            body_bytes = data.len() as u64;
             if !saw_content_length {
                 write_buf.extend_from_slice(b"content-length: ");
                 let mut buf = itoa::Buffer::new();
@@ -550,6 +679,7 @@ impl NativeWorker {
         } else {
             self.inner.lock().put_buf(&self.server, write_buf);
         }
+        emit_access_log(&self.server, meta.access_log, status, body_bytes);
         Ok(())
     }
 
@@ -580,6 +710,7 @@ impl NativeWorker {
                 early_hints_sent: m.early_hints_sent,
                 stream_ctrl: None,
                 pending_cors: m.pending_cors.clone(),
+                access_log: None,
             };
             let buf = inner.take_buf(&rb_self.server);
             (snapshot, buf)
@@ -605,6 +736,9 @@ impl NativeWorker {
                     m.chunked = false;
                     m.keep_alive = true;
                     m.stream_ctrl = Some(Arc::clone(&stream_ctrl));
+                    if let Some(ref mut al) = m.access_log {
+                        al.stream_status = status;
+                    }
                 } else {
                     inner.put_buf(&rb_self.server, write_buf);
                     return Ok(false);
@@ -659,6 +793,9 @@ impl NativeWorker {
                 m.chunked = chunked;
                 m.keep_alive = effective_keep_alive;
                 m.stream_ctrl = Some(Arc::clone(&stream_ctrl));
+                if let Some(ref mut al) = m.access_log {
+                    al.stream_status = status;
+                }
             } else {
                 inner.put_buf(&rb_self.server, write_buf);
                 return Ok(false);
@@ -748,6 +885,15 @@ impl NativeWorker {
                 let piece = &slice[offset..end];
                 offset = end;
                 let mut inner = rb_self.inner.lock();
+                if let Some((_, m)) = inner
+                    .in_flight_meta
+                    .iter_mut()
+                    .find(|(id, _)| *id == req_id)
+                {
+                    if let Some(ref mut al) = m.access_log {
+                        al.stream_bytes = al.stream_bytes.saturating_add(piece.len() as u64);
+                    }
+                }
                 let mut buf = inner.take_buf(&rb_self.server);
                 buf.clear();
                 if chunked {
@@ -781,7 +927,11 @@ impl NativeWorker {
     ) -> Result<i32, Error> {
         let (wire_req_id, h2_stream_id, keep_alive, write_buf, ctrl) = {
             let mut inner = rb_self.inner.lock();
-            let Some((_, meta)) = inner.in_flight_meta.iter().find(|(id, _)| *id == req_id) else {
+            let Some((_, meta)) = inner
+                .in_flight_meta
+                .iter_mut()
+                .find(|(id, _)| *id == req_id)
+            else {
                 return Ok(-1);
             };
             let Some(ref ctrl) = meta.stream_ctrl else {
@@ -802,6 +952,9 @@ impl NativeWorker {
             let wire_req_id = meta.req_id;
             let h2_stream_id = meta.h2_stream_id;
             let ctrl_arc = Arc::clone(ctrl);
+            if let Some(ref mut al) = meta.access_log {
+                al.stream_bytes = al.stream_bytes.saturating_add(slice.len() as u64);
+            }
             let mut buf = inner.take_buf(&rb_self.server);
             buf.clear();
             if chunked {
@@ -906,6 +1059,11 @@ impl NativeWorker {
             });
         } else {
             rb_self.inner.lock().put_buf(&rb_self.server, write_buf);
+        }
+        if let Some(log_meta) = meta.access_log {
+            let status = log_meta.stream_status;
+            let bytes = log_meta.stream_bytes;
+            emit_access_log(&rb_self.server, Some(log_meta), status, bytes);
         }
         Ok(())
     }
@@ -1015,11 +1173,13 @@ impl NativeWorker {
         } else {
             rb_self.inner.lock().put_buf(&rb_self.server, write_buf);
         }
+        let logged_bytes = if meta.is_head { 0 } else { file_len };
+        emit_access_log(&rb_self.server, meta.access_log, status, logged_bytes);
         Ok(true)
     }
 
     pub fn hijack(ruby: &Ruby, rb_self: &Self, req_id: u64) -> Result<Value, Error> {
-        let wire_req_id = {
+        let (wire_req_id, access_log) = {
             let mut inner = rb_self.inner.lock();
             let pos = inner
                 .in_flight_meta
@@ -1040,8 +1200,10 @@ impl NativeWorker {
                     "full rack.hijack is not supported on HTTP/2 connections",
                 ));
             }
-            inner.in_flight_meta.swap_remove(idx).1.req_id
+            let meta = inner.in_flight_meta.swap_remove(idx).1;
+            (meta.req_id, meta.access_log)
         };
+        emit_access_log(&rb_self.server, access_log, 101, 0);
         rb_self.mark_req_finished();
 
         let (shard_id, gen, conn_id) = unpack_req_id(wire_req_id);
@@ -1135,6 +1297,7 @@ impl NativeWorker {
                 early_hints_sent: true,
                 stream_ctrl: None,
                 pending_cors: None,
+                access_log: None,
             };
             let buf = inner.take_buf(&rb_self.server);
             (snapshot, buf)

@@ -487,6 +487,8 @@ module Ferrox
       after_stopped: nil,
       on_worker_exit: nil,
       log_requests: false,
+      access_log: nil,
+      access_log_format: :json,
       unix: nil,
       binds: nil,
       proxy_protocol: false,
@@ -515,7 +517,8 @@ module Ferrox
                 :nakayoshi_fork, :fork_worker, :reforks,
                 :worker_timeout, :max_worker_rss, :watchdog_kills, :rss_rotations,
                 :inherited_listeners, :restart_command, :restart_file, :file_restarts,
-                :tls_handshake_timeout, :shutdown_timeout, :body_timeout, :max_body_size
+                :tls_handshake_timeout, :shutdown_timeout, :body_timeout, :max_body_size,
+                :access_log, :access_log_format
 
     def initialize(
       app = nil,
@@ -559,6 +562,8 @@ module Ferrox
       after_stopped: UNSET,
       on_worker_exit: UNSET,
       log_requests: UNSET,
+      access_log: UNSET,
+      access_log_format: UNSET,
       unix: UNSET,
       binds: UNSET,
       proxy_protocol: UNSET,
@@ -617,6 +622,10 @@ module Ferrox
 
       @configured_mode = resolve.call(mode, :mode)
       @log_requests = resolve.call(log_requests, :log_requests)
+      @access_log = Ferrox::Configuration.validate_access_log(resolve.call(access_log, :access_log))
+      @access_log_format = Ferrox::Configuration.validate_access_log_format(
+        resolve.call(access_log_format, :access_log_format)
+      )
 
       @app = nil
       @mode = case @configured_mode
@@ -790,7 +799,9 @@ module Ferrox
         tls_key: @tls_key,
         tls_ca: @tls_ca,
         tls_verify_client: @tls_verify_client&.to_s,
-        tls_sni: @tls_sni
+        tls_sni: @tls_sni,
+        access_log: @access_log,
+        access_log_format: @access_log ? @access_log_format.to_s : nil
       }
       @pidfile_owned = false
       @state_file_owned = false
@@ -1093,6 +1104,24 @@ module Ferrox
 
     def halt
       stop(force: true)
+    end
+
+    def reopen_logs
+      return false unless @access_log
+
+      if @multiprocess && @child_pids
+        live = @workers_mutex.synchronize { @child_pids.compact }
+        live.each do |pid|
+          Process.kill("HUP", pid)
+        rescue Errno::ESRCH, Errno::ECHILD
+          nil
+        end
+        return true
+      end
+
+      return false unless @server_id
+
+      Native.server_reopen_access_log(@server_id)
     end
 
     def stop(force: false)
@@ -3016,6 +3045,11 @@ module Ferrox
           Thread.new { $stderr.puts(format_stats_line) }
         end
       end
+      if Signal.list.key?("HUP")
+        Signal.trap("HUP") do
+          Thread.new { reopen_logs }
+        end
+      end
       Signal.trap("USR2", "IGNORE") if Signal.list.key?("USR2")
       Signal.trap("URG", "IGNORE") if Signal.list.key?("URG")
       Signal.trap("TTIN", "IGNORE") if Signal.list.key?("TTIN")
@@ -3052,6 +3086,11 @@ module Ferrox
         if Signal.list.key?("URG")
           Signal.trap("URG") do
             @refork_requested = true if @fork_worker
+          end
+        end
+        if Signal.list.key?("HUP")
+          Signal.trap("HUP") do
+            Thread.new { reopen_logs }
           end
         end
         trap_scale_signals!

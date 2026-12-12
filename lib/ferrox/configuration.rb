@@ -5,6 +5,7 @@ module Ferrox
   class Configuration
     UNSET = Object.new.freeze
     VALID_MODES = %i[ractor threaded auto].freeze
+    VALID_ACCESS_LOG_FORMATS = %i[json clf combined text].freeze
 
     def self.load_file(path)
       path_str = path.to_s
@@ -69,6 +70,46 @@ module Ferrox
       end
 
       sym
+    end
+
+    def self.validate_access_log_format(value)
+      return :json if value.nil?
+
+      unless value.is_a?(Symbol) || value.is_a?(String)
+        raise ArgumentError,
+              "invalid access_log_format: #{value.inspect} (expected :json, :clf, :combined, or :text)"
+      end
+
+      sym = value.to_s.strip.downcase.to_sym
+      unless VALID_ACCESS_LOG_FORMATS.include?(sym)
+        raise ArgumentError,
+              "invalid access_log_format: #{value.inspect} (expected :json, :clf, :combined, or :text)"
+      end
+
+      sym
+    end
+
+    def self.validate_access_log(value)
+      return nil if value.nil? || value == false
+
+      str = case value
+      when Symbol
+        case value
+        when :stdout, :STDOUT then "stdout"
+        when :stderr, :STDERR then "stderr"
+        else
+          raise ArgumentError, "invalid access_log target: #{value.inspect}"
+        end
+      when String
+        s = value.strip
+        return nil if s.empty? || s.casecmp("off").zero? || s.casecmp("false").zero?
+
+        s
+      else
+        raise ArgumentError, "invalid access_log: #{value.inspect} (expected file path, :stdout, :stderr, or nil)"
+      end
+
+      str.casecmp("stdout").zero? ? "stdout" : (str.casecmp("stderr").zero? ? "stderr" : str)
     end
 
     def self.validate_tls_verify_client(value)
@@ -715,6 +756,20 @@ module Ferrox
       return @options[:log_requests] if val.equal?(UNSET)
 
       @options[:log_requests] = !!val
+    end
+
+    def access_log(val = UNSET, format: UNSET)
+      return @options[:access_log] if val.equal?(UNSET) && format.equal?(UNSET)
+
+      @options[:access_log] = self.class.validate_access_log(val) unless val.equal?(UNSET)
+      access_log_format(format) unless format.equal?(UNSET)
+      @options[:access_log]
+    end
+
+    def access_log_format(val = UNSET)
+      return @options[:access_log_format] if val.equal?(UNSET)
+
+      @options[:access_log_format] = self.class.validate_access_log_format(val)
     end
 
     def restart_file(val = UNSET)

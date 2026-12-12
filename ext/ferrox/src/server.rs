@@ -2,6 +2,8 @@ use crate::io_shard::{run_io_shard, IoShardHandle};
 use crate::transport::{
     load_tls_config_with_sni, ClientAuthMode, ConnStream, Listener, TlsCertPair,
 };
+use ferrox_core::access_log::AccessLogFormat;
+use ferrox_core::async_log::{AsyncLogger, LogTarget, DEFAULT_MAX_QUEUE_BYTES};
 use ferrox_core::cluster_metrics::SharedClusterMetrics;
 use ferrox_core::cors::{CorsEngine, CorsRuleConfig};
 use ferrox_core::dispatch::{BufferPool, Dispatcher};
@@ -67,6 +69,7 @@ pub struct ServerState {
     pub cors: CorsEngine,
     pub limits: ServerLimits,
     pub stats: ServerStats,
+    pub access_log: Option<(AccessLogFormat, Arc<AsyncLogger>)>,
     pub unix_path: Option<String>,
     pub extra_unix_paths: Vec<String>,
     pub bound_ports: Vec<u16>,
@@ -1222,6 +1225,7 @@ pub fn server_start(
     let (
         unix_path,
         tls_config,
+        access_log,
         listener_fd,
         shared_listener,
         cluster_metrics_id,
@@ -1232,6 +1236,7 @@ pub fn server_start(
         primary_proxy_mode,
     ) = if options.is_nil() {
         (
+            None,
             None,
             None,
             None,
@@ -1248,9 +1253,37 @@ pub fn server_start(
             .ok_or_else(|| Error::new(ruby.exception_type_error(), "options must be a Hash"))?;
         let primary_sni = parse_tls_sni_opt(ruby, h, "tls_sni")?;
         let primary_tls = parse_tls_config_from_hash(ruby, h, &primary_sni)?;
+        let access_log_target = parse_string_opt(ruby, h, "access_log")?;
+        let access_log_format_str = parse_string_opt(ruby, h, "access_log_format")?;
+        let access_log = if let Some(target_raw) = access_log_target {
+            let fmt_name = access_log_format_str.as_deref().unwrap_or("json");
+            let fmt = AccessLogFormat::from_str_name(fmt_name).ok_or_else(|| {
+                Error::new(
+                    ruby.exception_arg_error(),
+                    format!(
+                        "invalid access_log_format: {fmt_name} (expected json, clf, combined, or text)"
+                    ),
+                )
+            })?;
+            let target = match target_raw.trim().to_ascii_lowercase().as_str() {
+                "stdout" => LogTarget::Stdout,
+                "stderr" => LogTarget::Stderr,
+                _ => LogTarget::File(std::path::PathBuf::from(target_raw)),
+            };
+            let logger = AsyncLogger::new(target, DEFAULT_MAX_QUEUE_BYTES).map_err(|e| {
+                Error::new(
+                    ruby.exception_runtime_error(),
+                    format!("failed to open access_log: {e}"),
+                )
+            })?;
+            Some((fmt, Arc::new(logger)))
+        } else {
+            None
+        };
         (
             parse_string_opt(ruby, h, "unix")?,
             primary_tls,
+            access_log,
             parse_i32_opt(ruby, h, "listener_fd")?,
             parse_bool_opt(ruby, h, "shared_listener")?,
             parse_u64_opt(ruby, h, "cluster_metrics_id")?,
@@ -1416,6 +1449,7 @@ pub fn server_start(
         cors,
         limits,
         stats: ServerStats::default(),
+        access_log,
         unix_path,
         extra_unix_paths,
         bound_ports,
@@ -1849,9 +1883,28 @@ pub fn server_stop(server_id: u64) -> Value {
             #[cfg(not(unix))]
             let _ = fd;
         }
+        if let Some((_, ref logger)) = state.access_log {
+            crate::gvl::without_gvl(|| {
+                logger.flush();
+                logger.close();
+            });
+        }
         registry().lock().remove(&server_id);
     }
     Ruby::get().unwrap().qnil().as_value()
+}
+
+pub fn server_reopen_access_log(server_id: u64) -> bool {
+    let Some(state) = get_server(server_id) else {
+        return false;
+    };
+    let Some((_, ref logger)) = state.access_log else {
+        return false;
+    };
+    crate::gvl::without_gvl(|| {
+        logger.reopen();
+    });
+    true
 }
 
 pub fn server_mark_inherited(server_id: u64) -> Value {
