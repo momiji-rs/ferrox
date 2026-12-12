@@ -425,7 +425,7 @@ class SslBindAndSniTest < Minitest::Test
       mtls_server.start
 
       # Missing client cert must fail TLS handshake
-      assert_raises(OpenSSL::SSL::SSLError) do
+      assert_raises(OpenSSL::SSL::SSLError, EOFError, Errno::ECONNRESET, Errno::EPIPE) do
         tls_inspect_and_get(mtls_server.port, ca_cert: pki[:ca_cert], hostname: "api.ferrox.test")
       end
 

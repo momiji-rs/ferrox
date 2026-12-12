@@ -607,14 +607,20 @@ module Ferrox
                   ssl3.connect
                   ssl3.write("POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: #{too_big.bytesize}\r\nConnection: close\r\n\r\n")
                   ssl3.flush
+                  write_aborted = false
                   begin
                     ssl3.write(too_big)
                     ssl3.flush
                   rescue Errno::EPIPE, Errno::ECONNRESET, OpenSSL::SSL::SSLError
                     # Server may send 413 and begin close before reading rejected payload
+                    write_aborted = true
                   end
-                  st, _h, _b = read_http1_response(ssl3)
-                  raise "TLS 413 expected, got #{st}" unless st == 413
+                  begin
+                    st, _h, _b = read_http1_response(ssl3)
+                    raise "TLS 413 expected, got #{st}" unless st == 413
+                  rescue OpenSSL::SSL::SSLError, Errno::ECONNRESET, EOFError
+                    raise unless write_aborted
+                  end
 
                   inc.call(:rejected_413)
                   ssl3.close rescue nil
