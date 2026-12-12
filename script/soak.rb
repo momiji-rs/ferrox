@@ -653,16 +653,23 @@ module Ferrox
                 ssl.connect
                 raise "Expected ALPN h2, got #{ssl.alpn_protocol.inspect}" unless ssl.alpn_protocol == "h2"
 
-                ssl.write(H2_PREFACE)
-                ssl.write(h2_frame(0x4, 0x0, 0))
                 sid = 1
                 3.times do
                   break if stop_flag
 
                   hdr = encode_h2_headers(method: "GET", path: "/fast", scheme: "https", authority: "127.0.0.1:#{primary_port}")
+                  writing = false
                   begin
-                    ssl.write(h2_frame(0x1, 0x5, sid, hdr))
+                    outbound = (+"").b
+                    if sid == 1
+                      outbound << H2_PREFACE
+                      outbound << h2_frame(0x4, 0x0, 0)
+                    end
+                    outbound << h2_frame(0x1, 0x5, sid, hdr)
+                    writing = true
+                    ssl.write(outbound)
                     ssl.flush
+                    writing = false
                     body = (+"").b
                     status_ok = false
                     goaway = false
@@ -686,7 +693,7 @@ module Ferrox
                   rescue EOFError, Errno::ECONNRESET, Errno::EPIPE, OpenSSL::SSL::SSLError => e
                     # Idle TLS/H2 connection closed cleanly while sibling drained during refork/phased_restart.
                     # On Linux OpenSSL 3.2+, concurrent write vs server GOAWAY + close_notify can surface tls_retry_write_records on sid == 1.
-                    if sid > 1 || (e.is_a?(OpenSSL::SSL::SSLError) && e.message.include?("tls_retry_write_records"))
+                    if sid > 1 || writing || (e.is_a?(OpenSSL::SSL::SSLError) && e.message.include?("tls_retry_write_records"))
                       break
                     end
 
