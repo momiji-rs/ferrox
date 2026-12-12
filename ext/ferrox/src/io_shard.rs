@@ -659,53 +659,62 @@ impl ShardRunner {
                         let is_abort = resp.abort;
                         let is_final = resp.is_final;
                         let h2_head = resp.h2_head;
+                        let h2_trailers = resp.h2_trailers;
                         let stream_ctrl = resp.stream_ctrl;
-                        let finished_in_flight =
-                            if let Some(conn) = self.conns[resp.conn_id].as_mut() {
-                                conn.state_since = Instant::now();
-                                if let Some(ref mut h2) = conn.h2 {
-                                    if is_abort {
-                                        if let Some(ctrl) = stream_ctrl {
-                                            ctrl.mark_closed();
-                                        }
-                                        if h2.has_active_stream(sid) {
-                                            h2.send_rst_stream(sid, ERR_INTERNAL_ERROR);
-                                        }
-                                        h2.mark_stream_done(sid)
-                                    } else if let Some(head) = h2_head {
-                                        h2.send_response(
-                                            sid,
-                                            head.status,
-                                            &head.headers,
-                                            &resp_buf,
-                                            is_final,
-                                            stream_ctrl,
-                                        );
-                                        if is_final {
-                                            h2.mark_stream_done(sid)
-                                        } else {
-                                            false
-                                        }
-                                    } else {
-                                        h2.send_data(sid, &resp_buf, is_final);
-                                        if is_final {
-                                            h2.mark_stream_done(sid)
-                                        } else {
-                                            false
-                                        }
-                                    }
-                                } else {
+                        let finished_in_flight = if let Some(conn) =
+                            self.conns[resp.conn_id].as_mut()
+                        {
+                            conn.state_since = Instant::now();
+                            if let Some(ref mut h2) = conn.h2 {
+                                if is_abort {
                                     if let Some(ctrl) = stream_ctrl {
                                         ctrl.mark_closed();
                                     }
-                                    false
+                                    if h2.has_active_stream(sid) {
+                                        h2.send_rst_stream(sid, ERR_INTERNAL_ERROR);
+                                    }
+                                    h2.mark_stream_done(sid)
+                                } else if let Some(head) = h2_head {
+                                    h2.send_response_with_trailers(
+                                        sid,
+                                        head.status,
+                                        &head.headers,
+                                        &resp_buf,
+                                        is_final,
+                                        stream_ctrl,
+                                        h2_trailers,
+                                    );
+                                    if is_final {
+                                        h2.mark_stream_done(sid)
+                                    } else {
+                                        false
+                                    }
+                                } else if let Some(trailers) = h2_trailers.filter(|_| is_final) {
+                                    if !resp_buf.is_empty() {
+                                        h2.send_data(sid, &resp_buf, false);
+                                    }
+                                    h2.send_trailers(sid, trailers);
+                                    h2.mark_stream_done(sid)
+                                } else {
+                                    h2.send_data(sid, &resp_buf, is_final);
+                                    if is_final {
+                                        h2.mark_stream_done(sid)
+                                    } else {
+                                        false
+                                    }
                                 }
                             } else {
                                 if let Some(ctrl) = stream_ctrl {
                                     ctrl.mark_closed();
                                 }
                                 false
-                            };
+                            }
+                        } else {
+                            if let Some(ctrl) = stream_ctrl {
+                                ctrl.mark_closed();
+                            }
+                            false
+                        };
                         if finished_in_flight {
                             self.server
                                 .stats
@@ -1360,6 +1369,7 @@ impl ShardRunner {
         header_buf: Vec<u8>,
         body_span: ferrox_core::dispatch::Span,
         finished: FinishedBody,
+        trailers: Vec<(String, String)>,
     ) {
         let Some(conn) = self.conns.get_mut(conn_id).and_then(|c| c.as_mut()) else {
             self.put_buf(header_buf);
@@ -1401,6 +1411,7 @@ impl ShardRunner {
             client_cert_verified,
             remote_addr,
             pending_cors,
+            trailers,
         };
 
         match self.server.dispatcher.try_dispatch(parsed_req) {
@@ -1471,7 +1482,7 @@ impl ShardRunner {
                             }
                         }
                         ActiveBodyStep::Complete { trailing_offset } => {
-                            let active = {
+                            let mut active = {
                                 let conn = self.conns[conn_id].as_mut().unwrap();
                                 let a = conn.active_body.take().unwrap();
                                 conn.read_buf.clear();
@@ -1483,6 +1494,10 @@ impl ShardRunner {
                                 }
                                 a
                             };
+                            let trailers = match active.kind {
+                                ActiveBodyKind::Chunked(ref mut dec) => dec.take_trailers(),
+                                ActiveBodyKind::Fixed { .. } => Vec::new(),
+                            };
                             match active.body.finish() {
                                 Ok(finished) => {
                                     self.dispatch_head_and_body(
@@ -1491,6 +1506,7 @@ impl ShardRunner {
                                         active.header_buf,
                                         ferrox_core::dispatch::Span::empty(),
                                         finished,
+                                        trailers,
                                     );
                                 }
                                 Err(_) => {
@@ -2014,6 +2030,7 @@ impl ShardRunner {
                     header_buf,
                     body_span,
                     FinishedBody::Empty,
+                    Vec::new(),
                 );
                 return;
             }
@@ -2057,6 +2074,10 @@ impl ShardRunner {
                         conn.read_buf.clear();
                         conn.read_pos = 0;
                     }
+                    let trailers = match active.kind {
+                        ActiveBodyKind::Chunked(ref mut dec) => dec.take_trailers(),
+                        ActiveBodyKind::Fixed { .. } => Vec::new(),
+                    };
                     match active.body.finish() {
                         Ok(finished) => {
                             self.dispatch_head_and_body(
@@ -2065,6 +2086,7 @@ impl ShardRunner {
                                 active.header_buf,
                                 ferrox_core::dispatch::Span::empty(),
                                 finished,
+                                trailers,
                             );
                         }
                         Err(_) => {

@@ -31,6 +31,7 @@ fn dummy_req(req_id: u64) -> ParsedRequest {
         client_cert_verified: false,
         remote_addr: None,
         pending_cors: None,
+        trailers: Vec::new(),
     }
 }
 

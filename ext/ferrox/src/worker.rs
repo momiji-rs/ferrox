@@ -10,7 +10,10 @@ use ferrox_core::dispatch::{
     StreamWaitResult, STREAM_CHUNK_SIZE, STREAM_HIGH_WATER,
 };
 use ferrox_core::h2::is_hop_by_hop_lower;
-use ferrox_core::http::{write_chunk_frame, write_merged_vary, write_status_line, FINAL_CHUNK};
+use ferrox_core::http::{
+    is_forbidden_trailer_name, is_valid_token, write_chunk_frame, write_final_chunk_with_trailers,
+    write_merged_vary, write_status_line, FINAL_CHUNK,
+};
 use magnus::r_hash::ForEach;
 use magnus::{
     prelude::*, DataTypeFunctions, Error, RArray, RHash, RString, Ruby, TypedData, Value,
@@ -319,6 +322,7 @@ impl NativeWorker {
                     file: None,
                     h2_stream_id: meta.h2_stream_id,
                     h2_head: None,
+                    h2_trailers: None,
                 });
             }
         }
@@ -482,6 +486,18 @@ impl NativeWorker {
         headers: RHash,
         body: Value,
     ) -> Result<(), Error> {
+        self.do_respond_inner(ruby, req_id, status, headers, body, None)
+    }
+
+    fn do_respond_inner(
+        &self,
+        ruby: &Ruby,
+        req_id: u64,
+        status: u16,
+        headers: RHash,
+        body: Value,
+        trailers: Option<Vec<(String, String)>>,
+    ) -> Result<(), Error> {
         let (meta, mut write_buf) = {
             let mut inner = self.inner.lock();
             let pos = inner
@@ -497,6 +513,12 @@ impl NativeWorker {
         };
         self.mark_req_finished();
         write_buf.clear();
+
+        let eff_trailers = if status == 204 || status == 304 || meta.is_head {
+            None
+        } else {
+            trailers.filter(|t| !t.is_empty())
+        };
 
         if meta.h2_stream_id != 0 {
             let mut h2_headers = match collect_h2_headers(headers, &meta) {
@@ -572,6 +594,7 @@ impl NativeWorker {
                         status,
                         headers: h2_headers,
                     }),
+                    h2_trailers: eff_trailers,
                 });
             } else {
                 self.inner.lock().put_buf(&self.server, write_buf);
@@ -580,8 +603,77 @@ impl NativeWorker {
             return Ok(());
         }
 
+        if let Some(ref tr) = eff_trailers.filter(|_| meta.http11) {
+            if let Err(e) = write_response_head(status, headers, &meta, false, true, &mut write_buf)
+            {
+                self.inner.lock().put_buf(&self.server, write_buf);
+                return Err(e);
+            }
+            write_buf.extend_from_slice(b"transfer-encoding: chunked\r\n\r\n");
+
+            let mut body_bytes = 0u64;
+            if let Some(s) = RString::from_value(body) {
+                let slice = unsafe { s.as_slice() };
+                body_bytes = slice.len() as u64;
+                write_chunk_frame(slice, &mut write_buf);
+            } else if let Some(ary) = RArray::from_value(body) {
+                for item in unsafe { ary.as_slice() } {
+                    if let Some(s) = RString::from_value(*item) {
+                        let slice = unsafe { s.as_slice() };
+                        body_bytes += slice.len() as u64;
+                        write_chunk_frame(slice, &mut write_buf);
+                    } else {
+                        let s = item.to_r_string()?;
+                        let slice = unsafe { s.as_slice() };
+                        body_bytes += slice.len() as u64;
+                        write_chunk_frame(slice, &mut write_buf);
+                    }
+                }
+            } else {
+                let collected = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+                let collected_cb = Arc::clone(&collected);
+                let proc = ruby.proc_from_fn(move |_ruby, args, _block| {
+                    let mut guard = collected_cb.lock();
+                    for v in args {
+                        if let Some(s) = RString::from_value(*v) {
+                            guard.extend_from_slice(unsafe { s.as_slice() });
+                        }
+                    }
+                    Ok(())
+                });
+                body.funcall_with_block::<_, _, Value>("each", (), proc)?;
+                if body.respond_to("close", false)? {
+                    let _ = body.funcall::<_, _, Value>("close", ());
+                }
+                let data = collected.lock();
+                body_bytes = data.len() as u64;
+                write_chunk_frame(&data, &mut write_buf);
+            }
+            write_final_chunk_with_trailers(tr, &mut write_buf);
+
+            let (shard_id, gen, conn_id) = unpack_req_id(meta.req_id);
+            if let Some(shard) = self.server.io_shards.get(shard_id) {
+                shard.push_response(ReadyResponse::single(
+                    conn_id,
+                    gen,
+                    meta.keep_alive,
+                    write_buf,
+                ));
+            } else {
+                self.inner.lock().put_buf(&self.server, write_buf);
+            }
+            emit_access_log(&self.server, meta.access_log, status, body_bytes);
+            return Ok(());
+        }
+
         let (saw_content_length, _) =
-            write_response_head(status, headers, &meta, false, &mut write_buf)?;
+            match write_response_head(status, headers, &meta, false, false, &mut write_buf) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.inner.lock().put_buf(&self.server, write_buf);
+                    return Err(e);
+                }
+            };
 
         let mut body_bytes = 0u64;
         if status == 204 || status == 304 {
@@ -760,6 +852,7 @@ impl NativeWorker {
                         status,
                         headers: h2_headers,
                     }),
+                    h2_trailers: None,
                 });
                 return Ok(true);
             }
@@ -768,7 +861,8 @@ impl NativeWorker {
         }
 
         let (saw_content_length, effective_keep_alive) =
-            match write_response_head(status, headers, &meta_snapshot, true, &mut write_buf) {
+            match write_response_head(status, headers, &meta_snapshot, true, false, &mut write_buf)
+            {
                 Ok(pair) => pair,
                 Err(e) => {
                     rb_self.inner.lock().put_buf(&rb_self.server, write_buf);
@@ -816,6 +910,7 @@ impl NativeWorker {
                 file: None,
                 h2_stream_id: 0,
                 h2_head: None,
+                h2_trailers: None,
             });
             Ok(true)
         } else {
@@ -916,6 +1011,7 @@ impl NativeWorker {
                 file: None,
                 h2_stream_id,
                 h2_head: None,
+                h2_trailers: None,
             });
         }
     }
@@ -979,6 +1075,7 @@ impl NativeWorker {
                 file: None,
                 h2_stream_id,
                 h2_head: None,
+                h2_trailers: None,
             });
             Ok(1)
         } else {
@@ -1021,7 +1118,35 @@ impl NativeWorker {
     }
 
     pub fn stream_finish(rb_self: &Self, req_id: u64, clean: bool) -> Result<(), Error> {
-        let (meta, write_buf) = {
+        Self::stream_finish_inner(rb_self, req_id, clean, None)
+    }
+
+    pub fn stream_finish_with_trailers(
+        rb_self: &Self,
+        req_id: u64,
+        clean: bool,
+        trailers: RHash,
+    ) -> Result<(), Error> {
+        let clean_trailers = if clean {
+            collect_clean_trailers(trailers)?
+        } else {
+            Vec::new()
+        };
+        let opt_trailers = if clean_trailers.is_empty() {
+            None
+        } else {
+            Some(clean_trailers)
+        };
+        Self::stream_finish_inner(rb_self, req_id, clean, opt_trailers)
+    }
+
+    fn stream_finish_inner(
+        rb_self: &Self,
+        req_id: u64,
+        clean: bool,
+        trailers: Option<Vec<(String, String)>>,
+    ) -> Result<(), Error> {
+        let (meta, write_buf, h2_trailers) = {
             let mut inner = rb_self.inner.lock();
             let pos = inner
                 .in_flight_meta
@@ -1033,10 +1158,19 @@ impl NativeWorker {
             let meta = inner.in_flight_meta.swap_remove(idx).1;
             let mut buf = inner.take_buf(&rb_self.server);
             buf.clear();
-            if clean && meta.h2_stream_id == 0 && meta.chunked {
-                buf.extend_from_slice(FINAL_CHUNK);
-            }
-            (meta, buf)
+            let h2_tr = if clean && meta.h2_stream_id != 0 && !meta.is_head {
+                trailers.filter(|t| !t.is_empty())
+            } else {
+                if clean && meta.h2_stream_id == 0 && meta.chunked {
+                    if let Some(ref tr) = trailers.filter(|t| !t.is_empty() && !meta.is_head) {
+                        write_final_chunk_with_trailers(tr, &mut buf);
+                    } else {
+                        buf.extend_from_slice(FINAL_CHUNK);
+                    }
+                }
+                None
+            };
+            (meta, buf, h2_tr)
         };
         if let Some(ref ctrl) = meta.stream_ctrl {
             ctrl.disarm_wake_fd();
@@ -1056,6 +1190,7 @@ impl NativeWorker {
                 file: None,
                 h2_stream_id: meta.h2_stream_id,
                 h2_head: None,
+                h2_trailers,
             });
         } else {
             rb_self.inner.lock().put_buf(&rb_self.server, write_buf);
@@ -1145,7 +1280,7 @@ impl NativeWorker {
         write_buf.clear();
 
         let (saw_content_length, effective_keep_alive) =
-            match write_response_head(status, headers, &meta, false, &mut write_buf) {
+            match write_response_head(status, headers, &meta, false, false, &mut write_buf) {
                 Ok(pair) => pair,
                 Err(e) => {
                     rb_self.inner.lock().put_buf(&rb_self.server, write_buf);
@@ -1272,6 +1407,24 @@ impl NativeWorker {
         rb_self.do_respond(ruby, req_id, status, headers, body)
     }
 
+    pub fn respond_with_trailers(
+        ruby: &Ruby,
+        rb_self: &Self,
+        req_id: u64,
+        status: u16,
+        headers: RHash,
+        body: Value,
+        trailers: RHash,
+    ) -> Result<(), Error> {
+        let clean_trailers = collect_clean_trailers(trailers)?;
+        let opt_trailers = if clean_trailers.is_empty() || status == 204 || status == 304 {
+            None
+        } else {
+            Some(clean_trailers)
+        };
+        rb_self.do_respond_inner(ruby, req_id, status, headers, body, opt_trailers)
+    }
+
     pub fn send_early_hints(rb_self: &Self, req_id: u64, headers: RHash) -> Result<bool, Error> {
         let (meta_snapshot, mut write_buf) = {
             let mut inner = rb_self.inner.lock();
@@ -1341,6 +1494,7 @@ impl NativeWorker {
                         status: 103,
                         headers: h2_headers,
                     }),
+                    h2_trailers: None,
                 });
                 return Ok(true);
             }
@@ -1391,6 +1545,7 @@ impl NativeWorker {
                 file: None,
                 h2_stream_id: 0,
                 h2_head: None,
+                h2_trailers: None,
             });
             return Ok(true);
         }
@@ -1561,6 +1716,7 @@ fn write_response_head(
     headers: RHash,
     meta: &RequestMeta,
     is_streaming: bool,
+    strip_content_length: bool,
     write_buf: &mut Vec<u8>,
 ) -> Result<(bool, bool), Error> {
     write_status_line(status, write_buf);
@@ -1585,6 +1741,7 @@ fn write_response_head(
         if kbytes.eq_ignore_ascii_case(b"connection")
             || kbytes.eq_ignore_ascii_case(b"transfer-encoding")
             || kbytes.eq_ignore_ascii_case(b"rack.hijack")
+            || (strip_content_length && kbytes.eq_ignore_ascii_case(b"content-length"))
         {
             return Ok(ForEach::Continue);
         }
@@ -2117,5 +2274,104 @@ fn build_rack_env(ruby: &Ruby, req: &mut ParsedRequest, is_tls: bool) -> Result<
         }
     }
 
+    if !req.trailers.is_empty() {
+        let trailers_hash = ruby.hash_new_capa(req.trailers.len());
+        for (name, val) in &req.trailers {
+            let k_rstr = ruby.str_new(name);
+            let v_rstr = ruby.str_new(val);
+            merge_env_header(ruby, trailers_hash, k_rstr, v_rstr, b", ")?;
+
+            let name_bytes = name.as_bytes();
+            if name_bytes.contains(&b'_') {
+                continue;
+            }
+            let env_key_val = if 5 + name_bytes.len() <= key_buf.len() {
+                key_buf[..5].copy_from_slice(b"HTTP_");
+                for (i, &b) in name_bytes.iter().enumerate() {
+                    key_buf[5 + i] = if b == b'-' {
+                        b'_'
+                    } else {
+                        b.to_ascii_uppercase()
+                    };
+                }
+                ruby.str_from_slice(&key_buf[..5 + name_bytes.len()])
+            } else {
+                let mut s = Vec::with_capacity(5 + name_bytes.len());
+                s.extend_from_slice(b"HTTP_");
+                for &b in name_bytes {
+                    s.push(if b == b'-' {
+                        b'_'
+                    } else {
+                        b.to_ascii_uppercase()
+                    });
+                }
+                ruby.str_from_slice(&s)
+            };
+            merge_env_header(ruby, env, env_key_val, ruby.str_new(val), b", ")?;
+        }
+        env.aset(ruby.str_new("rack.trailers"), trailers_hash)?;
+    }
+
     Ok(env)
+}
+
+fn collect_clean_trailers(trailers: RHash) -> Result<Vec<(String, String)>, Error> {
+    let mut out: Vec<(String, String)> = Vec::with_capacity(trailers.len());
+    trailers.foreach(|key: Value, val: Value| -> Result<ForEach, Error> {
+        if val.is_nil() {
+            return Ok(ForEach::Continue);
+        }
+        let key_rstr = if let Some(s) = RString::from_value(key) {
+            s
+        } else {
+            key.to_r_string()?
+        };
+        let kbytes = unsafe { key_rstr.as_slice() };
+        let Ok(kstr) = std::str::from_utf8(kbytes) else {
+            return Ok(ForEach::Continue);
+        };
+        let ktrimmed = kstr.trim();
+        if !is_valid_token(ktrimmed.as_bytes()) {
+            return Ok(ForEach::Continue);
+        }
+        let klower = ktrimmed.to_ascii_lowercase();
+        if is_forbidden_trailer_name(&klower) {
+            return Ok(ForEach::Continue);
+        }
+
+        let push_val = |vstr: &str, dst: &mut Vec<(String, String)>, key_s: &str| {
+            if vstr.contains('\r') || vstr.contains('\n') {
+                return;
+            }
+            let clean = vstr.trim_matches(|c| c == ' ' || c == '\t');
+            dst.push((key_s.to_string(), clean.to_string()));
+        };
+
+        if let Some(vs) = RString::from_value(val) {
+            if let Ok(vstr) = unsafe { std::str::from_utf8(vs.as_slice()) } {
+                push_val(vstr, &mut out, &klower);
+            }
+        } else if let Some(arr) = RArray::from_value(val) {
+            for elem in unsafe { arr.as_slice() } {
+                if elem.is_nil() {
+                    continue;
+                }
+                let vs = if let Some(s) = RString::from_value(*elem) {
+                    s
+                } else {
+                    elem.to_r_string()?
+                };
+                if let Ok(vstr) = unsafe { std::str::from_utf8(vs.as_slice()) } {
+                    push_val(vstr, &mut out, &klower);
+                }
+            }
+        } else {
+            let vs = val.to_r_string()?;
+            if let Ok(vstr) = unsafe { std::str::from_utf8(vs.as_slice()) } {
+                push_val(vstr, &mut out, &klower);
+            }
+        }
+        Ok(ForEach::Continue)
+    })?;
+    Ok(out)
 }

@@ -238,6 +238,10 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     worker_class.define_method("take_one_us", method!(worker::NativeWorker::take_one_us, 2))?;
     worker_class.define_method("respond", method!(worker::NativeWorker::respond, 4))?;
     worker_class.define_method(
+        "respond_with_trailers",
+        method!(worker::NativeWorker::respond_with_trailers, 5),
+    )?;
+    worker_class.define_method(
         "send_early_hints",
         method!(worker::NativeWorker::send_early_hints, 2),
     )?;
@@ -268,6 +272,10 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     worker_class.define_method(
         "stream_finish",
         method!(worker::NativeWorker::stream_finish, 2),
+    )?;
+    worker_class.define_method(
+        "stream_finish_with_trailers",
+        method!(worker::NativeWorker::stream_finish_with_trailers, 3),
     )?;
     worker_class.define_method(
         "respond_file",

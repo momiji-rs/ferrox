@@ -294,6 +294,7 @@ pub struct ParsedRequest {
     pub client_cert_verified: bool,
     pub remote_addr: Option<Arc<str>>,
     pub pending_cors: Option<PendingCors>,
+    pub trailers: Vec<(String, String)>,
 }
 
 pub struct H2Head {
@@ -312,6 +313,7 @@ pub struct ReadyResponse {
     pub file: Option<(std::fs::File, u64)>,
     pub h2_stream_id: u32,
     pub h2_head: Option<H2Head>,
+    pub h2_trailers: Option<Vec<(String, String)>>,
 }
 
 impl ReadyResponse {
@@ -328,6 +330,7 @@ impl ReadyResponse {
             file: None,
             h2_stream_id: 0,
             h2_head: None,
+            h2_trailers: None,
         }
     }
 
@@ -351,6 +354,7 @@ impl ReadyResponse {
             file: Some((file, len)),
             h2_stream_id: 0,
             h2_head: None,
+            h2_trailers: None,
         }
     }
 }

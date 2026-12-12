@@ -667,6 +667,7 @@ fn h2_request_to_parsed_populates_fields_and_cors() {
         ],
         body: b"{\"item\":1}".to_vec(),
         body_file: None,
+        trailers: Vec::new(),
     };
 
     let parsed = h2_request_to_parsed(req, 99, &cors, Vec::with_capacity(256));
@@ -722,6 +723,7 @@ fn h2_request_to_parsed_populates_fields_and_cors() {
         headers: many_headers,
         body: Vec::new(),
         body_file: None,
+        trailers: Vec::new(),
     };
     let mut parsed_head = h2_request_to_parsed(head_req, 100, &cors, Vec::new());
     assert_eq!(parsed_head.method, MethodKind::Head);
@@ -743,6 +745,7 @@ fn h2_request_to_parsed_populates_fields_and_cors() {
         headers: Vec::new(),
         body: Vec::new(),
         body_file: None,
+        trailers: Vec::new(),
     };
     let parsed_custom = h2_request_to_parsed(custom_req, 101, &cors, Vec::new());
     match parsed_custom.method {

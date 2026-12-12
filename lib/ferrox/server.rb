@@ -253,6 +253,7 @@ module Ferrox
       @read_closed = false
       @bp_r = nil
       @bp_w = nil
+      @trailers = nil
     end
 
     def read(length = nil, outbuf = nil)
@@ -304,12 +305,30 @@ module Ferrox
       nil
     end
 
-    def close_write
+    def write_trailers(hash)
+      raise IOError, "closed stream" if @closed
+      return self unless hash.is_a?(Hash) && !hash.empty?
+
+      @trailers ||= {}
+      @trailers.merge!(hash)
+      self
+    end
+
+    def close_write(trailers: nil)
       return nil if @closed
 
       @closed = true
       cleanup_backpressure_pipe!
-      @worker.stream_finish(@cid, true)
+      merged = if trailers.is_a?(Hash) && !trailers.empty?
+        @trailers ? @trailers.merge(trailers) : trailers
+      else
+        @trailers
+      end
+      if merged && !merged.empty?
+        @worker.stream_finish_with_trailers(@cid, true, merged)
+      else
+        @worker.stream_finish(@cid, true)
+      end
       nil
     end
     alias close close_write
@@ -443,6 +462,7 @@ module Ferrox
     RACK_UPGRADE = "rack.upgrade".freeze
     RACK_UPGRADE_Q = "rack.upgrade?".freeze
     RACK_EARLY_HINTS = "rack.early_hints".freeze
+    RACK_RESPONSE_TRAILERS = "rack.response_trailers".freeze
 
     UNSET = Object.new.freeze
 
@@ -1575,7 +1595,19 @@ module Ferrox
       chunks || first || EMPTY_STRING
     end
 
-    def self.stream_response(worker, cid, status, headers, body)
+    def self.collect_response_trailers(body, env)
+      env_trailers = env&.[](RACK_RESPONSE_TRAILERS)
+      has_env = env_trailers.is_a?(Hash) && !env_trailers.empty?
+      body_trailers = body.respond_to?(:trailers) ? body.trailers : nil
+      has_body = body_trailers.is_a?(Hash) && !body_trailers.empty?
+      return nil unless has_env || has_body
+      return env_trailers unless has_body
+      return body_trailers unless has_env
+
+      body_trailers.merge(env_trailers)
+    end
+
+    def self.stream_response(worker, cid, status, headers, body, env = nil)
       unless worker.stream_start(cid, status, headers)
         body.close if body.respond_to?(:close)
         return
@@ -1593,16 +1625,17 @@ module Ferrox
         end
         completed = true
       ensure
+        trailers = completed && !stream.closed? ? collect_response_trailers(body, env) : nil
         body.close if body.respond_to?(:close)
         if completed
-          stream.close
+          stream.close(trailers: trailers) unless stream.closed?
         else
           stream.abort!
         end
       end
     end
 
-    def self.partial_hijack_response(worker, cid, status, headers, hijack_cb, body)
+    def self.partial_hijack_response(worker, cid, status, headers, hijack_cb, body, env = nil)
       unless worker.stream_start(cid, status, headers)
         body.close if body.respond_to?(:close)
         return
@@ -1614,9 +1647,10 @@ module Ferrox
         hijack_cb.call(stream)
         completed = true
       ensure
+        trailers = completed && !stream.closed? ? collect_response_trailers(body, env) : nil
         body.close if body.respond_to?(:close)
         if completed
-          stream.close unless stream.closed?
+          stream.close(trailers: trailers) unless stream.closed?
         else
           stream.abort!
         end
@@ -1642,7 +1676,7 @@ module Ferrox
       end
 
       if headers && (partial_cb = headers[RACK_HIJACK]) && partial_cb.respond_to?(:call)
-        partial_hijack_response(worker, cid, status, headers, partial_cb, body)
+        partial_hijack_response(worker, cid, status, headers, partial_cb, body, env)
         return
       end
 
@@ -1658,20 +1692,30 @@ module Ferrox
           worker.respond(cid, status, headers, EMPTY_STRING)
         end
       elsif body.instance_of?(Array)
-        worker.respond(cid, status, headers, body)
+        if (resp_trailers = collect_response_trailers(body, env))
+          worker.respond_with_trailers(cid, status, headers, body, resp_trailers)
+        else
+          worker.respond(cid, status, headers, body)
+        end
       elsif body.respond_to?(:to_ary)
         payload = body.to_ary
+        resp_trailers = collect_response_trailers(body, env)
         body.close if body.respond_to?(:close)
-        worker.respond(cid, status, headers, payload)
+        if resp_trailers
+          worker.respond_with_trailers(cid, status, headers, payload, resp_trailers)
+        else
+          worker.respond(cid, status, headers, payload)
+        end
       elsif body.respond_to?(:to_path)
         path = body.to_path
-        if path.is_a?(String) && worker.respond_file(cid, status, headers, path)
+        has_tr = env[RACK_RESPONSE_TRAILERS].is_a?(Hash) && !env[RACK_RESPONSE_TRAILERS].empty?
+        if !has_tr && !body.respond_to?(:trailers) && path.is_a?(String) && worker.respond_file(cid, status, headers, path)
           body.close if body.respond_to?(:close)
         else
-          stream_response(worker, cid, status, headers, body)
+          stream_response(worker, cid, status, headers, body, env)
         end
       else
-        stream_response(worker, cid, status, headers, body)
+        stream_response(worker, cid, status, headers, body, env)
       end
     rescue StandardError
       worker.respond(cid, 500, ERROR_HEADERS, ERROR_BODY) unless hijack&.hijacked?
@@ -1852,7 +1896,7 @@ module Ferrox
                   res = worker.take_one_us(50_000, out_slot)
                 elsif headers && (partial_cb = headers[RACK_HIJACK]) && partial_cb.respond_to?(:call)
                   stream_committed = true
-                  partial_hijack_response(worker, cid, status, headers, partial_cb, body)
+                  partial_hijack_response(worker, cid, status, headers, partial_cb, body, env)
                   active_cid = nil
                   safe_call_after_request(after_request_complete, env, status) if after_request_complete
                   maybe_run_out_of_band(worker, out_of_band, worker_id)
@@ -1886,7 +1930,12 @@ module Ferrox
                   end
                 elsif body.instance_of?(Array)
                   active_cid = nil
-                  if after_request_complete || out_of_band
+                  if (resp_trailers = collect_response_trailers(body, env))
+                    worker.respond_with_trailers(cid, status, headers, body, resp_trailers)
+                    safe_call_after_request(after_request_complete, env, status) if after_request_complete
+                    maybe_run_out_of_band(worker, out_of_band, worker_id)
+                    res = worker.take_one_us(50_000, out_slot)
+                  elsif after_request_complete || out_of_band
                     worker.respond(cid, status, headers, body)
                     safe_call_after_request(after_request_complete, env, status) if after_request_complete
                     maybe_run_out_of_band(worker, out_of_band, worker_id)
@@ -1896,9 +1945,15 @@ module Ferrox
                   end
                 elsif body.respond_to?(:to_ary)
                   payload = body.to_ary
+                  resp_trailers = collect_response_trailers(body, env)
                   body.close if body.respond_to?(:close)
                   active_cid = nil
-                  if after_request_complete || out_of_band
+                  if resp_trailers
+                    worker.respond_with_trailers(cid, status, headers, payload, resp_trailers)
+                    safe_call_after_request(after_request_complete, env, status) if after_request_complete
+                    maybe_run_out_of_band(worker, out_of_band, worker_id)
+                    res = worker.take_one_us(50_000, out_slot)
+                  elsif after_request_complete || out_of_band
                     worker.respond(cid, status, headers, payload)
                     safe_call_after_request(after_request_complete, env, status) if after_request_complete
                     maybe_run_out_of_band(worker, out_of_band, worker_id)
@@ -1908,11 +1963,12 @@ module Ferrox
                   end
                 elsif body.respond_to?(:to_path)
                   path = body.to_path
-                  if path.is_a?(String) && worker.respond_file(cid, status, headers, path)
+                  has_tr = env[RACK_RESPONSE_TRAILERS].is_a?(Hash) && !env[RACK_RESPONSE_TRAILERS].empty?
+                  if !has_tr && !body.respond_to?(:trailers) && path.is_a?(String) && worker.respond_file(cid, status, headers, path)
                     body.close if body.respond_to?(:close)
                   else
                     stream_committed = true
-                    stream_response(worker, cid, status, headers, body)
+                    stream_response(worker, cid, status, headers, body, env)
                   end
                   active_cid = nil
                   safe_call_after_request(after_request_complete, env, status) if after_request_complete
@@ -1920,7 +1976,7 @@ module Ferrox
                   res = worker.take_one_us(50_000, out_slot)
                 else
                   stream_committed = true
-                  stream_response(worker, cid, status, headers, body)
+                  stream_response(worker, cid, status, headers, body, env)
                   active_cid = nil
                   safe_call_after_request(after_request_complete, env, status) if after_request_complete
                   maybe_run_out_of_band(worker, out_of_band, worker_id)
@@ -2025,6 +2081,7 @@ module Ferrox
                   env[RACK_EARLY_HINTS] = fiber_early_hints.reset!(cid) if fiber_early_hints
 
                   sync_payload = nil
+                  sync_trailers = nil
                   sent_status = nil
                   stream_committed = false
                   deferred_err = nil
@@ -2041,7 +2098,7 @@ module Ferrox
                       break
                     elsif headers && (partial_cb = headers[RACK_HIJACK]) && partial_cb.respond_to?(:call)
                       stream_committed = true
-                      partial_hijack_response(worker, cid, status, headers, partial_cb, body)
+                      partial_hijack_response(worker, cid, status, headers, partial_cb, body, env)
                       safe_call_after_request(after_request_complete, env, status) if after_request_complete
                       break
                     elsif status == 204 || status == 304
@@ -2058,24 +2115,27 @@ module Ferrox
                       sent_status = status
                     elsif body.instance_of?(Array)
                       sync_payload = body
+                      sync_trailers = collect_response_trailers(body, env)
                       sent_status = status
                     elsif body.respond_to?(:to_ary)
                       sync_payload = body.to_ary
+                      sync_trailers = collect_response_trailers(body, env)
                       body.close if body.respond_to?(:close)
                       sent_status = status
                     elsif body.respond_to?(:to_path)
                       path = body.to_path
-                      if path.is_a?(String) && worker.respond_file(cid, status, headers, path)
+                      has_tr = env[RACK_RESPONSE_TRAILERS].is_a?(Hash) && !env[RACK_RESPONSE_TRAILERS].empty?
+                      if !has_tr && !body.respond_to?(:trailers) && path.is_a?(String) && worker.respond_file(cid, status, headers, path)
                         body.close if body.respond_to?(:close)
                       else
                         stream_committed = true
-                        stream_response(worker, cid, status, headers, body)
+                        stream_response(worker, cid, status, headers, body, env)
                       end
                       safe_call_after_request(after_request_complete, env, status) if after_request_complete
                       break
                     else
                       stream_committed = true
-                      stream_response(worker, cid, status, headers, body)
+                      stream_response(worker, cid, status, headers, body, env)
                       safe_call_after_request(after_request_complete, env, status) if after_request_complete
                       break
                     end
@@ -2095,6 +2155,7 @@ module Ferrox
                       env,
                       500
                     )
+                    sync_trailers = nil
                     status = sent_status
                     deferred_err = err
                   rescue Exception => fatal # rubocop:disable Lint/RescueException
@@ -2112,6 +2173,13 @@ module Ferrox
                     raise fatal
                   ensure
                     req_input.close if req_input.is_a?(FileInput) && !req_hijack&.hijacked?
+                  end
+
+                  if sync_trailers
+                    worker.respond_with_trailers(cid, status, headers, sync_payload, sync_trailers)
+                    safe_call_error(on_error, deferred_err, env) if deferred_err && on_error
+                    safe_call_after_request(after_request_complete, env, sent_status) if after_request_complete
+                    break
                   end
 
                   if scheduler.has_pending? || after_request_complete || out_of_band || deferred_err

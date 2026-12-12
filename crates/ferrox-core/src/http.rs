@@ -244,6 +244,8 @@ pub struct ChunkedDecoder {
     line_buf: Vec<u8>,
     max_body_bytes: usize,
     body_bytes: usize,
+    trailers: Vec<(String, String)>,
+    trailer_bytes: usize,
 }
 
 impl ChunkedDecoder {
@@ -255,7 +257,14 @@ impl ChunkedDecoder {
             line_buf: Vec::new(),
             max_body_bytes,
             body_bytes: 0,
+            trailers: Vec::new(),
+            trailer_bytes: 0,
         }
+    }
+
+    #[inline]
+    pub fn take_trailers(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.trailers)
     }
 
     pub fn feed<F>(&mut self, input: &[u8], mut on_data: F) -> ChunkedFeedResult
@@ -374,8 +383,29 @@ impl ChunkedDecoder {
                         self.state = ChunkDecoderState::Done;
                         return ChunkedFeedResult::Complete { consumed: pos };
                     }
-                    if !self.line_buf.contains(&b':') || self.line_buf.contains(&b'\r') {
+                    if self.line_buf.contains(&b'\r') {
                         return ChunkedFeedResult::Invalid;
+                    }
+                    let Some(colon) = self.line_buf.iter().position(|&b| b == b':') else {
+                        return ChunkedFeedResult::Invalid;
+                    };
+                    let raw_name = &self.line_buf[..colon];
+                    if !is_valid_token(raw_name) {
+                        return ChunkedFeedResult::Invalid;
+                    }
+                    let raw_val = trim_ows(&self.line_buf[colon + 1..]);
+                    if raw_val.contains(&b'\r') || raw_val.contains(&b'\n') {
+                        return ChunkedFeedResult::Invalid;
+                    }
+                    let next_trailer_bytes = self.trailer_bytes + self.line_buf.len() + 2;
+                    if next_trailer_bytes > MAX_HEADER_BYTES || self.trailers.len() >= MAX_HEADERS {
+                        return ChunkedFeedResult::Invalid;
+                    }
+                    self.trailer_bytes = next_trailer_bytes;
+                    let name_lower = String::from_utf8_lossy(raw_name).to_ascii_lowercase();
+                    if !is_forbidden_trailer_name(&name_lower) {
+                        let val_str = String::from_utf8_lossy(raw_val).into_owned();
+                        self.trailers.push((name_lower, val_str));
                     }
                     self.line_buf.clear();
                 }
@@ -989,6 +1019,104 @@ pub fn write_error_response(err: ParseError, out: &mut Vec<u8>) {
 }
 
 pub const FINAL_CHUNK: &[u8] = b"0\r\n\r\n";
+
+/// Returns `true` when `bytes` is a non-empty RFC 9110 HTTP token (`1*tchar`).
+#[inline]
+pub fn is_valid_token(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.iter().all(|&b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Returns `true` for RFC 9110 §6.5.1 forbidden trailer field names (lowercase),
+/// pseudo-headers, empty names, and security-sensitive auth/cookie fields.
+#[inline]
+pub fn is_forbidden_trailer_name(name_lower: &str) -> bool {
+    if name_lower.is_empty() || name_lower.starts_with(':') {
+        return true;
+    }
+    matches!(
+        name_lower,
+        "transfer-encoding"
+            | "content-length"
+            | "host"
+            | "te"
+            | "trailer"
+            | "connection"
+            | "keep-alive"
+            | "upgrade"
+            | "proxy-connection"
+            | "authorization"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "www-authenticate"
+            | "cookie"
+            | "set-cookie"
+            | "cache-control"
+            | "expect"
+            | "max-forwards"
+            | "pragma"
+            | "range"
+            | "if-match"
+            | "if-none-match"
+            | "if-modified-since"
+            | "if-unmodified-since"
+            | "if-range"
+            | "age"
+            | "expires"
+            | "date"
+            | "location"
+            | "retry-after"
+            | "vary"
+            | "warning"
+            | "content-encoding"
+            | "content-type"
+            | "content-range"
+    )
+}
+
+/// Writes the HTTP/1.1 zero-length final chunk followed by any valid non-forbidden trailer fields.
+#[inline]
+pub fn write_final_chunk_with_trailers(trailers: &[(String, String)], out: &mut Vec<u8>) {
+    out.extend_from_slice(b"0\r\n");
+    for (k, v) in trailers {
+        let trimmed_k = k.trim();
+        if !is_valid_token(trimmed_k.as_bytes()) {
+            continue;
+        }
+        let k_lower = trimmed_k.to_ascii_lowercase();
+        if is_forbidden_trailer_name(&k_lower) {
+            continue;
+        }
+        if v.contains('\r') || v.contains('\n') {
+            continue;
+        }
+        let val_trimmed = v.trim_matches(|c| c == ' ' || c == '\t');
+        out.extend_from_slice(k_lower.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(val_trimmed.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+}
 
 /// Encodes a non-empty HTTP/1.1 Transfer-Encoding chunk frame using a stack buffer.
 #[inline]

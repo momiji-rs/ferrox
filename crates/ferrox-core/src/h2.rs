@@ -3,7 +3,9 @@ use crate::cors::CorsEngine;
 use crate::dispatch::{
     HeaderKeyKind, MethodKind, ParsedHeaders, ParsedRequest, Span, StreamControl, INLINE_HEADERS,
 };
-use crate::http::{classify_header, MAX_HEADER_BYTES};
+use crate::http::{
+    classify_header, is_forbidden_trailer_name, is_valid_token, MAX_HEADERS, MAX_HEADER_BYTES,
+};
 use fluke_hpack::{Decoder, Encoder};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -53,6 +55,7 @@ pub struct H2Request {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub body_file: Option<(std::fs::File, u64)>,
+    pub trailers: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -73,6 +76,7 @@ pub struct H2TimeoutOutcome {
 struct ContinuingHeaders {
     stream_id: u32,
     end_stream: bool,
+    is_trailer: bool,
     block: Vec<u8>,
     started_at: Instant,
 }
@@ -89,6 +93,7 @@ struct H2Stream {
     recv_consumed: u32,
     send_window: i64,
     pending_send: VecDeque<u8>,
+    pending_trailers: Option<Vec<(String, String)>>,
     send_end_stream: bool,
     end_stream_sent: bool,
     stream_ctrl: Option<Arc<StreamControl>>,
@@ -304,6 +309,36 @@ impl H2Conn {
         self.gc_streams();
     }
 
+    #[inline]
+    fn push_header_block(&mut self, stream_id: u32, encoded: &[u8], end_stream: bool) {
+        let max_chunk = self.peer_max_frame_size.max(LOCAL_MAX_FRAME_SIZE);
+        if encoded.len() <= max_chunk {
+            let mut flags = FLAG_END_HEADERS;
+            if end_stream {
+                flags |= FLAG_END_STREAM;
+            }
+            self.push_frame(FRAME_HEADERS, flags, stream_id, encoded);
+        } else {
+            let mut off = 0usize;
+            while off < encoded.len() {
+                let end = (off + max_chunk).min(encoded.len());
+                let is_first = off == 0;
+                let is_last = end == encoded.len();
+                let mut flags = if is_last { FLAG_END_HEADERS } else { 0 };
+                if is_first && end_stream {
+                    flags |= FLAG_END_STREAM;
+                }
+                let ftype = if is_first {
+                    FRAME_HEADERS
+                } else {
+                    FRAME_CONTINUATION
+                };
+                self.push_frame(ftype, flags, stream_id, &encoded[off..end]);
+                off = end;
+            }
+        }
+    }
+
     pub fn send_continue(&mut self, stream_id: u32) {
         if !self.streams.contains_key(&stream_id) {
             return;
@@ -312,27 +347,7 @@ impl H2Conn {
         let _ = self
             .encoder
             .encode_into([(b":status".as_slice(), b"100".as_slice())], &mut encoded);
-        let max_chunk = self.peer_max_frame_size.max(LOCAL_MAX_FRAME_SIZE);
-        if encoded.len() <= max_chunk {
-            self.push_frame(FRAME_HEADERS, FLAG_END_HEADERS, stream_id, &encoded);
-        } else {
-            let mut off = 0usize;
-            while off < encoded.len() {
-                let end = (off + max_chunk).min(encoded.len());
-                let ftype = if off == 0 {
-                    FRAME_HEADERS
-                } else {
-                    FRAME_CONTINUATION
-                };
-                let flags = if end == encoded.len() {
-                    FLAG_END_HEADERS
-                } else {
-                    0
-                };
-                self.push_frame(ftype, flags, stream_id, &encoded[off..end]);
-                off = end;
-            }
-        }
+        self.push_header_block(stream_id, &encoded, false);
     }
 
     pub fn send_response(
@@ -344,13 +359,42 @@ impl H2Conn {
         end_stream: bool,
         stream_ctrl: Option<Arc<StreamControl>>,
     ) {
+        self.send_response_with_trailers(
+            stream_id,
+            status,
+            headers,
+            body,
+            end_stream,
+            stream_ctrl,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_response_with_trailers(
+        &mut self,
+        stream_id: u32,
+        status: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+        end_stream: bool,
+        stream_ctrl: Option<Arc<StreamControl>>,
+        trailers: Option<Vec<(String, String)>>,
+    ) {
+        let is_interim = (100..200).contains(&status);
+        let filtered_trailers = if is_interim {
+            None
+        } else {
+            trailers.map(filter_h2_trailers).filter(|t| !t.is_empty())
+        };
+        let has_trailers = filtered_trailers.is_some();
+
         let Some(st) = self.streams.get_mut(&stream_id) else {
             if let Some(ctrl) = stream_ctrl {
                 ctrl.mark_closed();
             }
             return;
         };
-        let is_interim = (100..200).contains(&status);
         if st.timed_out || (!is_interim && st.response_started) {
             if let Some(ctrl) = stream_ctrl {
                 ctrl.mark_closed();
@@ -376,39 +420,17 @@ impl H2Conn {
         }
         let _ = self.encoder.encode_into(hdr_refs, &mut encoded);
 
-        let immediate_end = end_stream && body.is_empty();
-        let max_chunk = self.peer_max_frame_size.max(LOCAL_MAX_FRAME_SIZE);
-        if encoded.len() <= max_chunk {
-            let mut flags = FLAG_END_HEADERS;
-            if immediate_end {
-                flags |= FLAG_END_STREAM;
-            }
-            self.push_frame(FRAME_HEADERS, flags, stream_id, &encoded);
-        } else {
-            let mut off = 0usize;
-            while off < encoded.len() {
-                let end = (off + max_chunk).min(encoded.len());
-                let is_first = off == 0;
-                let is_last = end == encoded.len();
-                let mut flags = if is_last { FLAG_END_HEADERS } else { 0 };
-                if is_first && immediate_end {
-                    flags |= FLAG_END_STREAM;
-                }
-                let ftype = if is_first {
-                    FRAME_HEADERS
-                } else {
-                    FRAME_CONTINUATION
-                };
-                self.push_frame(ftype, flags, stream_id, &encoded[off..end]);
-                off = end;
-            }
-        }
+        let immediate_end = end_stream && body.is_empty() && !has_trailers;
+        self.push_header_block(stream_id, &encoded, immediate_end);
 
         if let Some(st) = self.streams.get_mut(&stream_id) {
             if immediate_end {
                 st.send_end_stream = true;
                 st.end_stream_sent = true;
             } else {
+                if has_trailers {
+                    st.pending_trailers = filtered_trailers;
+                }
                 if !body.is_empty() {
                     st.pending_send.extend(body);
                 }
@@ -416,6 +438,26 @@ impl H2Conn {
                     st.send_end_stream = true;
                 }
             }
+        }
+        self.flush_all_pending_data();
+        self.gc_streams();
+    }
+
+    pub fn send_trailers(&mut self, stream_id: u32, trailers: Vec<(String, String)>) {
+        let filtered = filter_h2_trailers(trailers);
+        if filtered.is_empty() {
+            self.send_data(stream_id, &[], true);
+            return;
+        }
+        if let Some(st) = self.streams.get_mut(&stream_id) {
+            if st.timed_out || st.end_stream_sent {
+                return;
+            }
+            st.activity_since = Instant::now();
+            st.pending_trailers = Some(filtered);
+            st.send_end_stream = true;
+        } else {
+            return;
         }
         self.flush_all_pending_data();
         self.gc_streams();
@@ -558,71 +600,90 @@ impl H2Conn {
         let max_frame = self.peer_max_frame_size.max(LOCAL_MAX_FRAME_SIZE) as i64;
         let ids: Vec<u32> = self.streams.keys().copied().collect();
         for sid in ids {
-            let Some(st) = self.streams.get_mut(&sid) else {
-                continue;
-            };
-            while !st.pending_send.is_empty() && self.outbound.len() < MAX_H2_OUTBOUND_BYTES {
-                let outbound_budget =
-                    MAX_H2_OUTBOUND_BYTES.saturating_sub(self.outbound.len()) as i64;
-                let avail = self
-                    .conn_send_window
-                    .min(st.send_window)
-                    .min(max_frame)
-                    .min(outbound_budget);
-                if avail <= 0 {
-                    break;
-                }
-                let take = (avail as usize).min(st.pending_send.len());
-                let mut chunk = Vec::with_capacity(take);
-                for _ in 0..take {
-                    chunk.push(st.pending_send.pop_front().unwrap());
-                }
-                self.conn_send_window -= take as i64;
-                st.send_window -= take as i64;
-                let finish_here = st.send_end_stream && st.pending_send.is_empty();
-                let flags = if finish_here { FLAG_END_STREAM } else { 0 };
-                let header = [
-                    ((take >> 16) & 0xff) as u8,
-                    ((take >> 8) & 0xff) as u8,
-                    (take & 0xff) as u8,
-                    FRAME_DATA,
-                    flags,
-                    ((sid >> 24) & 0x7f) as u8,
-                    ((sid >> 16) & 0xff) as u8,
-                    ((sid >> 8) & 0xff) as u8,
-                    (sid & 0xff) as u8,
-                ];
-                self.outbound.extend_from_slice(&header);
-                self.outbound.extend_from_slice(&chunk);
-                if let Some(ref ctrl) = st.stream_ctrl {
-                    if let Some(last) = self.outbound_credits.last_mut() {
-                        if Arc::ptr_eq(&last.0, ctrl) {
-                            last.1 += take;
+            let mut finish_with_trailers: Option<Vec<(String, String)>> = None;
+            {
+                let Some(st) = self.streams.get_mut(&sid) else {
+                    continue;
+                };
+                let has_trailers = st.pending_trailers.is_some();
+                while !st.pending_send.is_empty() && self.outbound.len() < MAX_H2_OUTBOUND_BYTES {
+                    let outbound_budget =
+                        MAX_H2_OUTBOUND_BYTES.saturating_sub(self.outbound.len()) as i64;
+                    let avail = self
+                        .conn_send_window
+                        .min(st.send_window)
+                        .min(max_frame)
+                        .min(outbound_budget);
+                    if avail <= 0 {
+                        break;
+                    }
+                    let take = (avail as usize).min(st.pending_send.len());
+                    let mut chunk = Vec::with_capacity(take);
+                    for _ in 0..take {
+                        chunk.push(st.pending_send.pop_front().unwrap());
+                    }
+                    self.conn_send_window -= take as i64;
+                    st.send_window -= take as i64;
+                    let finish_here =
+                        st.send_end_stream && st.pending_send.is_empty() && !has_trailers;
+                    let flags = if finish_here { FLAG_END_STREAM } else { 0 };
+                    let header = [
+                        ((take >> 16) & 0xff) as u8,
+                        ((take >> 8) & 0xff) as u8,
+                        (take & 0xff) as u8,
+                        FRAME_DATA,
+                        flags,
+                        ((sid >> 24) & 0x7f) as u8,
+                        ((sid >> 16) & 0xff) as u8,
+                        ((sid >> 8) & 0xff) as u8,
+                        (sid & 0xff) as u8,
+                    ];
+                    self.outbound.extend_from_slice(&header);
+                    self.outbound.extend_from_slice(&chunk);
+                    if let Some(ref ctrl) = st.stream_ctrl {
+                        if let Some(last) = self.outbound_credits.last_mut() {
+                            if Arc::ptr_eq(&last.0, ctrl) {
+                                last.1 += take;
+                            } else {
+                                self.outbound_credits.push((Arc::clone(ctrl), take));
+                            }
                         } else {
                             self.outbound_credits.push((Arc::clone(ctrl), take));
                         }
-                    } else {
-                        self.outbound_credits.push((Arc::clone(ctrl), take));
+                    }
+                    if finish_here {
+                        st.end_stream_sent = true;
                     }
                 }
-                if finish_here {
-                    st.end_stream_sent = true;
+                if st.send_end_stream && st.pending_send.is_empty() && !st.end_stream_sent {
+                    if let Some(trailers) = st.pending_trailers.take() {
+                        st.end_stream_sent = true;
+                        finish_with_trailers = Some(trailers);
+                    } else {
+                        let header = [
+                            0,
+                            0,
+                            0,
+                            FRAME_DATA,
+                            FLAG_END_STREAM,
+                            ((sid >> 24) & 0x7f) as u8,
+                            ((sid >> 16) & 0xff) as u8,
+                            ((sid >> 8) & 0xff) as u8,
+                            (sid & 0xff) as u8,
+                        ];
+                        self.outbound.extend_from_slice(&header);
+                        st.end_stream_sent = true;
+                    }
                 }
             }
-            if st.send_end_stream && st.pending_send.is_empty() && !st.end_stream_sent {
-                let header = [
-                    0,
-                    0,
-                    0,
-                    FRAME_DATA,
-                    FLAG_END_STREAM,
-                    ((sid >> 24) & 0x7f) as u8,
-                    ((sid >> 16) & 0xff) as u8,
-                    ((sid >> 8) & 0xff) as u8,
-                    (sid & 0xff) as u8,
-                ];
-                self.outbound.extend_from_slice(&header);
-                st.end_stream_sent = true;
+            if let Some(trailers) = finish_with_trailers {
+                let mut encoded = Vec::with_capacity(128);
+                let hdr_refs: Vec<(&[u8], &[u8])> = trailers
+                    .iter()
+                    .map(|(k, v)| (k.as_bytes(), v.as_bytes()))
+                    .collect();
+                let _ = self.encoder.encode_into(hdr_refs, &mut encoded);
+                self.push_header_block(sid, &encoded, true);
             }
         }
         self.gc_streams();
@@ -814,11 +875,23 @@ impl H2Conn {
         payload: &[u8],
         events: &mut Vec<H2Event>,
     ) -> Result<(), u32> {
-        if stream_id == 0 || stream_id.is_multiple_of(2) || stream_id <= self.last_client_stream_id
-        {
+        if stream_id == 0 || stream_id.is_multiple_of(2) {
             return Err(ERR_PROTOCOL_ERROR);
         }
-        self.last_client_stream_id = stream_id;
+        let is_trailer = self
+            .streams
+            .get(&stream_id)
+            .is_some_and(|st| !st.recv_end_stream);
+        if is_trailer {
+            if (flags & FLAG_END_STREAM) == 0 {
+                return Err(ERR_PROTOCOL_ERROR);
+            }
+        } else {
+            if stream_id <= self.last_client_stream_id {
+                return Err(ERR_PROTOCOL_ERROR);
+            }
+            self.last_client_stream_id = stream_id;
+        }
 
         let mut slice = payload;
         if (flags & FLAG_PADDED) != 0 {
@@ -841,11 +914,16 @@ impl H2Conn {
 
         let end_stream = (flags & FLAG_END_STREAM) != 0;
         if (flags & FLAG_END_HEADERS) != 0 {
-            self.finish_headers(stream_id, end_stream, slice, events)
+            if is_trailer {
+                self.finish_trailers(stream_id, slice, events)
+            } else {
+                self.finish_headers(stream_id, end_stream, slice, events)
+            }
         } else {
             self.continuing = Some(ContinuingHeaders {
                 stream_id,
                 end_stream,
+                is_trailer,
                 block: slice.to_vec(),
                 started_at: Instant::now(),
             });
@@ -871,11 +949,92 @@ impl H2Conn {
         }
         cont.block.extend_from_slice(payload);
         if (flags & FLAG_END_HEADERS) != 0 {
-            self.finish_headers(cont.stream_id, cont.end_stream, &cont.block, events)
+            if cont.is_trailer {
+                self.finish_trailers(cont.stream_id, &cont.block, events)
+            } else {
+                self.finish_headers(cont.stream_id, cont.end_stream, &cont.block, events)
+            }
         } else {
             self.continuing = Some(cont);
             Ok(())
         }
+    }
+
+    fn finish_trailers(
+        &mut self,
+        stream_id: u32,
+        block: &[u8],
+        events: &mut Vec<H2Event>,
+    ) -> Result<(), u32> {
+        let decoded = self
+            .decoder
+            .decode(block)
+            .map_err(|_| ERR_COMPRESSION_ERROR)?;
+        if decoded.len() > MAX_HEADERS {
+            return Err(ERR_PROTOCOL_ERROR);
+        }
+
+        let mut trailers: Vec<(String, String)> = Vec::with_capacity(decoded.len());
+        for (raw_name, raw_val) in decoded {
+            let name = String::from_utf8(raw_name).map_err(|_| ERR_PROTOCOL_ERROR)?;
+            let val = String::from_utf8(raw_val).map_err(|_| ERR_PROTOCOL_ERROR)?;
+            if name.starts_with(':')
+                || name.bytes().any(|b| b.is_ascii_uppercase())
+                || !is_valid_token(name.as_bytes())
+                || val.contains('\r')
+                || val.contains('\n')
+            {
+                return Err(ERR_PROTOCOL_ERROR);
+            }
+            if !is_forbidden_trailer_name(&name) {
+                trailers.push((name, val));
+            }
+        }
+
+        let body_finish_err = {
+            let Some(st) = self.streams.get_mut(&stream_id) else {
+                return Err(ERR_PROTOCOL_ERROR);
+            };
+            if st.recv_end_stream {
+                return Err(ERR_PROTOCOL_ERROR);
+            }
+            st.recv_end_stream = true;
+            if st.rejected {
+                None
+            } else {
+                let body_buf = std::mem::take(&mut st.recv_body);
+                if let Some(mut req) = st.pending_req.take() {
+                    match body_buf.finish() {
+                        Ok(FinishedBody::Empty) => {
+                            req.trailers = trailers;
+                            events.push(H2Event::Request(req));
+                            None
+                        }
+                        Ok(FinishedBody::Memory(v)) => {
+                            req.body = v;
+                            req.trailers = trailers;
+                            events.push(H2Event::Request(req));
+                            None
+                        }
+                        Ok(FinishedBody::File { file, len }) => {
+                            req.body_file = Some((file, len));
+                            req.trailers = trailers;
+                            events.push(H2Event::Request(req));
+                            None
+                        }
+                        Err(_) => Some(()),
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(()) = body_finish_err {
+            self.send_rst_stream(stream_id, ERR_INTERNAL_ERROR);
+            return Ok(());
+        }
+        self.gc_streams();
+        Ok(())
     }
 
     fn finish_headers(
@@ -966,6 +1125,7 @@ impl H2Conn {
             headers,
             body: Vec::new(),
             body_file: None,
+            trailers: Vec::new(),
         };
 
         let now = Instant::now();
@@ -984,6 +1144,7 @@ impl H2Conn {
                     recv_consumed: 0,
                     send_window: self.peer_initial_window as i64,
                     pending_send: VecDeque::new(),
+                    pending_trailers: None,
                     send_end_stream: false,
                     end_stream_sent: false,
                     stream_ctrl: None,
@@ -1013,6 +1174,7 @@ impl H2Conn {
                     recv_consumed: 0,
                     send_window: self.peer_initial_window as i64,
                     pending_send: VecDeque::new(),
+                    pending_trailers: None,
                     send_end_stream: false,
                     end_stream_sent: false,
                     stream_ctrl: None,
@@ -1271,5 +1433,24 @@ pub fn h2_request_to_parsed(
         client_cert_verified: false,
         remote_addr: None,
         pending_cors,
+        trailers: req.trailers,
     }
+}
+
+#[inline]
+fn filter_h2_trailers(trailers: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(trailers.len());
+    for (k, v) in trailers {
+        let trimmed_k = k.trim();
+        if !is_valid_token(trimmed_k.as_bytes()) {
+            continue;
+        }
+        let k_lower = trimmed_k.to_ascii_lowercase();
+        if is_forbidden_trailer_name(&k_lower) || v.contains('\r') || v.contains('\n') {
+            continue;
+        }
+        let val_trimmed = v.trim_matches(|c| c == ' ' || c == '\t').to_string();
+        out.push((k_lower, val_trimmed));
+    }
+    out
 }
