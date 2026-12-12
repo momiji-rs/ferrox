@@ -3,6 +3,7 @@
 
 $LOAD_PATH.unshift(File.expand_path("../lib", __dir__)) unless $LOAD_PATH.include?(File.expand_path("../lib", __dir__))
 
+require "ferrox"
 require "fileutils"
 require "json"
 require "net/http"
@@ -476,6 +477,7 @@ module Ferrox
             preload_app: true,
             nakayoshi_fork: true,
             fork_worker: #{opts[:fork_worker] ? 0 : false},
+            http3: #{opts[:tls].inspect},
             tls_cert: #{tls_cert.inspect},
             tls_key: #{tls_key.inspect},
             tls_handshake_timeout: 0.4,
@@ -494,6 +496,7 @@ module Ferrox
                 "pid" => Process.pid,
                 "port" => s.port,
                 "ports" => s.ports,
+                "h3_ports" => s.h3_ports,
                 "control_port" => s.control_port,
                 "child_pids" => s.child_pids
               }
@@ -529,6 +532,7 @@ module Ferrox
         boot_info = JSON.parse(File.read(ready_file))
         primary_port = boot_info.fetch("ports")[0]
         proxy_port = boot_info.fetch("ports")[1]
+        h3_port = Array(boot_info["h3_ports"]).first
         ctl_port = boot_info.fetch("control_port")
         worker0_pid_initial = Array(boot_info["child_pids"]).first
         pid_mu.synchronize do
@@ -680,8 +684,11 @@ module Ferrox
                     end
                     break if goaway && !status_ok
                   rescue EOFError, Errno::ECONNRESET, Errno::EPIPE, OpenSSL::SSL::SSLError => e
-                    # Idle TLS/H2 connection closed cleanly while sibling drained during refork/phased_restart
-                    break if sid > 1
+                    # Idle TLS/H2 connection closed cleanly while sibling drained during refork/phased_restart.
+                    # On Linux OpenSSL 3.2+, concurrent write vs server GOAWAY + close_notify can surface tls_retry_write_records on sid == 1.
+                    if sid > 1 || (e.is_a?(OpenSSL::SSL::SSLError) && e.message.include?("tls_retry_write_records"))
+                      break
+                    end
 
                     raise e
                   end
@@ -712,6 +719,34 @@ module Ferrox
                 nil
               end
               sleep 0.06
+            end
+          end
+
+          # T4: HTTP/3 (QUIC) requests
+          if h3_port
+            workers << Thread.new do
+              until stop_flag
+                h3 = nil
+                begin
+                  h3 = Ferrox::Native::H3Client.connect("127.0.0.1", h3_port, { server_name: "localhost", timeout: 1.5 })
+                  3.times do
+                    break if stop_flag
+
+                    st, _hdrs, body = h3.request("GET", "/fast", {}, nil, nil)
+                    raise "TLS H3 unexpected: status=#{st} body=#{body}" unless st == 200 && body.start_with?("ok:")
+
+                    inc.call(:tls_h3)
+                  end
+                rescue StandardError => e
+                  unless stop_flag
+                    transient = e.message.match?(/QUIC|HTTP\/3 .*timeout|closed|reset|Connection/i)
+                    record_error.call("tls_h3", e) unless transient
+                  end
+                ensure
+                  h3&.close rescue nil
+                end
+                sleep 0.01
+              end
             end
           end
         else

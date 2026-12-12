@@ -223,6 +223,15 @@ impl ConnStream {
         }
     }
 
+    pub fn send_close_notify(&mut self) {
+        if let ConnStream::Tls { io, tls } = self {
+            if !tls.is_handshaking() {
+                tls.send_close_notify();
+                let _ = tls.write_tls(io);
+            }
+        }
+    }
+
     #[inline]
     pub fn has_verified_client_cert(&self) -> bool {
         match self {

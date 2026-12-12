@@ -525,6 +525,37 @@ class Http3Test < Minitest::Test
     ensure
       mixed_srv.stop
     end
+
+    # 6. Multiprocess cluster mode populates master.h3_ports and serves HTTP/3
+    cluster_app = Ractor.shareable_proc do |env|
+      [200, { "content-type" => "application/json" }, [JSON.generate({ proto: env["SERVER_PROTOCOL"], pid: Process.pid })]]
+    end
+    cluster_srv = Ferrox::Server.new(
+      cluster_app,
+      port: 0,
+      processes: 2,
+      workers: 1,
+      mode: :ractor,
+      tls_cert: certs[:cert],
+      tls_key: certs[:key],
+      http3: true
+    ).start
+    begin
+      assert_equal 2, cluster_srv.child_pids.size
+      assert_equal [cluster_srv.port], cluster_srv.h3_ports
+      h3_cluster = Ferrox::Native::H3Client.connect("127.0.0.1", cluster_srv.h3_ports.first, { ca: certs[:ca], server_name: "localhost" })
+      begin
+        st, _h, body = h3_cluster.request("GET", "/cluster", {}, nil, nil)
+        assert_equal 200, st
+        parsed = JSON.parse(body)
+        assert_equal "HTTP/3", parsed["proto"]
+        assert_includes cluster_srv.child_pids, parsed["pid"]
+      ensure
+        h3_cluster&.close
+      end
+    ensure
+      cluster_srv.stop
+    end
   ensure
     FileUtils.rm_rf(dir) if dir
   end

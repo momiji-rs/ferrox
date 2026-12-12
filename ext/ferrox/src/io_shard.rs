@@ -627,29 +627,46 @@ impl ShardRunner {
         let now = Instant::now();
         let grace = Duration::from_millis(50);
         for conn_id in 0..self.conns.len() {
-            let close_h2 = match self.conns[conn_id].as_mut() {
-                Some(c) if c.state == ConnState::LingeringClose => true,
+            let mut close_now = false;
+            let mut flush_h2 = false;
+            match self.conns[conn_id].as_mut() {
+                Some(c) if c.state == ConnState::LingeringClose => {
+                    close_now = true;
+                }
                 Some(c) if c.state == ConnState::Reading => {
-                    !c.reading_body
+                    close_now = !c.reading_body
                         && c.active_body.is_none()
                         && c.read_pos >= c.read_buf.len()
-                        && (c.served_requests > 0 || now.duration_since(c.state_since) >= grace)
+                        && (c.served_requests > 0 || now.duration_since(c.state_since) >= grace);
                 }
                 Some(c) if c.state == ConnState::H2 => {
                     if let Some(ref mut h2) = c.h2 {
-                        if h2.in_flight_count() == 0 {
-                            h2.send_goaway(ERR_NO_ERROR);
-                            true
-                        } else {
-                            false
+                        let idle_ready = h2.in_flight_count() == 0
+                            && (c.served_requests > 0
+                                || now.duration_since(c.state_since) >= grace);
+                        if idle_ready {
+                            if !h2.is_closed() {
+                                h2.send_goaway(ERR_NO_ERROR);
+                                flush_h2 = true;
+                            } else if h2.has_outbound()
+                                || c.write_buf.is_some()
+                                || !c.write_queue.is_empty()
+                                || c.stream.wants_write()
+                            {
+                                flush_h2 = true;
+                            } else {
+                                close_now = true;
+                            }
                         }
                     } else {
-                        true
+                        close_now = true;
                     }
                 }
-                _ => false,
-            };
-            if close_h2 {
+                _ => {}
+            }
+            if flush_h2 {
+                self.flush_h2_conn(conn_id);
+            } else if close_now {
                 self.close_conn(conn_id);
             }
         }
@@ -1035,6 +1052,7 @@ impl ShardRunner {
                         self.put_buf(hb);
                     }
                 }
+                conn.stream.send_close_notify();
                 let _ = self.poll.registry().deregister(&mut conn.stream);
                 self.put_buf(conn.read_buf);
                 if let Some(wb) = conn.write_buf {
@@ -2839,10 +2857,25 @@ impl ShardRunner {
                         .h2
                         .as_ref()
                         .is_some_and(|h| h.is_closed() && h.in_flight_count() == 0);
-                    if should_close
-                        || self.server.shards_shutdown.load(Ordering::Relaxed)
-                            && conn.h2.as_ref().is_some_and(|h| h.in_flight_count() == 0)
+                    if should_close {
+                        self.close_conn(conn_id);
+                        return;
+                    }
+                    if self.server.shards_shutdown.load(Ordering::Relaxed)
+                        && conn.served_requests > 0
+                        && conn.h2.as_ref().is_some_and(|h| h.in_flight_count() == 0)
                     {
+                        let queued_goaway = conn.h2.as_mut().is_some_and(|h| {
+                            if !h.is_closed() {
+                                h.send_goaway(ERR_NO_ERROR);
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if queued_goaway {
+                            continue;
+                        }
                         self.close_conn(conn_id);
                         return;
                     }

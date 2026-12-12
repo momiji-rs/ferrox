@@ -2973,12 +2973,20 @@ module Ferrox
             tls_ca: eb[:tls_ca],
             tls_verify_client: eb[:tls_verify_client],
             tls_sni: eb[:tls_sni],
+            http3: eb[:http3],
             listener_fd: efd
           }.compact
           extra_ports << eport
         end
       end
       @ports = [@port, *extra_ports]
+      @h3_ports = []
+      @h3_ports << @port if @http3 && !@unix && @port && @port > 0 && @tls_cert
+      @master_extra_binds.each do |eb|
+        want_h3 = eb.key?(:http3) ? !!eb[:http3] : @http3
+        has_tls = !!(eb[:tls] || eb[:tls_cert])
+        @h3_ports << eb[:port] if want_h3 && has_tls && !eb[:unix] && eb[:port] && eb[:port] > 0
+      end
       @cluster_metrics_id = Native.cluster_metrics_create_with_capacity(@processes, @max_processes)
       if @control_bind && !@control_bind.empty?
         @control_id, @control_port = Native.control_start_master(
@@ -3293,7 +3301,7 @@ module Ferrox
         next spec unless cfg
 
         merged = spec.dup
-        %i[proxy_protocol tls tls_cert tls_key tls_ca tls_verify_client tls_sni].each do |k|
+        %i[proxy_protocol tls tls_cert tls_key tls_ca tls_verify_client tls_sni http3].each do |k|
           merged[k] = cfg[k] if cfg.key?(k)
         end
         merged

@@ -1011,4 +1011,152 @@ class Http2Test < Minitest::Test
       FileUtils.remove_entry(dir) if dir && File.directory?(dir)
     end
   end
+
+  def read_tls_h2_frame(ssl, timeout: 5.0)
+    read_exact_tls = lambda do |n|
+      buf = (+"").b
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+      while buf.bytesize < n
+        rem = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        raise "TLS H2 read timeout" if rem <= 0
+
+        chunk = ssl.read_nonblock(n - buf.bytesize, exception: false)
+        if chunk.nil?
+          return nil
+        elsif chunk == :wait_readable
+          IO.select([ssl], nil, nil, rem)
+        elsif chunk == :wait_writable
+          IO.select(nil, [ssl], nil, rem)
+        else
+          buf << chunk
+        end
+      end
+      buf
+    end
+
+    hdr = read_exact_tls.call(9)
+    return nil unless hdr
+
+    len = ("\x00".b + hdr.byteslice(0, 3)).unpack1("N")
+    type, flags, raw_sid = hdr.byteslice(3, 6).unpack("CCN")
+    payload = len.positive? ? read_exact_tls.call(len) : "".b
+    { type: type, flags: flags, stream_id: raw_sid & 0x7fffffff, payload: payload }
+  end
+
+  def test_h2_graceful_shutdown_flushes_goaway_on_h2c_and_tls
+    # 1. h2c idle connection must receive GOAWAY(NO_ERROR) before EOF on server.stop
+    server = Ferrox::Server.new(MultiplexAndFlowApp.new, port: 0, mode: :ractor).start
+    client = nil
+    stop_thr = nil
+    begin
+      client = H2Client.connect("127.0.0.1", server.port)
+      client.send_request(1, method: "GET", path: "/fast", authority: "127.0.0.1:#{server.port}")
+      responses, = client.collect_responses([1])
+      assert_equal "200", responses[1][:status]
+
+      stop_thr = Thread.new { server.stop }
+
+      goaway_frame = nil
+      5.times do
+        frame = client.read_frame(timeout: 3.0)
+        break unless frame
+
+        if frame[:type] == H2Client::FRAME_GOAWAY
+          goaway_frame = frame
+          break
+        elsif frame[:type] == H2Client::FRAME_SETTINGS && (frame[:flags] & H2Client::FLAG_ACK).zero?
+          client.send_frame(H2Client::FRAME_SETTINGS, H2Client::FLAG_ACK, 0)
+        elsif frame[:type] == H2Client::FRAME_PING && (frame[:flags] & H2Client::FLAG_ACK).zero?
+          client.send_frame(H2Client::FRAME_PING, H2Client::FLAG_ACK, 0, frame[:payload])
+        end
+      end
+
+      refute_nil goaway_frame, "Expected server to flush H2 GOAWAY before closing h2c socket on shutdown"
+      assert_equal 0, goaway_frame[:stream_id]
+      last_sid, err_code = goaway_frame[:payload].unpack("NN")
+      assert_equal 1, last_sid & 0x7fffffff
+      assert_equal 0, err_code
+    ensure
+      client&.close rescue nil
+      stop_thr&.join(5)
+      server&.stop rescue nil
+    end
+
+    # 2. TLS ALPN h2 idle connection must receive GOAWAY(NO_ERROR) cleanly over TLS before close_notify
+    dir = Dir.mktmpdir("ferrox-h2-goaway-tls")
+    tls_server = nil
+    ssl = nil
+    tls_stop_thr = nil
+    begin
+      cert_path, key_path = generate_self_signed_cert(dir)
+      tls_server = Ferrox::Server.new(
+        MultiplexAndFlowApp.new,
+        port: 0,
+        mode: :ractor,
+        tls_cert: cert_path,
+        tls_key: key_path
+      ).start
+
+      ctx = OpenSSL::SSL::SSLContext.new
+      ctx.verify_mode = OpenSSL::SSL::VERIFY_NONE
+      ctx.alpn_protocols = ["h2", "http/1.1"]
+
+      tcp = TCPSocket.new("127.0.0.1", tls_server.port)
+      ssl = OpenSSL::SSL::SSLSocket.new(tcp, ctx)
+      ssl.sync_close = true
+      ssl.connect
+      assert_equal "h2", ssl.alpn_protocol
+
+      hpack = HpackCodec.new
+      ssl.write(H2Client::PREFACE)
+      ssl.write([0].pack("N").byteslice(1, 3) + [H2Client::FRAME_SETTINGS, 0, 0].pack("CCN"))
+      hdr_block = hpack.encode_headers([
+        [":method", "GET"],
+        [":path", "/fast"],
+        [":scheme", "https"],
+        [":authority", "127.0.0.1:#{tls_server.port}"]
+      ])
+      ssl.write([hdr_block.bytesize].pack("N").byteslice(1, 3) + [H2Client::FRAME_HEADERS, H2Client::FLAG_END_HEADERS | H2Client::FLAG_END_STREAM, 1].pack("CCN") + hdr_block)
+      ssl.flush
+
+      done_stream = false
+      until done_stream
+        frame = read_tls_h2_frame(ssl)
+        refute_nil frame, "Unexpected EOF waiting for initial TLS H2 response"
+        if frame[:type] == H2Client::FRAME_SETTINGS && (frame[:flags] & H2Client::FLAG_ACK).zero?
+          ssl.write([0].pack("N").byteslice(1, 3) + [H2Client::FRAME_SETTINGS, H2Client::FLAG_ACK, 0].pack("CCN"))
+          ssl.flush
+        elsif (frame[:type] == H2Client::FRAME_HEADERS || frame[:type] == H2Client::FRAME_DATA) && frame[:stream_id] == 1
+          done_stream = true if (frame[:flags] & H2Client::FLAG_END_STREAM) != 0
+        end
+      end
+
+      tls_stop_thr = Thread.new { tls_server.stop }
+
+      tls_goaway = nil
+      5.times do
+        frame = read_tls_h2_frame(ssl, timeout: 3.0)
+        break unless frame
+
+        if frame[:type] == H2Client::FRAME_GOAWAY
+          tls_goaway = frame
+          break
+        elsif frame[:type] == H2Client::FRAME_SETTINGS && (frame[:flags] & H2Client::FLAG_ACK).zero?
+          ssl.write([0].pack("N").byteslice(1, 3) + [H2Client::FRAME_SETTINGS, H2Client::FLAG_ACK, 0].pack("CCN"))
+          ssl.flush
+        end
+      end
+
+      refute_nil tls_goaway, "Expected server to flush H2 GOAWAY over TLS before EOF on shutdown"
+      assert_equal 0, tls_goaway[:stream_id]
+      last_sid, err_code = tls_goaway[:payload].unpack("NN")
+      assert_equal 1, last_sid & 0x7fffffff
+      assert_equal 0, err_code
+    ensure
+      ssl&.close rescue nil
+      tls_stop_thr&.join(5)
+      tls_server&.stop rescue nil
+      FileUtils.remove_entry(dir) if dir && File.directory?(dir)
+    end
+  end
 end

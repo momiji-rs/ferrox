@@ -954,7 +954,7 @@ pub fn run_h3_shard(
         };
         let mut quic_server_cfg = QuicProtoServerConfig::with_crypto(quic_crypto);
         let mut transport = TransportConfig::default();
-        let idle_ms = server.limits.keepalive_timeout_ms.clamp(5_000, 300_000);
+        let idle_ms = server.limits.keepalive_timeout_ms.clamp(1_000, 300_000);
         if let Ok(dur) = Duration::from_millis(idle_ms).try_into() {
             transport.max_idle_timeout(Some(dur));
         }

@@ -62,6 +62,7 @@ class SoakSmokeTest < Minitest::Test
     assert_equal true, res[:worker0_pid_preserved]
     assert_operator res[:metrics_seen][:tls_h1], :>, 0
     assert_operator res[:metrics_seen][:tls_h2], :>, 0
+    assert_operator res[:metrics_seen][:tls_h3], :>, 0
     assert_operator res[:metrics_seen][:uploads], :>, 0
     assert_operator res[:metrics_seen][:rejected_413], :>, 0
   end
