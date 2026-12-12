@@ -359,6 +359,8 @@ module Ferrox
       @options = {}
       @cors_rules = []
       @binds = []
+      @plugins = []
+      @sidecars = []
       instance_eval(&block) if block_given?
     end
 
@@ -783,6 +785,42 @@ module Ferrox
       self
     end
 
+    def plugin(name, **opts)
+      klass = Ferrox::Plugin.find(name)
+      sym = name.to_s.strip.downcase.to_sym
+      instance = klass.new(name: sym, options: opts)
+      instance.config(self)
+      @plugins << { name: sym, options: opts, configured: true }
+      self
+    end
+
+    def plugins
+      @plugins.map(&:dup)
+    end
+
+    def supervise(name, command: nil, env: {}, chdir: nil, respawn: true, max_restarts: nil, grace_timeout: 10.0, &block)
+      raise ArgumentError, "supervise name cannot be empty" if name.nil? || name.to_s.strip.empty?
+      if (command.nil? || (command.respond_to?(:empty?) && command.empty?)) && block.nil?
+        raise ArgumentError, "supervise #{name.inspect} requires either :command or a block"
+      end
+
+      @sidecars << {
+        name: name.to_sym,
+        command: command,
+        env: env || {},
+        chdir: chdir&.to_s,
+        respawn: !!respawn,
+        max_restarts: max_restarts,
+        grace_timeout: Float(grace_timeout),
+        block: block
+      }
+      self
+    end
+
+    def sidecars
+      @sidecars.map(&:dup)
+    end
+
     def cors(rule = nil, **rule_opts)
       opts = rule ? rule.transform_keys(&:to_sym).merge(rule_opts) : rule_opts
       raise ArgumentError, "cors rule requires :origins" unless opts.key?(:origins)
@@ -804,6 +842,8 @@ module Ferrox
       end
       result[:cors] = @cors_rules.map(&:dup) if result.key?(:cors)
       result[:binds] = @binds.map(&:dup) if @binds.size > 1
+      result[:plugins] = @plugins.map(&:dup) unless @plugins.empty?
+      result[:sidecars] = @sidecars.map(&:dup) unless @sidecars.empty?
       result
     end
 

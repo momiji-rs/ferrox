@@ -65,6 +65,9 @@ module Ferrox
         # Native control plane (TCP or Unix socket) for ferroxctl / Prometheus / readiness probes:
         # control_bind "127.0.0.1:9293"
         # control_token ENV["FERROX_CONTROL_TOKEN"]
+
+        # Optional Rails 8 single-host Solid Queue sidecar supervision:
+        # plugin :solid_queue if ENV["SOLID_QUEUE_IN_FERROX"] || ENV["SOLID_QUEUE_IN_PUMA"]
         #{rails_hooks.chomp}
       RUBY
     end

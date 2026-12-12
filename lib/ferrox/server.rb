@@ -507,7 +507,9 @@ module Ferrox
       after_phased_restart: nil,
       before_hot_restart: nil,
       restart_command: nil,
-      restart_file: nil
+      restart_file: nil,
+      plugins: [],
+      sidecars: []
     }.freeze
 
     attr_reader :host, :port, :ports, :processes, :max_processes, :workers, :max_workers, :mode,
@@ -518,7 +520,7 @@ module Ferrox
                 :worker_timeout, :max_worker_rss, :watchdog_kills, :rss_rotations,
                 :inherited_listeners, :restart_command, :restart_file, :file_restarts,
                 :tls_handshake_timeout, :shutdown_timeout, :body_timeout, :max_body_size,
-                :access_log, :access_log_format
+                :access_log, :access_log_format, :plugins, :sidecars
 
     def initialize(
       app = nil,
@@ -583,6 +585,8 @@ module Ferrox
       before_hot_restart: UNSET,
       restart_command: UNSET,
       restart_file: UNSET,
+      plugins: UNSET,
+      sidecars: UNSET,
       config_file: nil
     )
       @config_file = config_file
@@ -719,6 +723,12 @@ module Ferrox
       @file_restarts = 0
       @restart_file_mtime = nil
       @last_restart_file_check = 0.0
+      @plugins = normalize_plugins(resolve.call(plugins, :plugins))
+      @sidecars = normalize_sidecars(resolve.call(sidecars, :sidecars))
+      @plugin_instances = []
+      @plugin_launcher = nil
+      @sidecar_supervisor = nil
+      apply_plugin_config_defaults! unless @plugins.empty?
 
       @proxy_protocol = Ferrox::Configuration.validate_proxy_protocol(resolve.call(proxy_protocol, :proxy_protocol))
       host = resolve.call(host, :host)
@@ -928,6 +938,7 @@ module Ferrox
         end
         write_state_file!
         start_single_scale_poller
+        start_plugins_and_sidecars!
         invoke_main_hook(@after_boot, self)
         notify_hot_restart_ready!
         self
@@ -1059,7 +1070,10 @@ module Ferrox
         }
         if @cluster_metrics_id
           snap = Native.cluster_metrics_snapshot(@cluster_metrics_id)
-          return snap.merge(base)
+          base = snap.merge(base)
+        end
+        if @sidecar_supervisor && !@sidecar_supervisor.empty?
+          base[:sidecars] = @sidecar_supervisor.status
         end
         return base
       end
@@ -1084,7 +1098,9 @@ module Ferrox
           worker_status: []
         }
       end
-      base.merge(port: @port, control_port: @control_port, mode: @mode, uptime: uptime, file_restarts: @file_restarts)
+      merged = base.merge(port: @port, control_port: @control_port, mode: @mode, uptime: uptime, file_restarts: @file_restarts)
+      merged[:sidecars] = @sidecar_supervisor.status if @sidecar_supervisor && !@sidecar_supervisor.empty?
+      merged
     end
 
     def format_stats_line
@@ -1179,6 +1195,7 @@ module Ferrox
         end
         sup_thread&.join
         pr_thread&.join
+        plugin_launcher = stop_plugins_and_sidecars!(force: force)
         close_scale_wakeup_pipe!
         pids = @workers_mutex.synchronize do
           draining = @draining_pids ? @draining_pids.keys : []
@@ -1192,6 +1209,7 @@ module Ferrox
         @draining_kill_pids = nil
         Native.control_stop(ctrl_id) if ctrl_id
         Native.cluster_metrics_destroy(cm_id) if cm_id
+        plugin_launcher&.fire_stopped!
         invoke_main_hook(@after_stopped, self) if do_shutdown_hook
         return
       end
@@ -1236,6 +1254,7 @@ module Ferrox
       end
 
       wake_scale_poller!
+      plugin_launcher = stop_plugins_and_sidecars!(force: force)
       invoke_main_hook(@before_shutdown, self)
       scale_thread&.join
       hb_thread&.join
@@ -1277,6 +1296,7 @@ module Ferrox
         thread_list.each(&:join)
       end
       Native.control_stop(ctrl_id) if ctrl_id
+      plugin_launcher&.fire_stopped!
       invoke_main_hook(@after_stopped, self)
     end
 
@@ -1393,6 +1413,7 @@ module Ferrox
         end
       end
 
+      @plugin_launcher&.fire_restart! if completed
       invoke_main_hook(after_hook, self) if completed && after_hook
       completed
     end
@@ -1478,6 +1499,7 @@ module Ferrox
         end
 
         if booted
+          @plugin_launcher&.fire_restart!
           @inherited_listeners = true
           Native.server_mark_inherited(@server_id) if @server_id
           invoke_main_hook(@before_hot_restart, self)
@@ -2463,6 +2485,11 @@ module Ferrox
         @before_refork = nil
         @before_phased_restart = nil
         @after_phased_restart = nil
+        @plugins = []
+        @sidecars = []
+        @plugin_instances = []
+        @plugin_launcher = nil
+        @sidecar_supervisor = nil
         Dir.chdir(File.realpath(@directory)) if @directory && !@directory.empty?
         load_deferred_app! if @app.nil?
         trap_child_signals
@@ -2568,6 +2595,8 @@ module Ferrox
               nil
             end
             break unless exited_pid
+
+            next if @sidecar_supervisor&.handle_reaped_pid(exited_pid, status)
 
             draining_handled = @workers_mutex.synchronize do
               if (entry = @draining_pids&.[](exited_pid))
@@ -2737,6 +2766,7 @@ module Ferrox
       if @control_id
         Native.control_update_master(@control_id, true, false, @respawns, @child_pids.compact)
       end
+      start_plugins_and_sidecars!
       start_multiprocess_supervisor
       invoke_main_hook(@after_boot, self)
       notify_hot_restart_ready!
@@ -3492,6 +3522,11 @@ module Ferrox
         @on_worker_exit = nil
         @before_phased_restart = nil
         @after_phased_restart = nil
+        @plugins = []
+        @sidecars = []
+        @plugin_instances = []
+        @plugin_launcher = nil
+        @sidecar_supervisor = nil
         run_worker_zero_loop(fd_for_child, cm_id, extra_binds)
       rescue Exception => e # rubocop:disable Lint/RescueException
         warn("[ferrox] worker-0 process error: #{e.class}: #{e.message}")
@@ -4026,6 +4061,135 @@ module Ferrox
         $stderr.puts("[ferrox] #{env['REQUEST_METHOD']} #{env['PATH_INFO']} -> #{res[0]} (#{ms}ms)")
         res
       end
+    end
+
+    class PluginConfigProxy
+      attr_reader :opts
+
+      def initialize(opts)
+        @opts = opts
+      end
+
+      def tmp_restart(path = "tmp/restart.txt")
+        @opts[:restart_file] ||= path.to_s
+      end
+
+      def restart_file(val = UNSET)
+        return @opts[:restart_file] if val.equal?(UNSET)
+
+        @opts[:restart_file] ||= val&.to_s
+      end
+
+      def method_missing(_name, *_args) = nil
+      def respond_to_missing?(_name, _include_private = false) = false
+    end
+
+    def normalize_plugins(raw_plugins)
+      Array(raw_plugins).map do |entry|
+        case entry
+        when Symbol, String
+          sym = entry.to_s.strip.downcase.to_sym
+          Ferrox::Plugin.find(sym)
+          { name: sym, options: {} }
+        when Hash
+          sym_h = entry.transform_keys(&:to_sym)
+          name = sym_h[:name]
+          raise ArgumentError, "plugin entry requires :name" if name.nil? || name.to_s.strip.empty?
+
+          sym = name.to_s.strip.downcase.to_sym
+          Ferrox::Plugin.find(sym)
+          {
+            name: sym,
+            options: (sym_h[:options] || sym_h.except(:name, :configured)),
+            configured: !!sym_h[:configured]
+          }
+        else
+          raise ArgumentError, "invalid plugin specification: #{entry.inspect}"
+        end
+      end
+    end
+
+    def apply_plugin_config_defaults!
+      proxy_opts = { restart_file: @restart_file }
+      proxy = PluginConfigProxy.new(proxy_opts)
+      @plugins.each do |spec|
+        next if spec[:configured]
+
+        klass = Ferrox::Plugin.find(spec[:name])
+        klass.new(name: spec[:name], options: spec[:options]).config(proxy)
+      end
+      if @restart_file.nil? && proxy_opts[:restart_file] && !proxy_opts[:restart_file].empty?
+        @restart_file = proxy_opts[:restart_file]
+      end
+    end
+
+    def normalize_sidecars(raw_sidecars)
+      Array(raw_sidecars).map do |entry|
+        raise ArgumentError, "sidecar specification must be a Hash" unless entry.is_a?(Hash)
+
+        sym_h = entry.transform_keys(&:to_sym)
+        name = sym_h[:name]
+        raise ArgumentError, "sidecar specification requires :name" if name.nil? || name.to_s.strip.empty?
+
+        cmd = sym_h[:command]
+        blk = sym_h[:block]
+        if (cmd.nil? || (cmd.respond_to?(:empty?) && cmd.empty?)) && !blk.respond_to?(:call)
+          raise ArgumentError, "sidecar #{name.inspect} requires either :command or :block"
+        end
+        sym_h.merge(name: name.to_sym)
+      end
+    end
+
+    def cleanup_fds_for_sidecar!
+      Native.control_detach_in_child(@control_id) if @control_id
+      Native.close_fd(@master_listener_fd) if @master_listener_fd
+      @master_extra_binds&.each { |eb| Native.close_fd(eb[:listener_fd]) if eb[:listener_fd] }
+      close_scale_wakeup_pipe!
+      close_refork_pipes!
+    rescue StandardError
+      nil
+    end
+
+    def start_plugins_and_sidecars!
+      return if @plugins.empty? && @sidecars.empty?
+
+      @sidecar_supervisor = Ferrox::SidecarSupervisor.new(
+        external_reaper: @multiprocess,
+        child_cleanup: method(:cleanup_fds_for_sidecar!)
+      )
+      @plugin_launcher = Ferrox::Plugin::Launcher.new(self, @sidecar_supervisor)
+      @plugin_instances = []
+
+      @sidecars.each { |spec| @sidecar_supervisor.add_and_start(spec) }
+
+      @plugins.each do |spec|
+        klass = Ferrox::Plugin.find(spec[:name])
+        inst = klass.new(name: spec[:name], options: spec[:options])
+        inst.attach_launcher(@plugin_launcher)
+        @plugin_instances << inst
+        inst.start(@plugin_launcher)
+      end
+
+      @plugin_launcher.fire_booted!
+    end
+
+    def stop_plugins_and_sidecars!(force: false)
+      launcher = @plugin_launcher
+      instances = @plugin_instances
+      supervisor = @sidecar_supervisor
+      @plugin_launcher = nil
+      @plugin_instances = []
+      @sidecar_supervisor = nil
+
+      launcher&.fire_before_shutdown!
+      instances&.each do |inst|
+        inst.stop
+      rescue StandardError => e
+        warn("[ferrox] plugin #{inst.name} stop error: #{e.class}: #{e.message}")
+      end
+      launcher&.stop_background_threads!(force: force)
+      supervisor&.stop_all(force: force)
+      launcher
     end
 
     def normalize_binds(raw_binds)

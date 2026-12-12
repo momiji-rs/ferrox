@@ -46,6 +46,8 @@ module Ferrox
       log_requests
       access_log
       access_log_format
+      plugins
+      sidecars
       config_file
     ].freeze
 
@@ -89,6 +91,7 @@ module Ferrox
               --restart-file PATH          Touch PATH (e.g. tmp/restart.txt) to trigger automatic reload
               --[no-]early-hints           Enable Rack 103 Early Hints (env["rack.early_hints"])
               --[no-]proxy-protocol[=MODE] Enable HAProxy PROXY protocol (v1, v2, or auto)
+              --plugin NAME                Load a Ferrox plugin (e.g. tmp_restart, solid_queue)
               --check                      Check Ractor shareability of the app and exit
           -v, --version                    Print version and exit
           -h, --help                       Show this help message and exit
@@ -142,6 +145,7 @@ module Ferrox
       --restart-file
       --access-log
       --access-log-format
+      --plugin
     ].freeze
 
     def self.parse(argv, env = ENV)
@@ -393,6 +397,8 @@ module Ferrox
         options[:access_log] = Ferrox::Configuration.validate_access_log(val)
       when "--access-log-format"
         options[:access_log_format] = Ferrox::Configuration.validate_access_log_format(val)
+      when "--plugin"
+        (options[:plugins] ||= []) << { name: val.to_s.strip.downcase.to_sym, options: {} }
       end
     end
     private_class_method :apply_option
