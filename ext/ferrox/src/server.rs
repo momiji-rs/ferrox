@@ -1,5 +1,7 @@
 use crate::io_shard::{run_io_shard, IoShardHandle};
-use crate::transport::{load_tls_config, ClientAuthMode, ConnStream, Listener};
+use crate::transport::{
+    load_tls_config_with_sni, ClientAuthMode, ConnStream, Listener, TlsCertPair,
+};
 use ferrox_core::cluster_metrics::SharedClusterMetrics;
 use ferrox_core::cors::{CorsEngine, CorsRuleConfig};
 use ferrox_core::dispatch::{BufferPool, Dispatcher};
@@ -65,7 +67,6 @@ pub struct ServerState {
     pub cors: CorsEngine,
     pub limits: ServerLimits,
     pub stats: ServerStats,
-    pub tls_config: Option<Arc<ServerConfig>>,
     pub unix_path: Option<String>,
     pub extra_unix_paths: Vec<String>,
     pub bound_ports: Vec<u16>,
@@ -1101,6 +1102,107 @@ fn parse_proxy_protocol_opt(ruby: &Ruby, h: RHash, key: &str) -> Result<ProxyPro
     }
 }
 
+fn parse_client_auth(
+    ruby: &Ruby,
+    verify_client: Option<&str>,
+    has_ca: bool,
+) -> Result<ClientAuthMode, Error> {
+    match verify_client {
+        None => {
+            if has_ca {
+                Ok(ClientAuthMode::Required)
+            } else {
+                Ok(ClientAuthMode::None)
+            }
+        }
+        Some("none") => Ok(ClientAuthMode::None),
+        Some("optional") => Ok(ClientAuthMode::Optional),
+        Some("required") => Ok(ClientAuthMode::Required),
+        Some(other) => Err(Error::new(
+            ruby.exception_arg_error(),
+            format!("invalid tls_verify_client: {other} (expected none, optional, or required)"),
+        )),
+    }
+}
+
+fn parse_tls_sni_opt(ruby: &Ruby, h: RHash, key: &str) -> Result<Vec<TlsCertPair>, Error> {
+    let Some(raw) = hash_opt(ruby, h, key) else {
+        return Ok(Vec::new());
+    };
+    let arr = RArray::from_value(raw).ok_or_else(|| {
+        Error::new(
+            ruby.exception_type_error(),
+            format!("{key} must be an Array"),
+        )
+    })?;
+    let mut pairs = Vec::with_capacity(arr.len());
+    for item in arr.into_iter() {
+        let entry = RHash::from_value(item).ok_or_else(|| {
+            Error::new(
+                ruby.exception_type_error(),
+                format!("each {key} entry must be a Hash"),
+            )
+        })?;
+        let cert_path = parse_string_opt(ruby, entry, "cert")?.ok_or_else(|| {
+            Error::new(
+                ruby.exception_arg_error(),
+                format!("{key} entry requires :cert"),
+            )
+        })?;
+        let key_path = parse_string_opt(ruby, entry, "key")?.ok_or_else(|| {
+            Error::new(
+                ruby.exception_arg_error(),
+                format!("{key} entry requires :key"),
+            )
+        })?;
+        let host_val = hash_opt(ruby, entry, "hostnames").ok_or_else(|| {
+            Error::new(
+                ruby.exception_arg_error(),
+                format!("{key} entry requires :hostnames"),
+            )
+        })?;
+        let hostnames = Vec::<String>::try_convert(host_val)?;
+        pairs.push(TlsCertPair {
+            cert_path,
+            key_path,
+            hostnames,
+        });
+    }
+    Ok(pairs)
+}
+
+fn parse_tls_config_from_hash(
+    ruby: &Ruby,
+    h: RHash,
+    sni_certs: &[TlsCertPair],
+) -> Result<Option<Arc<ServerConfig>>, Error> {
+    let tls_cert = parse_string_opt(ruby, h, "tls_cert")?;
+    let tls_key = parse_string_opt(ruby, h, "tls_key")?;
+    let tls_ca = parse_string_opt(ruby, h, "tls_ca")?;
+    let tls_verify_client = parse_string_opt(ruby, h, "tls_verify_client")?;
+    let client_auth = parse_client_auth(ruby, tls_verify_client.as_deref(), tls_ca.is_some())?;
+    match (tls_cert, tls_key) {
+        (Some(cert), Some(key)) => {
+            load_tls_config_with_sni(&cert, &key, sni_certs, tls_ca.as_deref(), client_auth)
+                .map(Some)
+                .map_err(|msg| Error::new(ruby.exception_arg_error(), msg))
+        }
+        (Some(_), None) | (None, Some(_)) => Err(Error::new(
+            ruby.exception_arg_error(),
+            "both tls_cert and tls_key must be provided together",
+        )),
+        (None, None) => {
+            if tls_ca.is_some() || !sni_certs.is_empty() {
+                return Err(Error::new(
+                    ruby.exception_arg_error(),
+                    "tls_ca and tls_sni require tls_cert and tls_key",
+                ));
+            }
+            Ok(None)
+        }
+    }
+}
+
 pub fn server_start(
     ruby: &Ruby,
     host: String,
@@ -1119,10 +1221,7 @@ pub fn server_start(
     let limits = parse_server_limits(ruby, options)?;
     let (
         unix_path,
-        tls_cert,
-        tls_key,
-        tls_ca,
-        tls_verify_client,
+        tls_config,
         listener_fd,
         shared_listener,
         cluster_metrics_id,
@@ -1133,9 +1232,6 @@ pub fn server_start(
         primary_proxy_mode,
     ) = if options.is_nil() {
         (
-            None,
-            None,
-            None,
             None,
             None,
             None,
@@ -1150,12 +1246,11 @@ pub fn server_start(
     } else {
         let h = RHash::from_value(options)
             .ok_or_else(|| Error::new(ruby.exception_type_error(), "options must be a Hash"))?;
+        let primary_sni = parse_tls_sni_opt(ruby, h, "tls_sni")?;
+        let primary_tls = parse_tls_config_from_hash(ruby, h, &primary_sni)?;
         (
             parse_string_opt(ruby, h, "unix")?,
-            parse_string_opt(ruby, h, "tls_cert")?,
-            parse_string_opt(ruby, h, "tls_key")?,
-            parse_string_opt(ruby, h, "tls_ca")?,
-            parse_string_opt(ruby, h, "tls_verify_client")?,
+            primary_tls,
             parse_i32_opt(ruby, h, "listener_fd")?,
             parse_bool_opt(ruby, h, "shared_listener")?,
             parse_u64_opt(ruby, h, "cluster_metrics_id")?,
@@ -1189,39 +1284,6 @@ pub fn server_start(
             .and_then(|cm| cm.active_raw_slot(idx).map(|raw_idx| (cm, raw_idx))),
         _ => None,
     };
-    let client_auth = match tls_verify_client.as_deref() {
-        None => {
-            if tls_ca.is_some() {
-                ClientAuthMode::Required
-            } else {
-                ClientAuthMode::None
-            }
-        }
-        Some("none") => ClientAuthMode::None,
-        Some("optional") => ClientAuthMode::Optional,
-        Some("required") => ClientAuthMode::Required,
-        Some(other) => {
-            return Err(Error::new(
-                ruby.exception_arg_error(),
-                format!(
-                    "invalid tls_verify_client: {other} (expected none, optional, or required)"
-                ),
-            ));
-        }
-    };
-    let tls_config = match (tls_cert, tls_key) {
-        (Some(cert), Some(key)) => Some(
-            load_tls_config(&cert, &key, tls_ca.as_deref(), client_auth)
-                .map_err(|msg| Error::new(ruby.exception_arg_error(), msg))?,
-        ),
-        (Some(_), None) | (None, Some(_)) => {
-            return Err(Error::new(
-                ruby.exception_arg_error(),
-                "both tls_cert and tls_key must be provided together",
-            ));
-        }
-        (None, None) => None,
-    };
 
     let configs = parse_cors_rules(ruby, cors_rules)?;
     let cors = CorsEngine::from_configs(configs)
@@ -1231,6 +1293,7 @@ pub fn server_start(
         bind_one_listener(ruby, &host, port, unix_path.as_deref(), listener_fd)?;
     let mut listeners = vec![primary_listener];
     let mut listener_proxy_modes = vec![primary_proxy_mode];
+    let mut listener_tls_configs = vec![tls_config.clone()];
     let mut bound_ports = vec![actual_port];
     let mut extra_unix_paths = Vec::new();
 
@@ -1258,10 +1321,25 @@ pub fn server_start(
             } else {
                 primary_proxy_mode
             };
+            let explicit_tls_false = hash_opt(ruby, bh, "tls")
+                .is_some_and(|raw| bool::try_convert(raw).is_ok_and(|b| !b));
+            let b_sni = parse_tls_sni_opt(ruby, bh, "tls_sni")?;
+            let b_tls = if explicit_tls_false {
+                None
+            } else if hash_opt(ruby, bh, "tls_cert").is_some()
+                || hash_opt(ruby, bh, "tls_key").is_some()
+                || hash_opt(ruby, bh, "tls_ca").is_some()
+                || !b_sni.is_empty()
+            {
+                parse_tls_config_from_hash(ruby, bh, &b_sni)?
+            } else {
+                tls_config.clone()
+            };
             let (extra_listener, extra_port) =
                 bind_one_listener(ruby, &b_host, b_port_raw, b_unix.as_deref(), b_fd)?;
             listeners.push(extra_listener);
             listener_proxy_modes.push(b_proxy);
+            listener_tls_configs.push(b_tls);
             bound_ports.push(extra_port);
             if let Some(u_path) = b_unix {
                 extra_unix_paths.push(u_path);
@@ -1338,7 +1416,6 @@ pub fn server_start(
         cors,
         limits,
         stats: ServerStats::default(),
-        tls_config,
         unix_path,
         extra_unix_paths,
         bound_ports,
@@ -1472,6 +1549,7 @@ pub fn server_start(
                                     }
                                 }
                                 let proxy_mode = listener_proxy_modes[lidx];
+                                let listener_tls = &listener_tls_configs[lidx];
                                 let max_conns = acceptor_state.limits.max_connections;
                                 if max_conns > 0 && total_active >= max_conns {
                                     acceptor_state
@@ -1479,7 +1557,7 @@ pub fn server_start(
                                         .requests_rejected
                                         .fetch_add(1, Ordering::Relaxed);
                                     let mut s = raw_stream;
-                                    if acceptor_state.tls_config.is_none()
+                                    if listener_tls.is_none()
                                         && proxy_mode == ProxyProtocolMode::Off
                                     {
                                         s.set_nodelay(true);
@@ -1496,9 +1574,9 @@ pub fn server_start(
                                 let (conn_stream, pending_tls) = if proxy_mode != ProxyProtocolMode::Off {
                                     (
                                         ConnStream::Plain(raw_stream),
-                                        acceptor_state.tls_config.clone(),
+                                        listener_tls.clone(),
                                     )
-                                } else if let Some(ref tls_cfg) = acceptor_state.tls_config {
+                                } else if let Some(ref tls_cfg) = listener_tls {
                                     match ServerConnection::new(Arc::clone(tls_cfg)) {
                                         Ok(conn) => (
                                             ConnStream::Tls {

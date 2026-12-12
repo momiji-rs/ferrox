@@ -26,9 +26,13 @@ module Ferrox
           return [:unix, path]
         end
 
-        raise ArgumentError, "unsupported bind scheme in #{value.inspect}" unless str.start_with?("tcp://")
-
-        str = str.delete_prefix("tcp://")
+        if str.start_with?("ssl://")
+          str = str.delete_prefix("ssl://")
+        elsif str.start_with?("tcp://")
+          str = str.delete_prefix("tcp://")
+        else
+          raise ArgumentError, "unsupported bind scheme in #{value.inspect}"
+        end
       end
 
       case str
@@ -80,6 +84,61 @@ module Ferrox
       end
 
       sym
+    end
+
+    def self.validate_tls_sni(value)
+      return nil if value.nil?
+
+      entries = case value
+      when Hash
+        return nil if value.empty?
+
+        value.map do |host_key, cfg|
+          unless cfg.is_a?(Hash)
+            raise ArgumentError, "tls_sni entry for #{host_key.inspect} must be a Hash with :cert and :key"
+          end
+
+          sym_cfg = cfg.transform_keys(&:to_sym)
+          hosts = host_key.is_a?(Array) ? host_key : host_key.to_s.split(",")
+          { hostnames: hosts, cert: sym_cfg[:cert], key: sym_cfg[:key] }
+        end
+      when Array
+        return nil if value.empty?
+
+        value.map do |item|
+          raise ArgumentError, "each tls_sni entry must be a Hash" unless item.is_a?(Hash)
+
+          item.transform_keys(&:to_sym)
+        end
+      else
+        raise ArgumentError, "invalid tls_sni: #{value.inspect} (expected Hash or Array)"
+      end
+
+      entries.map do |sym|
+        cert = sym[:cert]&.to_s
+        key = sym[:key]&.to_s
+        raise ArgumentError, "tls_sni entry requires :cert and :key" if cert.nil? || cert.empty? || key.nil? || key.empty?
+
+        raw_hosts = sym[:hostnames] || sym[:hostname] || sym[:host]
+        hosts = Array(raw_hosts).flat_map { |h| h.to_s.split(",") }.map(&:strip).reject(&:empty?)
+        raise ArgumentError, "tls_sni entry requires at least one hostname" if hosts.empty?
+
+        hosts.each do |h|
+          norm = h.sub(/\.+\z/, "").downcase
+          raise ArgumentError, "SNI hostname cannot be empty" if norm.empty?
+
+          if norm.start_with?("*.")
+            rest = norm.delete_prefix("*.")
+            if rest.empty? || rest.include?("*") || rest.start_with?(".")
+              raise ArgumentError, "invalid wildcard SNI hostname: #{h.inspect}"
+            end
+          elsif norm.include?("*")
+            raise ArgumentError, "wildcard '*' is only permitted as leftmost label in SNI hostname: #{h.inspect}"
+          end
+        end
+
+        { hostnames: hosts, cert: cert, key: key }
+      end
     end
 
     def self.validate_positive_int(name, value)
@@ -192,6 +251,9 @@ module Ferrox
       str = value.to_s.strip
       raise ArgumentError, "bind value cannot be empty" if str.empty?
 
+      base_str = str.include?("?") ? str.split("?", 2).first : str
+      is_ssl = base_str.match?(%r{\Assl://}i)
+
       extra_params = {}
       if str.include?("?")
         base, query = str.split("?", 2)
@@ -201,10 +263,43 @@ module Ferrox
           case k
           when "proxy_protocol"
             extra_params[:proxy_protocol] = validate_proxy_protocol(v)
+          when "cert"
+            raise ArgumentError, "tls parameter #{k.inspect} requires ssl:// bind scheme in #{value.inspect}" unless is_ssl
+
+            extra_params[:tls_cert] = v
+          when "key"
+            raise ArgumentError, "tls parameter #{k.inspect} requires ssl:// bind scheme in #{value.inspect}" unless is_ssl
+
+            extra_params[:tls_key] = v
+          when "ca"
+            raise ArgumentError, "tls parameter #{k.inspect} requires ssl:// bind scheme in #{value.inspect}" unless is_ssl
+
+            extra_params[:tls_ca] = v unless v.empty?
+          when "verify_client", "verify_mode"
+            raise ArgumentError, "tls parameter #{k.inspect} requires ssl:// bind scheme in #{value.inspect}" unless is_ssl
+
+            mapped = case v.to_s.strip.downcase
+            when "peer" then :optional
+            when "force_peer" then :required
+            else v
+            end
+            extra_params[:tls_verify_client] = validate_tls_verify_client(mapped)
           else
             raise ArgumentError, "unsupported bind query parameter #{k.inspect} in #{value.inspect}"
           end
         end
+      end
+
+      if is_ssl
+        if extra_params[:tls_cert].nil? || extra_params[:tls_cert].empty? ||
+           extra_params[:tls_key].nil? || extra_params[:tls_key].empty?
+          raise ArgumentError, "ssl:// bind requires both cert and key parameters in #{value.inspect}"
+        end
+        if %i[optional required].include?(extra_params[:tls_verify_client]) &&
+           (extra_params[:tls_ca].nil? || extra_params[:tls_ca].empty?)
+          raise ArgumentError, "ssl:// bind ca parameter is required when verify_client is enabled in #{value.inspect}"
+        end
+        extra_params[:tls] = true
       end
 
       first, second = parse_bind(str)
@@ -249,9 +344,62 @@ module Ferrox
       if !proxy_protocol.equal?(UNSET)
         entry[:proxy_protocol] = self.class.validate_proxy_protocol(proxy_protocol)
       end
-      if first_bind && entry.key?(:proxy_protocol) && !@options.key?(:proxy_protocol)
-        @options[:proxy_protocol] = entry[:proxy_protocol]
+      if first_bind
+        if entry.key?(:proxy_protocol) && !@options.key?(:proxy_protocol)
+          @options[:proxy_protocol] = entry[:proxy_protocol]
+        end
+        if entry[:tls]
+          @options[:tls_cert] ||= entry[:tls_cert]
+          @options[:tls_key] ||= entry[:tls_key]
+          @options[:tls_ca] ||= entry[:tls_ca] if entry[:tls_ca]
+          @options[:tls_verify_client] ||= entry[:tls_verify_client] if entry[:tls_verify_client]
+        end
       end
+      @binds << entry
+      self
+    end
+
+    def ssl_bind(host_or_ip, port_num, cert:, key:, ca: nil, verify_client: nil, sni: nil, proxy_protocol: UNSET)
+      first_bind = @binds.empty?
+      validated_port = self.class.validate_port(port_num)
+      cert_s = cert.to_s
+      key_s = key.to_s
+      raise ArgumentError, "ssl_bind requires cert and key" if cert_s.empty? || key_s.empty?
+
+      ca_s = ca && !ca.to_s.empty? ? ca.to_s : nil
+      vc = verify_client.nil? ? nil : self.class.validate_tls_verify_client(verify_client)
+      if %i[optional required].include?(vc) && ca_s.nil?
+        raise ArgumentError, "ssl_bind ca is required when verify_client is enabled"
+      end
+      validated_sni = self.class.validate_tls_sni(sni)
+
+      entry = {
+        host: host_or_ip.to_s,
+        port: validated_port,
+        tls: true,
+        tls_cert: cert_s,
+        tls_key: key_s
+      }
+      entry[:tls_ca] = ca_s if ca_s
+      entry[:tls_verify_client] = vc unless vc.nil?
+      entry[:tls_sni] = validated_sni if validated_sni
+      unless proxy_protocol.equal?(UNSET)
+        entry[:proxy_protocol] = self.class.validate_proxy_protocol(proxy_protocol)
+      end
+
+      if first_bind
+        host(entry[:host])
+        port(validated_port)
+        @options[:tls_cert] ||= cert_s
+        @options[:tls_key] ||= key_s
+        @options[:tls_ca] ||= ca_s if ca_s
+        @options[:tls_verify_client] ||= vc unless vc.nil?
+        @options[:tls_sni] ||= validated_sni if validated_sni
+        if entry.key?(:proxy_protocol) && !@options.key?(:proxy_protocol)
+          @options[:proxy_protocol] = entry[:proxy_protocol]
+        end
+      end
+
       @binds << entry
       self
     end
@@ -548,11 +696,18 @@ module Ferrox
       @options[:tls_verify_client] = self.class.validate_tls_verify_client(val)
     end
 
-    def tls(cert:, key:, ca: nil, verify_client: nil)
+    def tls_sni(val = UNSET)
+      return @options[:tls_sni] if val.equal?(UNSET)
+
+      @options[:tls_sni] = self.class.validate_tls_sni(val)
+    end
+
+    def tls(cert:, key:, ca: nil, verify_client: nil, sni: nil)
       tls_cert(cert)
       tls_key(key)
       tls_ca(ca) if ca
       tls_verify_client(verify_client) unless verify_client.nil?
+      tls_sni(sni) unless sni.nil?
       self
     end
 

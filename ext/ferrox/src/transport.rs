@@ -2,8 +2,12 @@ use mio::event::Source;
 use mio::{Interest, Registry, Token};
 #[allow(deprecated)]
 use rustls::crypto::ring::default_provider;
-use rustls::server::WebPkiClientVerifier;
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::CertificateDer;
+use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::sign::CertifiedKey;
 use rustls::{RootCertStore, ServerConfig, ServerConnection};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, ErrorKind, Read, Write};
 #[cfg(unix)]
@@ -188,6 +192,11 @@ pub enum ConnStream {
 }
 
 impl ConnStream {
+    #[inline]
+    pub fn is_tls(&self) -> bool {
+        matches!(self, ConnStream::Tls { .. })
+    }
+
     #[inline]
     pub fn wants_write(&self) -> bool {
         match self {
@@ -538,13 +547,71 @@ impl Source for ConnStream {
     }
 }
 
-#[allow(deprecated)]
-pub fn load_tls_config(
+#[derive(Clone, Debug)]
+pub struct TlsCertPair {
+    pub cert_path: String,
+    pub key_path: String,
+    pub hostnames: Vec<String>,
+}
+
+#[derive(Debug)]
+struct SniCertResolver {
+    default: Arc<CertifiedKey>,
+    exact: HashMap<String, Arc<CertifiedKey>>,
+    wildcards: Vec<(String, Arc<CertifiedKey>)>,
+}
+
+impl SniCertResolver {
+    fn normalize_hostname(raw: &str) -> Result<(bool, String), String> {
+        let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        if trimmed.is_empty() {
+            return Err("SNI hostname cannot be empty".to_string());
+        }
+        if let Some(rest) = trimmed.strip_prefix("*.") {
+            if rest.is_empty() || rest.contains('*') || rest.starts_with('.') {
+                return Err(format!("Invalid wildcard SNI hostname: {raw}"));
+            }
+            Ok((true, format!(".{rest}")))
+        } else {
+            if trimmed.contains('*') {
+                return Err(format!(
+                    "Wildcard '*' is only permitted as leftmost label in SNI hostname: {raw}"
+                ));
+            }
+            Ok((false, trimmed))
+        }
+    }
+}
+
+impl ResolvesServerCert for SniCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        if let Some(sni) = client_hello.server_name() {
+            let normalized = sni.trim_end_matches('.').to_ascii_lowercase();
+            if let Some(ck) = self.exact.get(&normalized) {
+                return Some(Arc::clone(ck));
+            }
+            for (suffix, ck) in &self.wildcards {
+                if let Some(prefix) = normalized.strip_suffix(suffix.as_str()) {
+                    if !prefix.is_empty() && !prefix.contains('.') {
+                        return Some(Arc::clone(ck));
+                    }
+                }
+            }
+        }
+        Some(Arc::clone(&self.default))
+    }
+}
+
+fn load_pem_certs_and_key<'a>(
     cert_path: &str,
     key_path: &str,
-    ca_path: Option<&str>,
-    client_auth: ClientAuthMode,
-) -> Result<Arc<ServerConfig>, String> {
+) -> Result<
+    (
+        Vec<CertificateDer<'a>>,
+        rustls::pki_types::PrivateKeyDer<'a>,
+    ),
+    String,
+> {
     let cert_file =
         File::open(cert_path).map_err(|e| format!("Failed to open tls_cert {cert_path}: {e}"))?;
     let mut cert_reader = BufReader::new(cert_file);
@@ -562,16 +629,40 @@ pub fn load_tls_config(
         .map_err(|e| format!("Failed to parse tls_key {key_path}: {e}"))?
         .ok_or_else(|| format!("No private key found in tls_key {key_path}"))?;
 
+    Ok((certs, key))
+}
+
+fn load_certified_key(
+    cert_path: &str,
+    key_path: &str,
+    provider: &CryptoProvider,
+) -> Result<Arc<CertifiedKey>, String> {
+    let (certs, key) = load_pem_certs_and_key(cert_path, key_path)?;
+    let signing_key = provider
+        .key_provider
+        .load_private_key(key)
+        .map_err(|e| format!("TLS certificate/key mismatch ({cert_path}): {e}"))?;
+    let ck = CertifiedKey::new(certs, signing_key);
+    ck.keys_match()
+        .map_err(|e| format!("TLS certificate/key mismatch ({cert_path}): {e}"))?;
+    Ok(Arc::new(ck))
+}
+
+#[allow(deprecated)]
+pub fn load_tls_config_with_sni(
+    cert_path: &str,
+    key_path: &str,
+    sni_certs: &[TlsCertPair],
+    ca_path: Option<&str>,
+    client_auth: ClientAuthMode,
+) -> Result<Arc<ServerConfig>, String> {
     let provider = Arc::new(default_provider());
     let base = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS protocol config failed: {e}"))?;
 
-    let mut config = match client_auth {
-        ClientAuthMode::None => base
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(|e| format!("TLS certificate/key mismatch: {e}"))?,
+    let wants_certs = match client_auth {
+        ClientAuthMode::None => base.with_no_client_auth(),
         ClientAuthMode::Optional | ClientAuthMode::Required => {
             let ca = ca_path.filter(|p| !p.is_empty()).ok_or_else(|| {
                 "tls_ca is required when tls_verify_client is enabled".to_string()
@@ -591,7 +682,7 @@ pub fn load_tls_config(
                     .map_err(|e| format!("Invalid CA certificate in tls_ca {ca}: {e}"))?;
             }
             let mut verifier_builder =
-                WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+                WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider));
             if client_auth == ClientAuthMode::Optional {
                 verifier_builder = verifier_builder.allow_unauthenticated();
             }
@@ -599,10 +690,42 @@ pub fn load_tls_config(
                 .build()
                 .map_err(|e| format!("Failed to build client cert verifier: {e}"))?;
             base.with_client_cert_verifier(verifier)
-                .with_single_cert(certs, key)
-                .map_err(|e| format!("TLS certificate/key mismatch: {e}"))?
         }
     };
+
+    let mut config = if sni_certs.is_empty() {
+        let (certs, key) = load_pem_certs_and_key(cert_path, key_path)?;
+        wants_certs
+            .with_single_cert(certs, key)
+            .map_err(|e| format!("TLS certificate/key mismatch: {e}"))?
+    } else {
+        let default = load_certified_key(cert_path, key_path, &provider)?;
+        let mut exact = HashMap::new();
+        let mut wildcards = Vec::new();
+        for pair in sni_certs {
+            let ck = load_certified_key(&pair.cert_path, &pair.key_path, &provider)?;
+            if pair.hostnames.is_empty() {
+                return Err("SNI certificate entry requires at least one hostname".to_string());
+            }
+            for raw_host in &pair.hostnames {
+                let (is_wildcard, pattern) = SniCertResolver::normalize_hostname(raw_host)?;
+                if is_wildcard {
+                    if !wildcards.iter().any(|(existing, _)| existing == &pattern) {
+                        wildcards.push((pattern, Arc::clone(&ck)));
+                    }
+                } else {
+                    exact.insert(pattern, Arc::clone(&ck));
+                }
+            }
+        }
+        let resolver = Arc::new(SniCertResolver {
+            default,
+            exact,
+            wildcards,
+        });
+        wants_certs.with_cert_resolver(resolver)
+    };
+
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
     Ok(Arc::new(config))

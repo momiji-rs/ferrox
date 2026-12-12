@@ -1267,6 +1267,7 @@ pub fn h2_request_to_parsed(
         http11: true,
         keep_alive: true,
         is_head,
+        is_tls: false,
         client_cert_verified: false,
         remote_addr: None,
         pending_cors,

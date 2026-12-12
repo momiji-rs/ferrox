@@ -1370,6 +1370,7 @@ impl ShardRunner {
         });
 
         conn.keep_alive = head.keep_alive;
+        let is_tls = conn.stream.is_tls();
         let client_cert_verified = conn.stream.has_verified_client_cert();
         let remote_addr = conn.remote_addr.clone();
         let (decoded_body, body_file) = match finished {
@@ -1393,6 +1394,7 @@ impl ShardRunner {
             http11: head.http11,
             keep_alive: head.keep_alive,
             is_head: head.is_head,
+            is_tls,
             client_cert_verified,
             remote_addr,
             pending_cors,
@@ -2150,16 +2152,21 @@ impl ShardRunner {
                     let sid = h2_req.stream_id;
                     let req_id = pack_req_id(self.shard_id, conn_gen, conn_id);
                     let raw_buf = self.take_buf();
-                    let (client_cert_verified, remote_addr) = self
+                    let (is_tls, client_cert_verified, remote_addr) = self
                         .conns
                         .get(conn_id)
                         .and_then(|c| c.as_ref())
-                        .map_or((false, None), |c| {
-                            (c.stream.has_verified_client_cert(), c.remote_addr.clone())
+                        .map_or((false, false, None), |c| {
+                            (
+                                c.stream.is_tls(),
+                                c.stream.has_verified_client_cert(),
+                                c.remote_addr.clone(),
+                            )
                         });
                     let mut parsed =
                         h2_request_to_parsed(h2_req, req_id, &self.server.cors, raw_buf);
                     parsed.enqueued_at_ns = self.server.elapsed_ns();
+                    parsed.is_tls = is_tls;
                     parsed.client_cert_verified = client_cert_verified;
                     parsed.remote_addr = remote_addr;
                     match self.server.dispatcher.try_dispatch(parsed) {

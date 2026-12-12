@@ -28,6 +28,7 @@ struct RequestMeta {
     keep_alive: bool,
     http11: bool,
     is_head: bool,
+    is_tls: bool,
     chunked: bool,
     early_hints_sent: bool,
     stream_ctrl: Option<Arc<StreamControl>>,
@@ -318,19 +319,21 @@ impl NativeWorker {
 
         let req_id = req.req_id;
         let enqueued_at_ns = req.enqueued_at_ns;
+        let is_tls = req.is_tls;
         let meta = RequestMeta {
             req_id,
             h2_stream_id: req.h2_stream_id,
             keep_alive: req.keep_alive,
             http11: req.http11,
             is_head: req.is_head,
+            is_tls,
             chunked: false,
             early_hints_sent: false,
             stream_ctrl: None,
             pending_cors: req.pending_cors.take(),
         };
 
-        let env_res = build_rack_env(ruby, &mut req, self.server.tls_config.is_some());
+        let env_res = build_rack_env(ruby, &mut req, is_tls);
         let token = {
             let mut inner = self.inner.lock();
             inner.put_buf(&self.server, req.raw_buf);
@@ -572,6 +575,7 @@ impl NativeWorker {
                 keep_alive: m.keep_alive,
                 http11: m.http11,
                 is_head: m.is_head,
+                is_tls: m.is_tls,
                 chunked: false,
                 early_hints_sent: m.early_hints_sent,
                 stream_ctrl: None,
@@ -1015,12 +1019,6 @@ impl NativeWorker {
     }
 
     pub fn hijack(ruby: &Ruby, rb_self: &Self, req_id: u64) -> Result<Value, Error> {
-        if rb_self.server.tls_config.is_some() {
-            return Err(Error::new(
-                ruby.exception_not_imp_error(),
-                "full rack.hijack is not supported on TLS connections",
-            ));
-        }
         let wire_req_id = {
             let mut inner = rb_self.inner.lock();
             let pos = inner
@@ -1030,6 +1028,12 @@ impl NativeWorker {
             let Some(idx) = pos else {
                 return Ok(ruby.qnil().as_value());
             };
+            if inner.in_flight_meta[idx].1.is_tls {
+                return Err(Error::new(
+                    ruby.exception_not_imp_error(),
+                    "full rack.hijack is not supported on TLS connections",
+                ));
+            }
             if inner.in_flight_meta[idx].1.h2_stream_id != 0 {
                 return Err(Error::new(
                     ruby.exception_not_imp_error(),
@@ -1126,6 +1130,7 @@ impl NativeWorker {
                 keep_alive: m.keep_alive,
                 http11: m.http11,
                 is_head: m.is_head,
+                is_tls: m.is_tls,
                 chunked: m.chunked,
                 early_hints_sent: true,
                 stream_ctrl: None,

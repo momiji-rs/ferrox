@@ -225,11 +225,15 @@ class ProxyProtocolTest < Minitest::Test
 
     # 4. PROXY v2 rejected on :v1 listener (closes silently)
     TCPSocket.open("127.0.0.1", server.port) do |sock|
-      sock.write(encode_v2_ipv4("192.0.2.1", 1000, "10.0.0.1", 80))
-      sock.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+      sock.write("#{encode_v2_ipv4('192.0.2.1', 1000, '10.0.0.1', 80)}GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
       sock.flush
       refute_nil IO.select([sock], nil, nil, 1.5)
-      assert_equal "", sock.read
+      data = begin
+        sock.read
+      rescue Errno::ECONNRESET
+        ""
+      end
+      assert_equal "", data
     end
   ensure
     server&.stop

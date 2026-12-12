@@ -14,6 +14,7 @@ module Ferrox
       tls_key
       tls_ca
       tls_verify_client
+      tls_sni
       processes
       preload_app
       nakayoshi_fork
@@ -48,7 +49,7 @@ module Ferrox
 
     HELP_TEXT = <<~HELP
       Usage: ferrox [options] [rackup_file]
-          -b, --bind HOST_OR_URL           Bind host or URL (tcp://host:port, unix:///path, host:port, or host)
+          -b, --bind HOST_OR_URL           Bind host or URL (tcp://host:port, ssl://host:port?cert=..&key=.., unix:///path, host:port)
               --unix PATH                  Unix domain socket path to listen on
               --tls-cert PATH              Path to PEM TLS certificate chain
               --tls-key PATH               Path to PEM TLS private key
@@ -317,6 +318,12 @@ module Ferrox
           end
           if entry.key?(:proxy_protocol) && !options.key?(:proxy_protocol)
             options[:proxy_protocol] = entry[:proxy_protocol]
+          end
+          if entry[:tls]
+            options[:tls_cert] ||= entry[:tls_cert]
+            options[:tls_key] ||= entry[:tls_key]
+            options[:tls_ca] ||= entry[:tls_ca] if entry[:tls_ca]
+            options[:tls_verify_client] ||= entry[:tls_verify_client] if entry[:tls_verify_client]
           end
         end
         binds_acc << entry

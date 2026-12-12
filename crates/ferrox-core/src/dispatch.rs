@@ -290,6 +290,7 @@ pub struct ParsedRequest {
     pub http11: bool,
     pub keep_alive: bool,
     pub is_head: bool,
+    pub is_tls: bool,
     pub client_cert_verified: bool,
     pub remote_addr: Option<Arc<str>>,
     pub pending_cors: Option<PendingCors>,

@@ -494,6 +494,7 @@ module Ferrox
       tls_key: nil,
       tls_ca: nil,
       tls_verify_client: nil,
+      tls_sni: nil,
       before_fork: nil,
       after_fork: nil,
       nakayoshi_fork: false,
@@ -508,7 +509,8 @@ module Ferrox
     }.freeze
 
     attr_reader :host, :port, :ports, :processes, :max_processes, :workers, :max_workers, :mode,
-                :fiber_scheduler, :pidfile, :state_path, :unix, :proxy_protocol, :tls_cert, :tls_key, :tls_ca, :tls_verify_client,
+                :fiber_scheduler, :pidfile, :state_path, :unix, :proxy_protocol,
+                :tls_cert, :tls_key, :tls_ca, :tls_verify_client, :tls_sni,
                 :child_pids, :control_bind, :control_port, :preload_app, :directory, :phased_restarts,
                 :nakayoshi_fork, :fork_worker, :reforks,
                 :worker_timeout, :max_worker_rss, :watchdog_kills, :rss_rotations,
@@ -564,6 +566,7 @@ module Ferrox
       tls_key: UNSET,
       tls_ca: UNSET,
       tls_verify_client: UNSET,
+      tls_sni: UNSET,
       before_fork: UNSET,
       after_fork: UNSET,
       nakayoshi_fork: UNSET,
@@ -680,22 +683,16 @@ module Ferrox
 
       @unix = resolve.call(unix, :unix)
       raw_binds = resolve.call(binds, :binds)
+      parsed_binds = (raw_binds && !raw_binds.empty?) ? normalize_binds(raw_binds) : nil
+
       @tls_cert = resolve.call(tls_cert, :tls_cert)
       @tls_key = resolve.call(tls_key, :tls_key)
-      if @tls_cert.nil? ^ @tls_key.nil?
-        raise ArgumentError, "both tls_cert and tls_key must be provided together"
-      end
       raw_tls_ca = resolve.call(tls_ca, :tls_ca)
       @tls_ca = raw_tls_ca && !raw_tls_ca.to_s.empty? ? raw_tls_ca.to_s : nil
       @tls_verify_client = Ferrox::Configuration.validate_tls_verify_client(
         resolve.call(tls_verify_client, :tls_verify_client)
       )
-      if %i[optional required].include?(@tls_verify_client) && @tls_ca.nil?
-        raise ArgumentError, "tls_ca is required when tls_verify_client is enabled"
-      end
-      if @tls_ca && (@tls_cert.nil? || @tls_key.nil?)
-        raise ArgumentError, "tls_ca requires tls_cert and tls_key"
-      end
+      @tls_sni = Ferrox::Configuration.validate_tls_sni(resolve.call(tls_sni, :tls_sni))
 
       @before_fork = normalize_hooks(resolve.call(before_fork, :before_fork))
       @after_fork = normalize_hooks(resolve.call(after_fork, :after_fork))
@@ -720,8 +717,8 @@ module Ferrox
       @host = host.to_s
       @port = Integer(port)
       @extra_binds = []
-      if raw_binds && !raw_binds.empty?
-        parsed_binds = normalize_binds(raw_binds)
+      if parsed_binds
+        has_explicit_tls_bind = parsed_binds.any? { |b| b[:tls] || b[:tls_cert] }
         primary = parsed_binds[0]
         if primary[:unix]
           @unix = primary[:unix]
@@ -734,6 +731,13 @@ module Ferrox
         if primary.key?(:proxy_protocol) && proxy_protocol.equal?(UNSET)
           @proxy_protocol = primary[:proxy_protocol]
         end
+        if (primary[:tls] || primary[:tls_cert]) && tls_cert.equal?(UNSET) && tls_key.equal?(UNSET)
+          @tls_cert = primary[:tls_cert]
+          @tls_key = primary[:tls_key]
+          @tls_ca ||= primary[:tls_ca]
+          @tls_verify_client = primary[:tls_verify_client] if @tls_verify_client.nil? && primary.key?(:tls_verify_client)
+          @tls_sni ||= primary[:tls_sni]
+        end
         @extra_binds = parsed_binds[1..].map do |spec|
           item = if spec[:unix]
             { unix: spec[:unix] }
@@ -743,8 +747,31 @@ module Ferrox
           if spec.key?(:proxy_protocol)
             item[:proxy_protocol] = Ferrox::Configuration.proxy_protocol_to_native(spec[:proxy_protocol])
           end
+          if spec[:tls_cert]
+            item[:tls] = true
+            item[:tls_cert] = spec[:tls_cert]
+            item[:tls_key] = spec[:tls_key]
+            item[:tls_ca] = spec[:tls_ca] if spec[:tls_ca]
+            item[:tls_verify_client] = spec[:tls_verify_client].to_s if spec[:tls_verify_client]
+            item[:tls_sni] = spec[:tls_sni] if spec[:tls_sni]
+          elsif spec[:tls] == false || (!@tls_cert.nil? && has_explicit_tls_bind && !spec[:tls])
+            item[:tls] = false
+          end
           item
         end
+      end
+
+      if @tls_cert.nil? ^ @tls_key.nil?
+        raise ArgumentError, "both tls_cert and tls_key must be provided together"
+      end
+      if %i[optional required].include?(@tls_verify_client) && @tls_ca.nil?
+        raise ArgumentError, "tls_ca is required when tls_verify_client is enabled"
+      end
+      if @tls_ca && (@tls_cert.nil? || @tls_key.nil?)
+        raise ArgumentError, "tls_ca requires tls_cert and tls_key"
+      end
+      if @tls_sni && (@tls_cert.nil? || @tls_key.nil?)
+        raise ArgumentError, "tls_sni requires tls_cert and tls_key"
       end
 
       @native_options = {
@@ -762,7 +789,8 @@ module Ferrox
         tls_cert: @tls_cert,
         tls_key: @tls_key,
         tls_ca: @tls_ca,
-        tls_verify_client: @tls_verify_client&.to_s
+        tls_verify_client: @tls_verify_client&.to_s,
+        tls_sni: @tls_sni
       }
       @pidfile_owned = false
       @state_file_owned = false
@@ -844,7 +872,13 @@ module Ferrox
     end
 
     def tls?
-      !@tls_cert.nil?
+      !@tls_cert.nil? || @extra_binds.any? { |b| !b[:tls_cert].nil? }
+    end
+
+    def has_plaintext_listener?
+      return true if @tls_cert.nil?
+
+      @extra_binds.any? { |b| b[:tls] == false }
     end
 
     def start
@@ -1541,7 +1575,7 @@ module Ferrox
     def self.dispatch_request(worker, cid, env, app, allow_full_hijack = true, early_hints = false)
       hijack = nil
       req_input = env["rack.input"]
-      if allow_full_hijack && env["SERVER_PROTOCOL"] != "HTTP/2"
+      if allow_full_hijack && env["SERVER_PROTOCOL"] != "HTTP/2" && env["rack.url_scheme"] != "https"
         hijack = Hijack.new(worker, cid, env)
         env[RACK_HIJACK] = hijack
       end
@@ -1744,7 +1778,7 @@ module Ferrox
               req_input = env["rack.input"]
               stream_committed = false
               status = nil
-              if allow_full_hijack && env["SERVER_PROTOCOL"] != "HTTP/2"
+              if allow_full_hijack && env["SERVER_PROTOCOL"] != "HTTP/2" && env["rack.url_scheme"] != "https"
                 pooled_hijack.reset!(cid, env)
                 env[RACK_HIJACK] = pooled_hijack
                 hijack = pooled_hijack
@@ -1932,7 +1966,7 @@ module Ferrox
                 loop do
                   req_hijack = nil
                   req_input = env["rack.input"]
-                  if allow_full_hijack && env["SERVER_PROTOCOL"] != "HTTP/2"
+                  if allow_full_hijack && env["SERVER_PROTOCOL"] != "HTTP/2" && env["rack.url_scheme"] != "https"
                     fiber_hijack.reset!(cid, env)
                     env[RACK_HIJACK] = fiber_hijack
                     req_hijack = fiber_hijack
@@ -2238,7 +2272,7 @@ module Ferrox
 
     def spawn_worker_slot(wid)
       sid = @server_id
-      allow_hijack = !tls?
+      allow_hijack = has_plaintext_listener?
       ll_err = @lowlevel_error_handler
       on_err = @on_error
       after_wb = @after_worker_boot
@@ -2619,6 +2653,12 @@ module Ferrox
             port: eport,
             unix: eb[:unix],
             proxy_protocol: eb[:proxy_protocol],
+            tls: eb[:tls],
+            tls_cert: eb[:tls_cert],
+            tls_key: eb[:tls_key],
+            tls_ca: eb[:tls_ca],
+            tls_verify_client: eb[:tls_verify_client],
+            tls_sni: eb[:tls_sni],
             listener_fd: efd
           }.compact
           extra_ports << eport
@@ -2935,7 +2975,13 @@ module Ferrox
       end
       @inherited_extra_binds = specs[1..].each_with_index.map do |spec, idx|
         cfg = @extra_binds&.[](idx)
-        cfg && cfg[:proxy_protocol] ? spec.merge(proxy_protocol: cfg[:proxy_protocol]) : spec
+        next spec unless cfg
+
+        merged = spec.dup
+        %i[proxy_protocol tls tls_cert tls_key tls_ca tls_verify_client tls_sni].each do |k|
+          merged[k] = cfg[k] if cfg.key?(k)
+        end
+        merged
       end
       @inherited_listeners = true
     end
@@ -3825,14 +3871,19 @@ module Ferrox
       if @unix && !@unix.empty?
         binds << "unix://#{File.expand_path(@unix)}"
       elsif @port && @port > 0
-        binds << "tcp://#{@host}:#{@port}"
+        scheme = @tls_cert ? "ssl" : "tcp"
+        binds << "#{scheme}://#{@host}:#{@port}"
       end
       @extra_binds&.each_with_index do |eb, idx|
         if eb[:unix] && !eb[:unix].empty?
           binds << "unix://#{File.expand_path(eb[:unix])}"
         else
           p = (@ports && @ports[idx + 1]) || eb[:port]
-          binds << "tcp://#{eb[:host] || @host}:#{p}" if p && p > 0
+          if p && p > 0
+            eb_tls = eb.key?(:tls) ? eb[:tls] : (!eb[:tls_cert].nil? || !@tls_cert.nil?)
+            scheme = eb_tls ? "ssl" : "tcp"
+            binds << "#{scheme}://#{eb[:host] || @host}:#{p}"
+          end
         end
       end
       binds
@@ -3954,6 +4005,27 @@ module Ferrox
           end
           if sym.key?(:proxy_protocol)
             item[:proxy_protocol] = Ferrox::Configuration.validate_proxy_protocol(sym[:proxy_protocol])
+          end
+          if sym.key?(:tls)
+            item[:tls] = !!sym[:tls]
+          end
+          b_cert = sym[:tls_cert]&.to_s
+          b_key = sym[:tls_key]&.to_s
+          b_ca = sym[:tls_ca] && !sym[:tls_ca].to_s.empty? ? sym[:tls_ca].to_s : nil
+          b_vc = sym.key?(:tls_verify_client) ? Ferrox::Configuration.validate_tls_verify_client(sym[:tls_verify_client]) : nil
+          b_sni = sym.key?(:tls_sni) ? Ferrox::Configuration.validate_tls_sni(sym[:tls_sni]) : nil
+          if (b_cert && !b_cert.empty?) ^ (b_key && !b_key.empty?)
+            raise ArgumentError, "both tls_cert and tls_key must be provided together on bind entry"
+          end
+          if b_cert && !b_cert.empty?
+            item[:tls] = true unless item.key?(:tls)
+            item[:tls_cert] = b_cert
+            item[:tls_key] = b_key
+            item[:tls_ca] = b_ca if b_ca
+            item[:tls_verify_client] = b_vc unless b_vc.nil?
+            item[:tls_sni] = b_sni if b_sni
+          elsif b_ca || b_vc || b_sni
+            raise ArgumentError, "tls_ca, tls_verify_client, and tls_sni require tls_cert and tls_key on bind entry"
           end
           item
         else
