@@ -39,6 +39,7 @@ pub struct ServerLimits {
     pub shutdown_timeout_ms: u64,
     pub queue_depth: usize,
     pub max_body_size: usize,
+    pub stream_input: bool,
 }
 
 #[derive(Default)]
@@ -1076,6 +1077,10 @@ fn parse_server_limits(ruby: &Ruby, options: Value) -> Result<ServerLimits, Erro
         shutdown_timeout_ms,
         queue_depth: parse_usize_opt(ruby, h, "queue_depth")?,
         max_body_size: parse_usize_opt(ruby, h, "max_body_size")?,
+        stream_input: hash_opt(ruby, h, "stream_input")
+            .and_then(|v| (!v.is_nil()).then(|| bool::try_convert(v)).transpose().ok())
+            .flatten()
+            .unwrap_or(false),
     })
 }
 

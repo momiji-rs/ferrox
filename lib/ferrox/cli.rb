@@ -24,6 +24,7 @@ module Ferrox
       mode
       fiber_scheduler
       early_hints
+      stream_input
       proxy_protocol
       cors
       max_connections
@@ -90,6 +91,7 @@ module Ferrox
               --[no-]fiber-scheduler       Enable per-worker Fiber Scheduler (default: on in :ractor, off in :threaded)
               --restart-file PATH          Touch PATH (e.g. tmp/restart.txt) to trigger automatic reload
               --[no-]early-hints           Enable Rack 103 Early Hints (env["rack.early_hints"])
+              --[no-]stream-input          Enable full-duplex streaming rack.input with backpressure
               --[no-]proxy-protocol[=MODE] Enable HAProxy PROXY protocol (v1, v2, or auto)
               --plugin NAME                Load a Ferrox plugin (e.g. tmp_restart, solid_queue)
               --check                      Check Ractor shareability of the app and exit
@@ -230,6 +232,16 @@ module Ferrox
 
         if arg == "--no-early-hints"
           options[:early_hints] = false
+          next
+        end
+
+        if arg == "--stream-input"
+          options[:stream_input] = true
+          next
+        end
+
+        if arg == "--no-stream-input"
+          options[:stream_input] = false
           next
         end
 

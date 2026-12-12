@@ -25,6 +25,7 @@ fn dummy_req_with_buf(req_id: u64, raw_buf: Vec<u8>) -> ParsedRequest {
         body: Span::empty(),
         decoded_body: None,
         body_file: None,
+        body_stream: None,
         http11: true,
         keep_alive: true,
         is_head: false,

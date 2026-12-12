@@ -39,7 +39,8 @@ module Rackup
         [:log_requests, nil, :bool],
         [:access_log, nil, :access_log],
         [:access_log_format, nil, :access_log_format],
-        [:fiber_scheduler, nil, :bool]
+        [:fiber_scheduler, nil, :bool],
+        [:stream_input, nil, :bool]
       ].freeze
       private_constant :OPTION_SPECS
 
@@ -88,7 +89,8 @@ module Rackup
           "access_log=TARGET" => "Native Rust async access log (path, stdout, or stderr)",
           "access_log_format=FORMAT" => "Access log format: json, clf, combined, or text (default: json)",
           "config_file=PATH" => "Path to Ferrox configuration file",
-          "fiber_scheduler=BOOL" => "Enable per-worker Fiber Scheduler (default: true in :ractor, false in :threaded)"
+          "fiber_scheduler=BOOL" => "Enable per-worker Fiber Scheduler (default: true in :ractor, false in :threaded)",
+          "stream_input=BOOL" => "Enable full-duplex streaming rack.input with backpressure (default: false)"
         }
       end
 

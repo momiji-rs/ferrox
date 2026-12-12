@@ -24,6 +24,7 @@ fn dummy_req(req_id: u64) -> ParsedRequest {
         body: Span::empty(),
         decoded_body: None,
         body_file: None,
+        body_stream: None,
         http11: true,
         keep_alive: true,
         is_head: false,

@@ -1,3 +1,4 @@
+use crate::body_stream::NativeBodyStream;
 use crate::env_strings;
 use crate::gvl::{thread_schedule, without_gvl, without_gvl_stream, without_gvl_worker};
 use crate::io_shard::HijackRequest;
@@ -459,7 +460,7 @@ impl NativeWorker {
             access_log,
         };
 
-        let env_res = build_rack_env(ruby, &mut req, is_tls);
+        let env_res = build_rack_env(ruby, &self.server, &mut req, is_tls);
         let token = {
             let mut inner = self.inner.lock();
             inner.put_buf(&self.server, req.raw_buf);
@@ -1880,7 +1881,12 @@ fn merge_env_header(
     env.aset(key, new_val)
 }
 
-fn build_rack_env(ruby: &Ruby, req: &mut ParsedRequest, is_tls: bool) -> Result<RHash, Error> {
+fn build_rack_env(
+    ruby: &Ruby,
+    server: &Arc<ServerState>,
+    req: &mut ParsedRequest,
+    is_tls: bool,
+) -> Result<RHash, Error> {
     let es = env_strings::get();
     let raw = &req.raw_buf;
     let header_slice = req.headers.as_slice();
@@ -1957,7 +1963,12 @@ fn build_rack_env(ruby: &Ruby, req: &mut ParsedRequest, is_tls: bool) -> Result<
         )?;
     }
 
-    if let Some((file, len)) = req.body_file.take() {
+    if let Some(bs) = req.body_stream.take() {
+        let native_bs = NativeBodyStream::new(bs, Arc::clone(server), req.req_id, req.h2_stream_id);
+        let stream_input_cls = ruby.get_inner(es.c_stream_input);
+        let input_io = stream_input_cls.funcall::<_, _, Value>("new", (native_bs,))?;
+        env.aset(ruby.get_inner(es.k_rack_input), input_io)?;
+    } else if let Some((file, len)) = req.body_file.take() {
         #[cfg(unix)]
         {
             use std::os::unix::io::IntoRawFd;

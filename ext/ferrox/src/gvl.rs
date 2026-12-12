@@ -1,4 +1,4 @@
-use ferrox_core::dispatch::{Dispatcher, StreamControl};
+use ferrox_core::dispatch::{BodyStream, Dispatcher, StreamControl};
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -96,6 +96,41 @@ where
             (&mut slot as *mut (Option<F>, Option<std::thread::Result<R>>)).cast::<c_void>(),
             Some(stream_ubf),
             (&mut ctx as *mut StreamUbfCtx).cast::<c_void>(),
+        );
+    }
+    match slot.1.expect("nogvl closure did not run") {
+        Ok(val) => val,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+struct BodyStreamUbfCtx {
+    stream: *const BodyStream,
+}
+
+unsafe extern "C" fn body_stream_ubf(arg: *mut c_void) {
+    if !arg.is_null() {
+        let ctx = unsafe { &*(arg as *const BodyStreamUbfCtx) };
+        let stream = unsafe { &*ctx.stream };
+        stream.notify_interrupt();
+    }
+}
+
+/// Releases the per-Ractor GVL while waiting for inbound request body bytes to arrive.
+pub fn without_gvl_body_stream<F, R>(stream: &BodyStream, f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    let mut slot: (Option<F>, Option<std::thread::Result<R>>) = (Some(f), None);
+    let mut ctx = BodyStreamUbfCtx {
+        stream: stream as *const BodyStream,
+    };
+    unsafe {
+        rb_sys::rb_thread_call_without_gvl(
+            Some(trampoline::<F, R>),
+            (&mut slot as *mut (Option<F>, Option<std::thread::Result<R>>)).cast::<c_void>(),
+            Some(body_stream_ubf),
+            (&mut ctx as *mut BodyStreamUbfCtx).cast::<c_void>(),
         );
     }
     match slot.1.expect("nogvl closure did not run") {

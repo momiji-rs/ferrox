@@ -1,4 +1,4 @@
-use magnus::{prelude::*, value::Opaque, Error, RString, Ruby, Value};
+use magnus::{prelude::*, value::Opaque, Error, RModule, RString, Ruby, Value};
 use std::sync::OnceLock;
 
 pub struct EnvStrings {
@@ -68,6 +68,7 @@ pub struct EnvStrings {
     pub v_errors_stream: Opaque<Value>,
     pub c_stringio: Opaque<Value>,
     pub c_file_input: Opaque<Value>,
+    pub c_stream_input: Opaque<Value>,
 }
 
 static ENV_STRINGS: OnceLock<EnvStrings> = OnceLock::new();
@@ -92,6 +93,11 @@ pub fn init_env_cache(
     ruby.gc_register_mark_object(errors_stream);
     ruby.gc_register_mark_object(stringio_class);
     ruby.gc_register_mark_object(file_input_class);
+    let stream_input_class: Value = ruby
+        .class_object()
+        .const_get::<_, RModule>("Ferrox")?
+        .const_get("StreamInput")?;
+    ruby.gc_register_mark_object(stream_input_class);
 
     let _ = ENV_STRINGS.get_or_init(|| EnvStrings {
         k_request_method: pin_frozen(ruby, "REQUEST_METHOD"),
@@ -160,6 +166,7 @@ pub fn init_env_cache(
         v_errors_stream: Opaque::from(errors_stream),
         c_stringio: Opaque::from(stringio_class),
         c_file_input: Opaque::from(file_input_class),
+        c_stream_input: Opaque::from(stream_input_class),
     });
 
     Ok(())

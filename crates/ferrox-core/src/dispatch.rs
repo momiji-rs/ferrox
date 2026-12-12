@@ -169,6 +169,297 @@ impl StreamControl {
     }
 }
 
+pub const INPUT_STREAM_HIGH_WATER: usize = 256 * 1024;
+pub const INPUT_STREAM_LOW_WATER: usize = 128 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputStreamError {
+    Aborted,
+    Malformed,
+    TooLarge,
+    Timeout,
+}
+
+impl InputStreamError {
+    #[inline]
+    pub fn message(self) -> &'static str {
+        match self {
+            InputStreamError::Aborted => "request body stream aborted",
+            InputStreamError::Malformed => "malformed chunked request body",
+            InputStreamError::TooLarge => "request body exceeded max_body_size",
+            InputStreamError::Timeout => "request body read timed out",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyReadResult {
+    Data(usize),
+    WouldBlock,
+    Eof,
+    Error(InputStreamError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyWaitResult {
+    Readable,
+    Closed,
+    Interrupted,
+}
+
+#[derive(Debug)]
+struct BodyStreamState {
+    chunks: VecDeque<Vec<u8>>,
+    front_pos: usize,
+    buffered_bytes: usize,
+    eof: bool,
+    error: Option<InputStreamError>,
+    closed_by_reader: bool,
+    trailers: Option<Vec<(String, String)>>,
+    read_wake_fd: i32,
+    interrupted: bool,
+}
+
+/// Thread/Ractor-safe inbound request body stream with bounded high/low-water backpressure.
+#[derive(Debug)]
+pub struct BodyStream {
+    producer_paused: AtomicBool,
+    state: Mutex<BodyStreamState>,
+    read_cv: Condvar,
+}
+
+impl Default for BodyStream {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BodyStream {
+    pub fn new() -> Self {
+        Self {
+            producer_paused: AtomicBool::new(false),
+            state: Mutex::new(BodyStreamState {
+                chunks: VecDeque::with_capacity(8),
+                front_pos: 0,
+                buffered_bytes: 0,
+                eof: false,
+                error: None,
+                closed_by_reader: false,
+                trailers: None,
+                read_wake_fd: -1,
+                interrupted: false,
+            }),
+            read_cv: Condvar::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[inline]
+    fn write_wake_byte(fd: i32) {
+        if fd >= 0 {
+            let byte = 1u8;
+            unsafe {
+                let _ = libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1);
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    #[inline]
+    fn write_wake_byte(_fd: i32) {}
+
+    #[inline]
+    pub fn is_paused(&self) -> bool {
+        self.producer_paused.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_closed_by_reader(&self) -> bool {
+        self.state.lock().closed_by_reader
+    }
+
+    #[inline]
+    pub fn is_eof(&self) -> bool {
+        let st = self.state.lock();
+        st.closed_by_reader || (st.eof && st.chunks.is_empty())
+    }
+
+    #[inline]
+    pub fn buffered_bytes(&self) -> usize {
+        self.state.lock().buffered_bytes
+    }
+
+    pub fn trailers_snapshot(&self) -> Option<Vec<(String, String)>> {
+        self.state.lock().trailers.clone()
+    }
+
+    pub fn push_chunk(&self, data: &[u8]) -> bool {
+        if data.is_empty() {
+            return self.is_paused();
+        }
+        let mut st = self.state.lock();
+        if st.closed_by_reader || st.eof || st.error.is_some() {
+            return false;
+        }
+        st.chunks.push_back(data.to_vec());
+        st.buffered_bytes = st.buffered_bytes.saturating_add(data.len());
+        let paused = st.buffered_bytes >= INPUT_STREAM_HIGH_WATER;
+        if paused {
+            self.producer_paused.store(true, Ordering::Release);
+        }
+        if st.read_wake_fd >= 0 {
+            Self::write_wake_byte(st.read_wake_fd);
+        }
+        self.read_cv.notify_all();
+        self.producer_paused.load(Ordering::Acquire)
+    }
+
+    pub fn finish(&self, trailers: Vec<(String, String)>) {
+        let mut st = self.state.lock();
+        if !st.eof && st.error.is_none() {
+            st.eof = true;
+            if !trailers.is_empty() {
+                st.trailers = Some(trailers);
+            }
+        }
+        if st.read_wake_fd >= 0 {
+            Self::write_wake_byte(st.read_wake_fd);
+        }
+        self.read_cv.notify_all();
+    }
+
+    pub fn fail(&self, err: InputStreamError) {
+        let mut st = self.state.lock();
+        if !st.eof && st.error.is_none() {
+            st.error = Some(err);
+        }
+        if st.read_wake_fd >= 0 {
+            Self::write_wake_byte(st.read_wake_fd);
+        }
+        self.read_cv.notify_all();
+    }
+
+    /// Reads up to `max_len` buffered bytes into `dst`.
+    /// Returns `(BodyReadResult, should_resume_producer)`.
+    pub fn read_nonblock(&self, max_len: usize, dst: &mut Vec<u8>) -> (BodyReadResult, bool) {
+        let mut st = self.state.lock();
+        if st.closed_by_reader {
+            return (BodyReadResult::Eof, false);
+        }
+        if max_len == 0 {
+            if !st.chunks.is_empty() {
+                return (BodyReadResult::Data(0), false);
+            }
+            if let Some(err) = st.error {
+                return (BodyReadResult::Error(err), false);
+            }
+            if st.eof {
+                return (BodyReadResult::Eof, false);
+            }
+            return (BodyReadResult::WouldBlock, false);
+        }
+
+        let mut read_total = 0usize;
+        while read_total < max_len {
+            let (front_len, take) = {
+                let Some(front) = st.chunks.front() else {
+                    break;
+                };
+                let avail = front.len() - st.front_pos;
+                let take = (max_len - read_total).min(avail);
+                dst.extend_from_slice(&front[st.front_pos..st.front_pos + take]);
+                (front.len(), take)
+            };
+            st.front_pos += take;
+            st.buffered_bytes = st.buffered_bytes.saturating_sub(take);
+            read_total += take;
+            if st.front_pos >= front_len {
+                st.chunks.pop_front();
+                st.front_pos = 0;
+            }
+        }
+
+        if read_total > 0 {
+            let should_resume = if st.buffered_bytes <= INPUT_STREAM_LOW_WATER {
+                self.producer_paused.swap(false, Ordering::AcqRel)
+            } else {
+                false
+            };
+            return (BodyReadResult::Data(read_total), should_resume);
+        }
+
+        if let Some(err) = st.error {
+            return (BodyReadResult::Error(err), false);
+        }
+        if st.eof {
+            return (BodyReadResult::Eof, false);
+        }
+        (BodyReadResult::WouldBlock, false)
+    }
+
+    pub fn wait_readable(&self, shutdown: &AtomicBool) -> BodyWaitResult {
+        let mut st = self.state.lock();
+        st.interrupted = false;
+        loop {
+            if st.closed_by_reader || st.buffered_bytes > 0 || st.eof || st.error.is_some() {
+                return BodyWaitResult::Readable;
+            }
+            if shutdown.load(Ordering::Acquire) {
+                return BodyWaitResult::Closed;
+            }
+            if st.interrupted {
+                st.interrupted = false;
+                return BodyWaitResult::Interrupted;
+            }
+            self.read_cv.wait(&mut st);
+        }
+    }
+
+    pub fn arm_read_wake_fd(&self, fd: i32) {
+        #[cfg(unix)]
+        if fd >= 0 {
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 && (flags & libc::O_NONBLOCK) == 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+        }
+        let mut st = self.state.lock();
+        st.read_wake_fd = fd;
+        if st.closed_by_reader || st.buffered_bytes > 0 || st.eof || st.error.is_some() {
+            Self::write_wake_byte(fd);
+        }
+    }
+
+    pub fn disarm_read_wake_fd(&self) {
+        let mut st = self.state.lock();
+        st.read_wake_fd = -1;
+    }
+
+    #[inline]
+    pub fn notify_interrupt(&self) {
+        let mut st = self.state.lock();
+        st.interrupted = true;
+        if st.read_wake_fd >= 0 {
+            Self::write_wake_byte(st.read_wake_fd);
+        }
+        self.read_cv.notify_all();
+    }
+
+    pub fn close_reader(&self) -> bool {
+        let mut st = self.state.lock();
+        st.closed_by_reader = true;
+        st.read_wake_fd = -1;
+        st.chunks.clear();
+        st.front_pos = 0;
+        st.buffered_bytes = 0;
+        let was_paused = self.producer_paused.swap(false, Ordering::AcqRel);
+        self.read_cv.notify_all();
+        was_paused
+    }
+}
+
 const MAX_POOLED_BUFFERS: usize = 256;
 const MAX_RETAINED_CAP: usize = 64 * 1024;
 const DEFAULT_BUF_CAP: usize = 4096;
@@ -287,6 +578,7 @@ pub struct ParsedRequest {
     pub body: Span,
     pub decoded_body: Option<Vec<u8>>,
     pub body_file: Option<(std::fs::File, u64)>,
+    pub body_stream: Option<Arc<BodyStream>>,
     pub http11: bool,
     pub keep_alive: bool,
     pub is_head: bool,

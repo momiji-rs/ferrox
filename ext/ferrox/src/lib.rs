@@ -1,6 +1,7 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+mod body_stream;
 mod cache;
 mod control;
 mod env_strings;
@@ -39,6 +40,16 @@ fn gc_audit_info(ruby: &Ruby) -> Result<RHash, Error> {
     ws_entry.aset(ruby.to_symbol("holds_ruby_values"), false)?;
     ws_entry.aset(ruby.to_symbol("thread_safe_free_ready"), true)?;
     classes.push(ws_entry)?;
+
+    let bs_entry = ruby.hash_new();
+    bs_entry.aset(ruby.to_symbol("class_name"), "Ferrox::Native::BodyStream")?;
+    bs_entry.aset(ruby.to_symbol("free_immediately"), true)?;
+    bs_entry.aset(ruby.to_symbol("wb_protected"), true)?;
+    bs_entry.aset(ruby.to_symbol("size_reporting"), true)?;
+    bs_entry.aset(ruby.to_symbol("send_sync"), true)?;
+    bs_entry.aset(ruby.to_symbol("holds_ruby_values"), false)?;
+    bs_entry.aset(ruby.to_symbol("thread_safe_free_ready"), true)?;
+    classes.push(bs_entry)?;
 
     info.aset(ruby.to_symbol("typed_data_classes"), classes)?;
     Ok(info)
@@ -334,10 +345,39 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     )?;
     ws_class.define_method("feed", method!(ws::NativeWebSocket::feed, 1))?;
 
+    let bs_class = native.define_class("BodyStream", ruby.class_object())?;
+    bs_class.define_method(
+        "read_nonblock",
+        method!(body_stream::NativeBodyStream::read_nonblock, 1),
+    )?;
+    bs_class.define_method(
+        "read_blocking",
+        method!(body_stream::NativeBodyStream::read_blocking, 1),
+    )?;
+    bs_class.define_method(
+        "arm_wake",
+        method!(body_stream::NativeBodyStream::arm_wake, 1),
+    )?;
+    bs_class.define_method(
+        "disarm_wake",
+        method!(body_stream::NativeBodyStream::disarm_wake, 0),
+    )?;
+    bs_class.define_method("eof?", method!(body_stream::NativeBodyStream::is_eof, 0))?;
+    bs_class.define_method(
+        "closed?",
+        method!(body_stream::NativeBodyStream::is_closed, 0),
+    )?;
+    bs_class.define_method("close", method!(body_stream::NativeBodyStream::close, 0))?;
+    bs_class.define_method(
+        "trailers",
+        method!(body_stream::NativeBodyStream::trailers, 0),
+    )?;
+
     // Eagerly initialize Magnus's TypedData class cache on the Main Ractor
     // so Worker Ractors never race on OnceLock during YJIT Ractor spawn barriers.
     let _ = <worker::NativeWorker as magnus::TypedData>::class(ruby);
     let _ = <ws::NativeWebSocket as magnus::TypedData>::class(ruby);
+    let _ = <body_stream::NativeBodyStream as magnus::TypedData>::class(ruby);
 
     Ok(())
 }

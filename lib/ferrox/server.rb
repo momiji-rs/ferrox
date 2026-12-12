@@ -234,6 +234,167 @@ module Ferrox
     def to_io = @io
   end
 
+  class StreamInput
+    DEFAULT_CHUNK_SIZE = 65_536
+
+    def initialize(native)
+      @native = native
+      @buf = +"".b
+      @closed = false
+      @bp_r = nil
+      @bp_w = nil
+    end
+
+    def read(length = nil, outbuf = nil)
+      raise IOError, "closed stream" if @closed
+
+      if length.nil?
+        buf = +"".b
+        unless @buf.empty?
+          buf << @buf
+          @buf.clear
+        end
+        while (chunk = read_chunk(DEFAULT_CHUNK_SIZE))
+          buf << chunk
+        end
+        return assign_outbuf(outbuf, buf) if outbuf
+
+        return buf
+      end
+
+      len = Integer(length)
+      raise ArgumentError, "negative length #{len} given" if len.negative?
+
+      if len.zero?
+        return assign_outbuf(outbuf, +"".b) if outbuf
+
+        return +"".b
+      end
+
+      chunk = if @buf.empty?
+                read_chunk(len)
+              else
+                @buf.slice!(0, len)
+              end
+
+      if chunk.nil?
+        assign_outbuf(outbuf, +"".b) if outbuf
+        return nil
+      end
+
+      outbuf ? assign_outbuf(outbuf, chunk) : chunk
+    end
+
+    def gets
+      raise IOError, "closed stream" if @closed
+
+      loop do
+        idx = @buf.index("\n".b)
+        return @buf.slice!(0, idx + 1) if idx
+
+        chunk = read_chunk(DEFAULT_CHUNK_SIZE)
+        if chunk.nil?
+          return nil if @buf.empty?
+
+          res = @buf
+          @buf = +"".b
+          return res
+        end
+        @buf << chunk
+      end
+    end
+
+    def each
+      return enum_for(:each) unless block_given?
+
+      while (chunk = read(DEFAULT_CHUNK_SIZE))
+        yield chunk unless chunk.empty?
+      end
+      nil
+    end
+
+    def trailers = @native.trailers
+
+    def eof?
+      @buf.empty? && @native.eof?
+    end
+
+    def closed? = @closed || @native.closed?
+
+    def close
+      return nil if @closed
+
+      @closed = true
+      @buf.clear
+      @native.close
+      if @bp_w
+        @bp_w.close rescue nil
+        @bp_w = nil
+      end
+      if @bp_r
+        @bp_r.close rescue nil
+        @bp_r = nil
+      end
+      nil
+    end
+
+    def binmode = self
+    def binmode? = true
+    def set_encoding(*_args) = self
+    def external_encoding = Encoding::BINARY
+
+    private
+
+    def assign_outbuf(outbuf, data)
+      outbuf.replace(data)
+      outbuf.force_encoding(Encoding::BINARY)
+      outbuf
+    end
+
+    def read_chunk(max_len)
+      res = @native.read_nonblock(max_len)
+      unless res.equal?(:wait_readable)
+        res&.force_encoding(Encoding::BINARY)
+        return res
+      end
+
+      if Fiber.scheduler
+        @bp_r, @bp_w = IO.pipe unless @bp_r
+        loop do
+          loop do
+            begin
+              @bp_r.read_nonblock(64)
+            rescue IO::WaitReadable, EOFError
+              break
+            end
+          end
+
+          res = @native.read_nonblock(max_len)
+          unless res.equal?(:wait_readable)
+            res&.force_encoding(Encoding::BINARY)
+            return res
+          end
+
+          @native.arm_wake(@bp_w.fileno)
+          begin
+            res = @native.read_nonblock(max_len)
+            unless res.equal?(:wait_readable)
+              res&.force_encoding(Encoding::BINARY)
+              return res
+            end
+            @bp_r.wait_readable
+          ensure
+            @native.disarm_wake
+          end
+        end
+      else
+        res = @native.read_blocking(max_len)
+        res&.force_encoding(Encoding::BINARY)
+        res
+      end
+    end
+  end
+
   class ErrorsStream
     def puts(*args) = $stderr.puts(*args)
     def write(str) = $stderr.write(str)
@@ -480,6 +641,7 @@ module Ferrox
       mode: :ractor,
       fiber_scheduler: nil,
       early_hints: false,
+      stream_input: false,
       cors: [],
       max_connections: 1024,
       tls_handshake_timeout: 5.0,
@@ -540,6 +702,7 @@ module Ferrox
                 :worker_timeout, :max_worker_rss, :watchdog_kills, :rss_rotations,
                 :inherited_listeners, :restart_command, :restart_file, :file_restarts,
                 :tls_handshake_timeout, :shutdown_timeout, :body_timeout, :max_body_size,
+                :stream_input,
                 :access_log, :access_log_format, :plugins, :sidecars
 
     def initialize(
@@ -557,6 +720,7 @@ module Ferrox
       mode: UNSET,
       fiber_scheduler: UNSET,
       early_hints: UNSET,
+      stream_input: UNSET,
       cors: UNSET,
       max_connections: UNSET,
       tls_handshake_timeout: UNSET,
@@ -813,6 +977,8 @@ module Ferrox
         raise ArgumentError, "tls_sni requires tls_cert and tls_key"
       end
 
+      @stream_input = !!resolve.call(stream_input, :stream_input)
+
       @native_options = {
         max_connections: @max_connections,
         tls_handshake_timeout: @tls_handshake_timeout,
@@ -822,6 +988,7 @@ module Ferrox
         request_timeout: @request_timeout,
         shutdown_timeout: @shutdown_timeout,
         max_body_size: @max_body_size,
+        stream_input: @stream_input,
         queue_depth: @queue_depth,
         unix: @unix,
         proxy_protocol: Ferrox::Configuration.proxy_protocol_to_native(@proxy_protocol),
@@ -1720,7 +1887,7 @@ module Ferrox
     rescue StandardError
       worker.respond(cid, 500, ERROR_HEADERS, ERROR_BODY) unless hijack&.hijacked?
     ensure
-      req_input.close if req_input.is_a?(FileInput) && !hijack&.hijacked?
+      req_input.close if (req_input.is_a?(FileInput) || req_input.is_a?(StreamInput)) && !hijack&.hijacked?
     end
 
     def self.safe_call_error(hooks, err, env)
@@ -2006,7 +2173,7 @@ module Ferrox
                   res = worker.take_one_us(50_000, out_slot)
                 end
               ensure
-                req_input.close if req_input.is_a?(FileInput) && !hijack&.hijacked?
+                req_input.close if (req_input.is_a?(FileInput) || req_input.is_a?(StreamInput)) && !hijack&.hijacked?
               end
             else
               maybe_run_out_of_band(worker, out_of_band, worker_id)
@@ -2172,7 +2339,7 @@ module Ferrox
                     crash_info = [fatal.class.name, fatal.message]
                     raise fatal
                   ensure
-                    req_input.close if req_input.is_a?(FileInput) && !req_hijack&.hijacked?
+                    req_input.close if (req_input.is_a?(FileInput) || req_input.is_a?(StreamInput)) && !req_hijack&.hijacked?
                   end
 
                   if sync_trailers

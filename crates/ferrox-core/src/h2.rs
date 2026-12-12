@@ -1,7 +1,8 @@
 use crate::body::{BodyBuffer, FinishedBody};
 use crate::cors::CorsEngine;
 use crate::dispatch::{
-    HeaderKeyKind, MethodKind, ParsedHeaders, ParsedRequest, Span, StreamControl, INLINE_HEADERS,
+    BodyStream, HeaderKeyKind, InputStreamError, MethodKind, ParsedHeaders, ParsedRequest, Span,
+    StreamControl, INLINE_HEADERS,
 };
 use crate::http::{
     classify_header, is_forbidden_trailer_name, is_valid_token, MAX_HEADERS, MAX_HEADER_BYTES,
@@ -55,6 +56,7 @@ pub struct H2Request {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub body_file: Option<(std::fs::File, u64)>,
+    pub body_stream: Option<Arc<BodyStream>>,
     pub trailers: Vec<(String, String)>,
 }
 
@@ -89,8 +91,10 @@ struct H2Stream {
     timed_out: bool,
     activity_since: Instant,
     pending_req: Option<H2Request>,
+    input_stream: Option<Arc<BodyStream>>,
     recv_body: BodyBuffer,
     recv_consumed: u32,
+    recv_bytes: u64,
     send_window: i64,
     pending_send: VecDeque<u8>,
     pending_trailers: Option<Vec<(String, String)>>,
@@ -105,6 +109,7 @@ pub struct H2Conn {
     decoder: Decoder<'static>,
     encoder: Encoder<'static>,
     max_body_size: usize,
+    stream_input: bool,
     peer_max_frame_size: usize,
     peer_initial_window: u32,
     conn_send_window: i64,
@@ -126,16 +131,21 @@ impl Default for H2Conn {
 
 impl H2Conn {
     pub fn new() -> Self {
-        Self::with_max_body_size(0)
+        Self::with_limits(0, false)
     }
 
     pub fn with_max_body_size(max_body_size: usize) -> Self {
+        Self::with_limits(max_body_size, false)
+    }
+
+    pub fn with_limits(max_body_size: usize, stream_input: bool) -> Self {
         let mut conn = Self {
             preface_received: false,
             preface_since: Instant::now(),
             decoder: Decoder::new(),
             encoder: Encoder::new(),
             max_body_size,
+            stream_input,
             peer_max_frame_size: LOCAL_MAX_FRAME_SIZE,
             peer_initial_window: DEFAULT_INITIAL_WINDOW as u32,
             conn_send_window: DEFAULT_INITIAL_WINDOW,
@@ -217,9 +227,11 @@ impl H2Conn {
 
     #[inline]
     pub fn has_pending_body(&self) -> bool {
-        self.streams
-            .values()
-            .any(|s| !s.recv_end_stream && !s.rejected && s.pending_req.is_some())
+        self.streams.values().any(|s| {
+            !s.recv_end_stream
+                && !s.rejected
+                && (s.pending_req.is_some() || s.input_stream.is_some())
+        })
     }
 
     #[inline]
@@ -258,7 +270,34 @@ impl H2Conn {
             if let Some(ctrl) = st.stream_ctrl.take() {
                 ctrl.mark_closed();
             }
+            if let Some(bs) = st.input_stream.take() {
+                bs.fail(InputStreamError::Aborted);
+            }
             st.in_flight = false;
+        }
+    }
+
+    pub fn replenish_stream_input(&mut self, stream_id: u32, credit: u32) {
+        if credit == 0 {
+            return;
+        }
+        let allow = self.streams.get_mut(&stream_id).is_some_and(|st| {
+            if !st.recv_end_stream
+                && !st.rejected
+                && !st.timed_out
+                && st
+                    .input_stream
+                    .as_ref()
+                    .is_some_and(|bs| !bs.is_closed_by_reader())
+            {
+                st.activity_since = Instant::now();
+                true
+            } else {
+                false
+            }
+        });
+        if allow {
+            self.push_frame(FRAME_WINDOW_UPDATE, 0, stream_id, &credit.to_be_bytes());
         }
     }
 
@@ -516,37 +555,51 @@ impl H2Conn {
         }
 
         if body_ms > 0 {
-            let expired_body: Vec<u32> = self
+            let expired_body: Vec<(u32, bool)> = self
                 .streams
                 .iter()
                 .filter_map(|(&sid, st)| {
-                    let pending = !st.recv_end_stream && !st.rejected && st.pending_req.is_some();
-                    if pending
+                    let pending_buffered =
+                        !st.recv_end_stream && !st.rejected && st.pending_req.is_some();
+                    let pending_stream = !st.recv_end_stream
+                        && !st.rejected
+                        && st
+                            .input_stream
+                            .as_ref()
+                            .is_some_and(|bs| !bs.is_paused() && !bs.is_closed_by_reader());
+                    if (pending_buffered || pending_stream)
                         && now.saturating_duration_since(st.activity_since).as_millis() as u64
                             >= body_ms
                     {
-                        Some(sid)
+                        Some((sid, st.response_started))
                     } else {
                         None
                     }
                 })
                 .collect();
 
-            for sid in expired_body {
+            for (sid, started) in expired_body {
                 if let Some(st) = self.streams.get_mut(&sid) {
                     st.rejected = true;
                     st.pending_req = None;
+                    if let Some(bs) = st.input_stream.take() {
+                        bs.fail(InputStreamError::Timeout);
+                    }
                     st.recv_body = BodyBuffer::new();
                     st.recv_end_stream = true;
                 }
-                self.send_response(
-                    sid,
-                    408,
-                    &[("content-type".to_string(), "text/plain".to_string())],
-                    b"Request Timeout",
-                    true,
-                    None,
-                );
+                if started {
+                    self.send_rst_stream(sid, ERR_CANCEL);
+                } else {
+                    self.send_response(
+                        sid,
+                        408,
+                        &[("content-type".to_string(), "text/plain".to_string())],
+                        b"Request Timeout",
+                        true,
+                        None,
+                    );
+                }
                 if let Some(st) = self.streams.get_mut(&sid) {
                     st.timed_out = true;
                 }
@@ -573,6 +626,9 @@ impl H2Conn {
             for (sid, started) in expired_req {
                 if let Some(st) = self.streams.get_mut(&sid) {
                     st.in_flight = false;
+                    if let Some(bs) = st.input_stream.take() {
+                        bs.fail(InputStreamError::Timeout);
+                    }
                 }
                 if started {
                     self.send_rst_stream(sid, ERR_CANCEL);
@@ -1000,6 +1056,10 @@ impl H2Conn {
             }
             st.recv_end_stream = true;
             if st.rejected {
+                let _ = st.input_stream.take();
+                None
+            } else if let Some(bs) = st.input_stream.take() {
+                bs.finish(trailers);
                 None
             } else {
                 let body_buf = std::mem::take(&mut st.recv_body);
@@ -1116,7 +1176,7 @@ impl H2Conn {
             headers.push(("cookie".to_string(), cookie_parts.join("; ")));
         }
 
-        let req = H2Request {
+        let mut req = H2Request {
             stream_id,
             method,
             path,
@@ -1125,6 +1185,7 @@ impl H2Conn {
             headers,
             body: Vec::new(),
             body_file: None,
+            body_stream: None,
             trailers: Vec::new(),
         };
 
@@ -1140,8 +1201,10 @@ impl H2Conn {
                     timed_out: false,
                     activity_since: now,
                     pending_req: None,
+                    input_stream: None,
                     recv_body: BodyBuffer::new(),
                     recv_consumed: 0,
+                    recv_bytes: 0,
                     send_window: self.peer_initial_window as i64,
                     pending_send: VecDeque::new(),
                     pending_trailers: None,
@@ -1160,6 +1223,38 @@ impl H2Conn {
             let wants_continue = !oversized && trimmed_expect.eq_ignore_ascii_case("100-continue");
             let rejected = oversized || bad_expect;
 
+            if !rejected && self.stream_input {
+                let bs = Arc::new(BodyStream::new());
+                req.body_stream = Some(Arc::clone(&bs));
+                self.streams.insert(
+                    stream_id,
+                    H2Stream {
+                        recv_end_stream: false,
+                        rejected: false,
+                        in_flight: false,
+                        response_started: false,
+                        timed_out: false,
+                        activity_since: now,
+                        pending_req: None,
+                        input_stream: Some(bs),
+                        recv_body: BodyBuffer::new(),
+                        recv_consumed: 0,
+                        recv_bytes: 0,
+                        send_window: self.peer_initial_window as i64,
+                        pending_send: VecDeque::new(),
+                        pending_trailers: None,
+                        send_end_stream: false,
+                        end_stream_sent: false,
+                        stream_ctrl: None,
+                    },
+                );
+                if wants_continue {
+                    self.send_continue(stream_id);
+                }
+                events.push(H2Event::Request(req));
+                return Ok(());
+            }
+
             self.streams.insert(
                 stream_id,
                 H2Stream {
@@ -1170,8 +1265,10 @@ impl H2Conn {
                     timed_out: false,
                     activity_since: now,
                     pending_req: if rejected { None } else { Some(req) },
+                    input_stream: None,
                     recv_body: BodyBuffer::new(),
                     recv_consumed: 0,
+                    recv_bytes: 0,
                     send_window: self.peer_initial_window as i64,
                     pending_send: VecDeque::new(),
                     pending_trailers: None,
@@ -1246,6 +1343,57 @@ impl H2Conn {
             self.gc_streams();
             return Ok(());
         }
+        if st.input_stream.is_some() {
+            st.recv_bytes = st.recv_bytes.saturating_add(slice.len() as u64);
+            let exceeding = self.max_body_size > 0 && st.recv_bytes > self.max_body_size as u64;
+            if exceeding {
+                st.rejected = true;
+                if let Some(bs) = st.input_stream.take() {
+                    bs.fail(InputStreamError::TooLarge);
+                }
+                if end_stream {
+                    st.recv_end_stream = true;
+                }
+                let send_413 = !st.response_started;
+                self.replenish_conn_window(raw_len);
+                if send_413 {
+                    self.send_response(stream_id, 413, &[], b"", true, None);
+                } else {
+                    self.send_rst_stream(stream_id, ERR_CANCEL);
+                }
+                return Ok(());
+            }
+            let mut pad_update = 0u32;
+            if !slice.is_empty() {
+                st.activity_since = Instant::now();
+                if let Some(ref bs) = st.input_stream {
+                    if !bs.is_closed_by_reader() {
+                        bs.push_chunk(slice);
+                    }
+                }
+            }
+            if end_stream {
+                st.recv_end_stream = true;
+                if let Some(bs) = st.input_stream.take() {
+                    bs.finish(Vec::new());
+                }
+            } else {
+                let pad_overhead = raw_len.saturating_sub(slice.len() as u32);
+                if pad_overhead > 0 {
+                    st.recv_consumed = st.recv_consumed.saturating_add(pad_overhead);
+                    if st.recv_consumed >= WINDOW_REPLENISH_THRESHOLD {
+                        pad_update = st.recv_consumed;
+                        st.recv_consumed = 0;
+                    }
+                }
+            }
+            self.replenish_conn_window(raw_len);
+            if pad_update > 0 {
+                self.push_frame(FRAME_WINDOW_UPDATE, 0, stream_id, &pad_update.to_be_bytes());
+            }
+            self.gc_streams();
+            return Ok(());
+        }
         let exceeding = self.max_body_size > 0
             && st.recv_body.len().saturating_add(slice.len() as u64) > self.max_body_size as u64;
         if exceeding {
@@ -1316,6 +1464,9 @@ impl H2Conn {
         if let Some(mut st) = self.streams.remove(&stream_id) {
             if let Some(ctrl) = st.stream_ctrl.take() {
                 ctrl.mark_closed();
+            }
+            if let Some(bs) = st.input_stream.take() {
+                bs.fail(InputStreamError::Aborted);
             }
             if st.in_flight {
                 events.push(H2Event::StreamReset(stream_id));
@@ -1426,6 +1577,7 @@ pub fn h2_request_to_parsed(
         body: Span::empty(),
         decoded_body,
         body_file: req.body_file,
+        body_stream: req.body_stream,
         http11: true,
         keep_alive: true,
         is_head,

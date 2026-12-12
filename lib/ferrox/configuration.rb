@@ -570,6 +570,12 @@ module Ferrox
       @options[:early_hints] = !!val
     end
 
+    def stream_input(val = UNSET)
+      return @options[:stream_input] if val.equal?(UNSET)
+
+      @options[:stream_input] = !!val
+    end
+
     def proxy_protocol(val = UNSET)
       return @options[:proxy_protocol] if val.equal?(UNSET)
 
