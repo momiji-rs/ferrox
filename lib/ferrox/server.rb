@@ -3704,6 +3704,7 @@ module Ferrox
         return @processes if @stopping
 
         @workers_mutex.synchronize { @processes = target }
+        write_state_file! if @state_file_owned
         Native.cluster_metrics_set_active(@cluster_metrics_id, target) if @cluster_metrics_id
         if @control_id
           Native.control_update_master_processes(@control_id, target)
@@ -3723,6 +3724,7 @@ module Ferrox
           end
           @child_pids = @child_pids.slice(0, target) || []
         end
+        write_state_file! if @state_file_owned
         if @control_id
           Native.control_update_master_processes(@control_id, target)
           live = @workers_mutex.synchronize { @child_pids.compact }
@@ -3737,7 +3739,6 @@ module Ferrox
         end
         Native.cluster_metrics_set_active(@cluster_metrics_id, target) if @cluster_metrics_id
       end
-      write_state_file! if @state_file_owned
       target
     end
 
