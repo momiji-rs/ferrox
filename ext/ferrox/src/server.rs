@@ -1,6 +1,8 @@
+use crate::h3_shard::{bind_h3_udp_socket, run_h3_shard, H3ListenerSpec};
 use crate::io_shard::{run_io_shard, IoShardHandle};
 use crate::transport::{
-    load_tls_config_with_sni, ClientAuthMode, ConnStream, Listener, TlsCertPair,
+    load_h3_tls_config_with_sni, load_tls_config_with_sni, ClientAuthMode, ConnStream, Listener,
+    TlsCertPair,
 };
 use ferrox_core::access_log::AccessLogFormat;
 use ferrox_core::async_log::{AsyncLogger, LogTarget, DEFAULT_MAX_QUEUE_BYTES};
@@ -40,6 +42,7 @@ pub struct ServerLimits {
     pub queue_depth: usize,
     pub max_body_size: usize,
     pub stream_input: bool,
+    pub http3: bool,
 }
 
 #[derive(Default)]
@@ -74,6 +77,7 @@ pub struct ServerState {
     pub unix_path: Option<String>,
     pub extra_unix_paths: Vec<String>,
     pub bound_ports: Vec<u16>,
+    pub h3_ports: Vec<u16>,
     pub shared_listener: bool,
     pub skip_unix_unlink: AtomicBool,
     pub listener_fds: Mutex<Vec<i32>>,
@@ -1081,6 +1085,10 @@ fn parse_server_limits(ruby: &Ruby, options: Value) -> Result<ServerLimits, Erro
             .and_then(|v| (!v.is_nil()).then(|| bool::try_convert(v)).transpose().ok())
             .flatten()
             .unwrap_or(false),
+        http3: hash_opt(ruby, h, "http3")
+            .and_then(|v| (!v.is_nil()).then(|| bool::try_convert(v)).transpose().ok())
+            .flatten()
+            .unwrap_or(false),
     })
 }
 
@@ -1179,11 +1187,24 @@ fn parse_tls_sni_opt(ruby: &Ruby, h: RHash, key: &str) -> Result<Vec<TlsCertPair
     Ok(pairs)
 }
 
-fn parse_tls_config_from_hash(
+struct ParsedTlsConfigs {
+    tcp: Option<Arc<ServerConfig>>,
+    h3: Option<Arc<ServerConfig>>,
+}
+
+impl ParsedTlsConfigs {
+    #[inline]
+    fn into_tuple(self) -> (Option<Arc<ServerConfig>>, Option<Arc<ServerConfig>>) {
+        (self.tcp, self.h3)
+    }
+}
+
+fn parse_tls_config_with_h3_from_hash(
     ruby: &Ruby,
     h: RHash,
     sni_certs: &[TlsCertPair],
-) -> Result<Option<Arc<ServerConfig>>, Error> {
+    with_h3: bool,
+) -> Result<ParsedTlsConfigs, Error> {
     let tls_cert = parse_string_opt(ruby, h, "tls_cert")?;
     let tls_key = parse_string_opt(ruby, h, "tls_key")?;
     let tls_ca = parse_string_opt(ruby, h, "tls_ca")?;
@@ -1191,9 +1212,24 @@ fn parse_tls_config_from_hash(
     let client_auth = parse_client_auth(ruby, tls_verify_client.as_deref(), tls_ca.is_some())?;
     match (tls_cert, tls_key) {
         (Some(cert), Some(key)) => {
-            load_tls_config_with_sni(&cert, &key, sni_certs, tls_ca.as_deref(), client_auth)
-                .map(Some)
-                .map_err(|msg| Error::new(ruby.exception_arg_error(), msg))
+            let tcp =
+                load_tls_config_with_sni(&cert, &key, sni_certs, tls_ca.as_deref(), client_auth)
+                    .map_err(|msg| Error::new(ruby.exception_arg_error(), msg))?;
+            let h3 = if with_h3 {
+                Some(
+                    load_h3_tls_config_with_sni(
+                        &cert,
+                        &key,
+                        sni_certs,
+                        tls_ca.as_deref(),
+                        client_auth,
+                    )
+                    .map_err(|msg| Error::new(ruby.exception_arg_error(), msg))?,
+                )
+            } else {
+                None
+            };
+            Ok(ParsedTlsConfigs { tcp: Some(tcp), h3 })
         }
         (Some(_), None) | (None, Some(_)) => Err(Error::new(
             ruby.exception_arg_error(),
@@ -1206,7 +1242,10 @@ fn parse_tls_config_from_hash(
                     "tls_ca and tls_sni require tls_cert and tls_key",
                 ));
             }
-            Ok(None)
+            Ok(ParsedTlsConfigs {
+                tcp: None,
+                h3: None,
+            })
         }
     }
 }
@@ -1230,6 +1269,7 @@ pub fn server_start(
     let (
         unix_path,
         tls_config,
+        primary_h3_tls_config,
         access_log,
         listener_fd,
         shared_listener,
@@ -1241,6 +1281,7 @@ pub fn server_start(
         primary_proxy_mode,
     ) = if options.is_nil() {
         (
+            None,
             None,
             None,
             None,
@@ -1257,7 +1298,10 @@ pub fn server_start(
         let h = RHash::from_value(options)
             .ok_or_else(|| Error::new(ruby.exception_type_error(), "options must be a Hash"))?;
         let primary_sni = parse_tls_sni_opt(ruby, h, "tls_sni")?;
-        let primary_tls = parse_tls_config_from_hash(ruby, h, &primary_sni)?;
+        let ParsedTlsConfigs {
+            tcp: primary_tls,
+            h3: primary_h3_tls,
+        } = parse_tls_config_with_h3_from_hash(ruby, h, &primary_sni, limits.http3)?;
         let access_log_target = parse_string_opt(ruby, h, "access_log")?;
         let access_log_format_str = parse_string_opt(ruby, h, "access_log_format")?;
         let access_log = if let Some(target_raw) = access_log_target {
@@ -1288,6 +1332,7 @@ pub fn server_start(
         (
             parse_string_opt(ruby, h, "unix")?,
             primary_tls,
+            primary_h3_tls,
             access_log,
             parse_i32_opt(ruby, h, "listener_fd")?,
             parse_bool_opt(ruby, h, "shared_listener")?,
@@ -1332,8 +1377,37 @@ pub fn server_start(
     let mut listeners = vec![primary_listener];
     let mut listener_proxy_modes = vec![primary_proxy_mode];
     let mut listener_tls_configs = vec![tls_config.clone()];
+    let mut listener_h3_ports: Vec<u16> = vec![0];
     let mut bound_ports = vec![actual_port];
+    let mut h3_listeners: Vec<H3ListenerSpec> = Vec::new();
+    let mut h3_ports: Vec<u16> = Vec::new();
     let mut extra_unix_paths = Vec::new();
+
+    if limits.http3 {
+        if let Some(ref h3_tls) = primary_h3_tls_config {
+            if let Listener::Tcp(ref tcp_l) = listeners[0] {
+                if let Ok(addr) = tcp_l.local_addr() {
+                    let udp_sock = bind_h3_udp_socket(addr, shared_listener).map_err(|e| {
+                        Error::new(
+                            ruby.exception_runtime_error(),
+                            format!("HTTP/3 UDP bind {addr} failed: {e}"),
+                        )
+                    })?;
+                    let udp_port = udp_sock
+                        .local_addr()
+                        .map(|a| a.port())
+                        .unwrap_or(actual_port);
+                    listener_h3_ports[0] = udp_port;
+                    h3_ports.push(udp_port);
+                    h3_listeners.push(H3ListenerSpec {
+                        socket: udp_sock,
+                        _port: udp_port,
+                        tls_config: Arc::clone(h3_tls),
+                    });
+                }
+            }
+        }
+    }
 
     if let Some(val) = extra_binds_val {
         let arr = RArray::from_value(val).ok_or_else(|| {
@@ -1361,28 +1435,77 @@ pub fn server_start(
             };
             let explicit_tls_false = hash_opt(ruby, bh, "tls")
                 .is_some_and(|raw| bool::try_convert(raw).is_ok_and(|b| !b));
+            let b_http3_opt = hash_opt(ruby, bh, "http3")
+                .and_then(|v| (!v.is_nil()).then(|| bool::try_convert(v)).transpose().ok())
+                .flatten();
+            let b_want_h3 = b_http3_opt.unwrap_or(limits.http3);
             let b_sni = parse_tls_sni_opt(ruby, bh, "tls_sni")?;
-            let b_tls = if explicit_tls_false {
-                None
+            let (b_tls, b_h3_tls) = if explicit_tls_false {
+                if b_http3_opt == Some(true) {
+                    return Err(Error::new(
+                        ruby.exception_arg_error(),
+                        "http3 requires TLS (tls_cert and tls_key, or ssl_bind)",
+                    ));
+                }
+                (None, None)
             } else if hash_opt(ruby, bh, "tls_cert").is_some()
                 || hash_opt(ruby, bh, "tls_key").is_some()
                 || hash_opt(ruby, bh, "tls_ca").is_some()
                 || !b_sni.is_empty()
             {
-                parse_tls_config_from_hash(ruby, bh, &b_sni)?
+                parse_tls_config_with_h3_from_hash(ruby, bh, &b_sni, b_want_h3)?.into_tuple()
+            } else if b_http3_opt == Some(true) {
+                (tls_config.clone(), primary_h3_tls_config.clone())
             } else {
-                tls_config.clone()
+                (tls_config.clone(), None)
             };
             let (extra_listener, extra_port) =
                 bind_one_listener(ruby, &b_host, b_port_raw, b_unix.as_deref(), b_fd)?;
+            let mut extra_h3_port = 0u16;
+            if b_want_h3 {
+                if let (Listener::Tcp(ref tcp_l), Some(ref h3_tls)) = (&extra_listener, &b_h3_tls) {
+                    if let Ok(addr) = tcp_l.local_addr() {
+                        let udp_sock = bind_h3_udp_socket(addr, shared_listener).map_err(|e| {
+                            Error::new(
+                                ruby.exception_runtime_error(),
+                                format!("HTTP/3 UDP bind {addr} failed: {e}"),
+                            )
+                        })?;
+                        let udp_port = udp_sock
+                            .local_addr()
+                            .map(|a| a.port())
+                            .unwrap_or(extra_port);
+                        extra_h3_port = udp_port;
+                        h3_ports.push(udp_port);
+                        h3_listeners.push(H3ListenerSpec {
+                            socket: udp_sock,
+                            _port: udp_port,
+                            tls_config: Arc::clone(h3_tls),
+                        });
+                    }
+                } else if b_http3_opt == Some(true) {
+                    return Err(Error::new(
+                        ruby.exception_arg_error(),
+                        "http3 requires TLS on the listener",
+                    ));
+                }
+            }
             listeners.push(extra_listener);
             listener_proxy_modes.push(b_proxy);
             listener_tls_configs.push(b_tls);
+            listener_h3_ports.push(extra_h3_port);
             bound_ports.push(extra_port);
             if let Some(u_path) = b_unix {
                 extra_unix_paths.push(u_path);
             }
         }
+    }
+
+    if limits.http3 && h3_listeners.is_empty() {
+        return Err(Error::new(
+            ruby.exception_arg_error(),
+            "http3 requires TLS (tls_cert and tls_key, or ssl_bind)",
+        ));
     }
 
     let mut listener_fds = Vec::with_capacity(listeners.len());
@@ -1422,8 +1545,10 @@ pub fn server_start(
     ));
 
     let num_shards = (workers / 2).clamp(1, 4);
+    let has_h3_shard = !h3_listeners.is_empty();
+    let total_shards = num_shards + usize::from(has_h3_shard);
     let mut shard_polls = Vec::with_capacity(num_shards);
-    let mut io_shards = Vec::with_capacity(num_shards);
+    let mut io_shards = Vec::with_capacity(total_shards);
     for _ in 0..num_shards {
         let poll = Poll::new().map_err(|e| {
             Error::new(
@@ -1440,6 +1565,26 @@ pub fn server_start(
         io_shards.push(Arc::new(IoShardHandle::new(waker)));
         shard_polls.push(poll);
     }
+
+    let h3_poll_and_handle = if has_h3_shard {
+        let poll = Poll::new().map_err(|e| {
+            Error::new(
+                ruby.exception_runtime_error(),
+                format!("h3 shard Poll::new failed: {e}"),
+            )
+        })?;
+        let waker = Waker::new(poll.registry(), SHARD_WAKER_TOKEN).map_err(|e| {
+            Error::new(
+                ruby.exception_runtime_error(),
+                format!("h3 shard Waker::new failed: {e}"),
+            )
+        })?;
+        let h = Arc::new(IoShardHandle::new(waker));
+        io_shards.push(Arc::clone(&h));
+        Some((poll, h))
+    } else {
+        None
+    };
 
     let mut worker_slots = Vec::with_capacity(max_workers);
     for _ in 0..max_workers {
@@ -1458,6 +1603,7 @@ pub fn server_start(
         unix_path,
         extra_unix_paths,
         bound_ports,
+        h3_ports,
         shared_listener,
         skip_unix_unlink: AtomicBool::new(false),
         listener_fds: Mutex::new(listener_fds),
@@ -1477,7 +1623,7 @@ pub fn server_start(
         ready_cv: Condvar::new(),
         acceptor_waker,
         acceptor_thread: Mutex::new(None),
-        threads: Mutex::new(Vec::with_capacity(num_shards)),
+        threads: Mutex::new(Vec::with_capacity(total_shards)),
     });
     state.sync_shared_slot();
     if let Some((ref cm, raw_idx)) = state.shared_slot {
@@ -1497,6 +1643,21 @@ pub fn server_start(
                 Error::new(
                     ruby.exception_runtime_error(),
                     format!("Failed to spawn io shard: {e}"),
+                )
+            })?;
+        state.threads.lock().push(t);
+    }
+
+    if let Some((h3_poll, h3_handle)) = h3_poll_and_handle {
+        let h3_shard_id = num_shards;
+        let h3_state = Arc::clone(&state);
+        let t = std::thread::Builder::new()
+            .name("ferrox-h3-0".to_string())
+            .spawn(move || run_h3_shard(h3_shard_id, h3_poll, h3_handle, h3_state, h3_listeners))
+            .map_err(|e| {
+                Error::new(
+                    ruby.exception_runtime_error(),
+                    format!("Failed to spawn h3 shard: {e}"),
                 )
             })?;
         state.threads.lock().push(t);
@@ -1572,7 +1733,7 @@ pub fn server_start(
                         match listeners[lidx].accept() {
                             Ok((raw_stream, peer_ip)) => {
                                 accepted_in_burst += 1;
-                                let n = acceptor_state.io_shards.len();
+                                let n = num_shards;
                                 let mut total_active = 0usize;
                                 let mut best_idx = next % n;
                                 let mut best_load = usize::MAX;
@@ -1648,6 +1809,7 @@ pub fn server_start(
                                     remote_addr,
                                     proxy_mode,
                                     pending_tls,
+                                    listener_h3_ports[lidx],
                                 );
                             }
                             Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -1950,6 +2112,17 @@ pub fn server_bound_ports(ruby: &Ruby, server_id: u64) -> Result<RArray, Error> 
     };
     let ary = ruby.ary_new_capa(state.bound_ports.len());
     for &p in &state.bound_ports {
+        ary.push(u64::from(p))?;
+    }
+    Ok(ary)
+}
+
+pub fn server_h3_ports(ruby: &Ruby, server_id: u64) -> Result<RArray, Error> {
+    let Some(state) = get_server(server_id) else {
+        return Ok(ruby.ary_new());
+    };
+    let ary = ruby.ary_new_capa(state.h3_ports.len());
+    for &p in &state.h3_ports {
         ary.push(u64::from(p))?;
     }
     Ok(ary)

@@ -521,6 +521,18 @@ pub struct CorsEngine {
     rules: Vec<Rule>,
 }
 
+enum PreflightOutcome<'a, 'b> {
+    BadRequest,
+    Deny {
+        status: u16,
+        vary: &'a str,
+    },
+    Allow {
+        rule: &'a Rule,
+        req_headers: Option<&'b str>,
+    },
+}
+
 impl CorsEngine {
     pub fn from_configs(configs: Vec<CorsRuleConfig>) -> Result<Self, String> {
         let mut rules = Vec::with_capacity(configs.len());
@@ -648,32 +660,20 @@ impl CorsEngine {
         !self.rules.is_empty()
     }
 
-    /// Evaluates a CORS preflight request and writes a complete HTTP/1.1 response directly into `out`.
-    /// Zero Ruby allocations, zero GVL interaction.
-    #[allow(clippy::too_many_arguments)]
-    pub fn write_preflight_response(
-        &self,
+    fn resolve_preflight<'a, 'b>(
+        &'a self,
         path_bytes: &[u8],
         origin_bytes: &[u8],
         acrm_bytes: &[u8],
-        acrh_bytes: Option<&[u8]>,
+        acrh_bytes: Option<&'b [u8]>,
         req_pna: bool,
-        keep_alive: bool,
-        date_str: &str,
-        out: &mut Vec<u8>,
-    ) {
+    ) -> PreflightOutcome<'a, 'b> {
         let Ok(norm_path) = normalize_path(path_bytes) else {
-            write_preflight_head(400, keep_alive, date_str, out);
-            out.extend_from_slice(b"\r\n");
-            return;
+            return PreflightOutcome::BadRequest;
         };
-
         let Ok(origin_str) = std::str::from_utf8(origin_bytes) else {
-            write_preflight_head(400, keep_alive, date_str, out);
-            out.extend_from_slice(b"\r\n");
-            return;
+            return PreflightOutcome::BadRequest;
         };
-
         let req_headers = acrh_bytes
             .filter(|b| !b.is_empty())
             .and_then(|b| std::str::from_utf8(b).ok());
@@ -691,75 +691,127 @@ impl CorsEngine {
             if !rule.origins.matches(origin_str) {
                 continue;
             }
-            if !rule.methods.contains_bytes(acrm_bytes) {
-                write_preflight_deny(
-                    rule.preflight_status,
-                    &rule.vary_preflight,
-                    keep_alive,
-                    date_str,
-                    out,
-                );
-                return;
+            if !rule.methods.contains_bytes(acrm_bytes)
+                || req_headers.is_some_and(|acrh| !rule.headers.allows(acrh))
+                || (req_pna && !rule.allow_private_network)
+            {
+                return PreflightOutcome::Deny {
+                    status: rule.preflight_status,
+                    vary: &rule.vary_preflight,
+                };
             }
-            if let Some(acrh) = req_headers {
-                if !rule.headers.allows(acrh) {
-                    write_preflight_deny(
-                        rule.preflight_status,
-                        &rule.vary_preflight,
-                        keep_alive,
-                        date_str,
-                        out,
-                    );
-                    return;
-                }
-            }
-            if req_pna && !rule.allow_private_network {
-                write_preflight_deny(
-                    rule.preflight_status,
-                    &rule.vary_preflight,
-                    keep_alive,
-                    date_str,
-                    out,
-                );
-                return;
-            }
-
-            // Preflight allowed! Serialize directly to wire bytes.
-            write_preflight_head(rule.preflight_status, keep_alive, date_str, out);
-            out.extend_from_slice(b"access-control-allow-origin: ");
-            if rule.origins.allow_any && !rule.credentials {
-                out.extend_from_slice(b"*");
-            } else {
-                out.extend_from_slice(origin_bytes);
-            }
-            out.extend_from_slice(b"\r\naccess-control-allow-methods: ");
-            out.extend_from_slice(rule.methods_header.as_bytes());
-            if let Some(acrh) = req_headers {
-                out.extend_from_slice(b"\r\naccess-control-allow-headers: ");
-                out.extend_from_slice(acrh.as_bytes());
-            }
-            if rule.credentials {
-                out.extend_from_slice(b"\r\naccess-control-allow-credentials: true");
-            }
-            if req_pna && rule.allow_private_network {
-                out.extend_from_slice(b"\r\naccess-control-allow-private-network: true");
-            }
-            out.extend_from_slice(b"\r\naccess-control-max-age: ");
-            out.extend_from_slice(rule.max_age_header.as_bytes());
-            out.extend_from_slice(b"\r\nvary: ");
-            out.extend_from_slice(rule.vary_preflight.as_bytes());
-            out.extend_from_slice(b"\r\n\r\n");
-            return;
+            return PreflightOutcome::Allow { rule, req_headers };
         }
 
-        let (status, vary) = match first_path_rule {
-            Some(r) => (r.preflight_status, r.vary_preflight.as_str()),
-            None => (
-                204,
-                "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+        match first_path_rule {
+            Some(r) => PreflightOutcome::Deny {
+                status: r.preflight_status,
+                vary: &r.vary_preflight,
+            },
+            None => PreflightOutcome::Deny {
+                status: 204,
+                vary: "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+            },
+        }
+    }
+
+    /// Evaluates a CORS preflight request and returns `(status, headers)` for H2/H3 serialization.
+    pub fn evaluate_preflight_headers(
+        &self,
+        path_bytes: &[u8],
+        origin_bytes: &[u8],
+        acrm_bytes: &[u8],
+        acrh_bytes: Option<&[u8]>,
+        req_pna: bool,
+    ) -> (u16, Vec<(String, String)>) {
+        match self.resolve_preflight(path_bytes, origin_bytes, acrm_bytes, acrh_bytes, req_pna) {
+            PreflightOutcome::BadRequest => (400, vec![("content-length".into(), "0".into())]),
+            PreflightOutcome::Deny { status, vary } => (
+                status,
+                vec![
+                    ("vary".into(), vary.to_string()),
+                    ("content-length".into(), "0".into()),
+                ],
             ),
-        };
-        write_preflight_deny(status, vary, keep_alive, date_str, out);
+            PreflightOutcome::Allow { rule, req_headers } => {
+                let origin_hdr = if rule.origins.allow_any && !rule.credentials {
+                    "*".to_string()
+                } else {
+                    String::from_utf8_lossy(origin_bytes).into_owned()
+                };
+                let mut hdrs = vec![
+                    ("access-control-allow-origin".into(), origin_hdr),
+                    (
+                        "access-control-allow-methods".into(),
+                        rule.methods_header.clone(),
+                    ),
+                ];
+                if let Some(acrh) = req_headers {
+                    hdrs.push(("access-control-allow-headers".into(), acrh.to_string()));
+                }
+                if rule.credentials {
+                    hdrs.push(("access-control-allow-credentials".into(), "true".into()));
+                }
+                if req_pna && rule.allow_private_network {
+                    hdrs.push(("access-control-allow-private-network".into(), "true".into()));
+                }
+                hdrs.push(("access-control-max-age".into(), rule.max_age_header.clone()));
+                hdrs.push(("vary".into(), rule.vary_preflight.clone()));
+                hdrs.push(("content-length".into(), "0".into()));
+                (rule.preflight_status, hdrs)
+            }
+        }
+    }
+
+    /// Evaluates a CORS preflight request and writes a complete HTTP/1.1 response directly into `out`.
+    /// Zero Ruby allocations, zero GVL interaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_preflight_response(
+        &self,
+        path_bytes: &[u8],
+        origin_bytes: &[u8],
+        acrm_bytes: &[u8],
+        acrh_bytes: Option<&[u8]>,
+        req_pna: bool,
+        keep_alive: bool,
+        date_str: &str,
+        out: &mut Vec<u8>,
+    ) {
+        match self.resolve_preflight(path_bytes, origin_bytes, acrm_bytes, acrh_bytes, req_pna) {
+            PreflightOutcome::BadRequest => {
+                write_preflight_head(400, keep_alive, date_str, out);
+                out.extend_from_slice(b"\r\n");
+            }
+            PreflightOutcome::Deny { status, vary } => {
+                write_preflight_deny(status, vary, keep_alive, date_str, out);
+            }
+            PreflightOutcome::Allow { rule, req_headers } => {
+                write_preflight_head(rule.preflight_status, keep_alive, date_str, out);
+                out.extend_from_slice(b"access-control-allow-origin: ");
+                if rule.origins.allow_any && !rule.credentials {
+                    out.extend_from_slice(b"*");
+                } else {
+                    out.extend_from_slice(origin_bytes);
+                }
+                out.extend_from_slice(b"\r\naccess-control-allow-methods: ");
+                out.extend_from_slice(rule.methods_header.as_bytes());
+                if let Some(acrh) = req_headers {
+                    out.extend_from_slice(b"\r\naccess-control-allow-headers: ");
+                    out.extend_from_slice(acrh.as_bytes());
+                }
+                if rule.credentials {
+                    out.extend_from_slice(b"\r\naccess-control-allow-credentials: true");
+                }
+                if req_pna && rule.allow_private_network {
+                    out.extend_from_slice(b"\r\naccess-control-allow-private-network: true");
+                }
+                out.extend_from_slice(b"\r\naccess-control-max-age: ");
+                out.extend_from_slice(rule.max_age_header.as_bytes());
+                out.extend_from_slice(b"\r\nvary: ");
+                out.extend_from_slice(rule.vary_preflight.as_bytes());
+                out.extend_from_slice(b"\r\n\r\n");
+            }
+        }
     }
 
     pub fn evaluate_actual(&self, path_bytes: &[u8], origin_bytes: &[u8]) -> Option<PendingCors> {

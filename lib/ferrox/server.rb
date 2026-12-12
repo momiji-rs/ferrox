@@ -642,6 +642,7 @@ module Ferrox
       fiber_scheduler: nil,
       early_hints: false,
       stream_input: false,
+      http3: false,
       cors: [],
       max_connections: 1024,
       tls_handshake_timeout: 5.0,
@@ -702,7 +703,7 @@ module Ferrox
                 :worker_timeout, :max_worker_rss, :watchdog_kills, :rss_rotations,
                 :inherited_listeners, :restart_command, :restart_file, :file_restarts,
                 :tls_handshake_timeout, :shutdown_timeout, :body_timeout, :max_body_size,
-                :stream_input,
+                :stream_input, :http3, :h3_ports,
                 :access_log, :access_log_format, :plugins, :sidecars
 
     def initialize(
@@ -721,6 +722,7 @@ module Ferrox
       fiber_scheduler: UNSET,
       early_hints: UNSET,
       stream_input: UNSET,
+      http3: UNSET,
       cors: UNSET,
       max_connections: UNSET,
       tls_handshake_timeout: UNSET,
@@ -934,6 +936,9 @@ module Ferrox
         if primary.key?(:proxy_protocol) && proxy_protocol.equal?(UNSET)
           @proxy_protocol = primary[:proxy_protocol]
         end
+        if primary.key?(:http3) && http3.equal?(UNSET)
+          primary_http3 = primary[:http3]
+        end
         if (primary[:tls] || primary[:tls_cert]) && tls_cert.equal?(UNSET) && tls_key.equal?(UNSET)
           @tls_cert = primary[:tls_cert]
           @tls_key = primary[:tls_key]
@@ -950,6 +955,7 @@ module Ferrox
           if spec.key?(:proxy_protocol)
             item[:proxy_protocol] = Ferrox::Configuration.proxy_protocol_to_native(spec[:proxy_protocol])
           end
+          item[:http3] = !!spec[:http3] if spec.key?(:http3)
           if spec[:tls_cert]
             item[:tls] = true
             item[:tls_cert] = spec[:tls_cert]
@@ -978,6 +984,17 @@ module Ferrox
       end
 
       @stream_input = !!resolve.call(stream_input, :stream_input)
+      resolved_http3 = if http3.equal?(UNSET)
+        defined?(primary_http3) && !primary_http3.nil? ? !!primary_http3 : !!resolve.call(http3, :http3)
+      else
+        !!http3
+      end
+      @http3 = resolved_http3
+      has_any_tls = !@tls_cert.nil? || @extra_binds.any? { |b| b[:tls] || b[:tls_cert] }
+      if @http3 && !has_any_tls
+        raise ArgumentError, "http3 requires TLS (tls_cert and tls_key, or ssl_bind)"
+      end
+      @h3_ports = []
 
       @native_options = {
         max_connections: @max_connections,
@@ -989,6 +1006,7 @@ module Ferrox
         shutdown_timeout: @shutdown_timeout,
         max_body_size: @max_body_size,
         stream_input: @stream_input,
+        http3: @http3,
         queue_depth: @queue_depth,
         unix: @unix,
         proxy_protocol: Ferrox::Configuration.proxy_protocol_to_native(@proxy_protocol),
@@ -1010,6 +1028,7 @@ module Ferrox
       raw_fs = resolve.call(fiber_scheduler, :fiber_scheduler)
       cors = resolve.call(cors, :cors)
       @ports = []
+      @h3_ports = []
       @workers = Integer(workers)
       raise ArgumentError, "workers must be positive (got #{@workers})" if @workers <= 0
 
@@ -1463,6 +1482,7 @@ module Ferrox
       Native.server_set_immediate_halt(sid) if force
       Native.server_stop(sid)
       @draining_server_id = nil
+      @h3_ports = []
       ractor_list, thread_list = @workers_mutex.synchronize do
         r = @ractors.compact
         @ractors.clear
@@ -1827,7 +1847,7 @@ module Ferrox
     def self.dispatch_request(worker, cid, env, app, allow_full_hijack = true, early_hints = false)
       hijack = nil
       req_input = env["rack.input"]
-      if allow_full_hijack && env["SERVER_PROTOCOL"] != "HTTP/2" && env["rack.url_scheme"] != "https"
+      if allow_full_hijack && !%w[HTTP/2 HTTP/3].include?(env["SERVER_PROTOCOL"]) && env["rack.url_scheme"] != "https"
         hijack = Hijack.new(worker, cid, env)
         env[RACK_HIJACK] = hijack
       end
@@ -2040,7 +2060,7 @@ module Ferrox
               req_input = env["rack.input"]
               stream_committed = false
               status = nil
-              if allow_full_hijack && env["SERVER_PROTOCOL"] != "HTTP/2" && env["rack.url_scheme"] != "https"
+              if allow_full_hijack && !%w[HTTP/2 HTTP/3].include?(env["SERVER_PROTOCOL"]) && env["rack.url_scheme"] != "https"
                 pooled_hijack.reset!(cid, env)
                 env[RACK_HIJACK] = pooled_hijack
                 hijack = pooled_hijack
@@ -2240,7 +2260,7 @@ module Ferrox
                 loop do
                   req_hijack = nil
                   req_input = env["rack.input"]
-                  if allow_full_hijack && env["SERVER_PROTOCOL"] != "HTTP/2" && env["rack.url_scheme"] != "https"
+                  if allow_full_hijack && !%w[HTTP/2 HTTP/3].include?(env["SERVER_PROTOCOL"]) && env["rack.url_scheme"] != "https"
                     fiber_hijack.reset!(cid, env)
                     env[RACK_HIJACK] = fiber_hijack
                     req_hijack = fiber_hijack
@@ -2666,6 +2686,7 @@ module Ferrox
 
       @server_id, @port = Native.server_start(@host, @port, @workers, @cors_rules, opts)
       @ports = Native.server_bound_ports(@server_id)
+      @h3_ports = Native.server_h3_ports(@server_id)
       Native.init_env_cache(
         @host,
         @port.to_s,
@@ -4447,6 +4468,7 @@ module Ferrox
           if sym.key?(:tls)
             item[:tls] = !!sym[:tls]
           end
+          item[:http3] = !!sym[:http3] if sym.key?(:http3)
           b_cert = sym[:tls_cert]&.to_s
           b_key = sym[:tls_key]&.to_s
           b_ca = sym[:tls_ca] && !sym[:tls_ca].to_s.empty? ? sym[:tls_ca].to_s : nil

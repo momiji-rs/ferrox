@@ -391,6 +391,7 @@ module Ferrox
         if entry.key?(:proxy_protocol) && !@options.key?(:proxy_protocol)
           @options[:proxy_protocol] = entry[:proxy_protocol]
         end
+        @options[:http3] = entry[:http3] if entry.key?(:http3) && !@options.key?(:http3)
         if entry[:tls]
           @options[:tls_cert] ||= entry[:tls_cert]
           @options[:tls_key] ||= entry[:tls_key]
@@ -402,7 +403,7 @@ module Ferrox
       self
     end
 
-    def ssl_bind(host_or_ip, port_num, cert:, key:, ca: nil, verify_client: nil, sni: nil, proxy_protocol: UNSET)
+    def ssl_bind(host_or_ip, port_num, cert:, key:, ca: nil, verify_client: nil, sni: nil, proxy_protocol: UNSET, http3: UNSET)
       first_bind = @binds.empty?
       validated_port = self.class.validate_port(port_num)
       cert_s = cert.to_s
@@ -429,6 +430,7 @@ module Ferrox
       unless proxy_protocol.equal?(UNSET)
         entry[:proxy_protocol] = self.class.validate_proxy_protocol(proxy_protocol)
       end
+      entry[:http3] = !!http3 unless http3.equal?(UNSET)
 
       if first_bind
         host(entry[:host])
@@ -441,6 +443,7 @@ module Ferrox
         if entry.key?(:proxy_protocol) && !@options.key?(:proxy_protocol)
           @options[:proxy_protocol] = entry[:proxy_protocol]
         end
+        @options[:http3] = entry[:http3] if entry.key?(:http3) && !@options.key?(:http3)
       end
 
       @binds << entry
@@ -574,6 +577,12 @@ module Ferrox
       return @options[:stream_input] if val.equal?(UNSET)
 
       @options[:stream_input] = !!val
+    end
+
+    def http3(val = UNSET)
+      return @options[:http3] if val.equal?(UNSET)
+
+      @options[:http3] = !!val
     end
 
     def proxy_protocol(val = UNSET)

@@ -656,10 +656,57 @@ pub fn load_tls_config_with_sni(
     ca_path: Option<&str>,
     client_auth: ClientAuthMode,
 ) -> Result<Arc<ServerConfig>, String> {
+    load_tls_config_with_sni_alpn(
+        cert_path,
+        key_path,
+        sni_certs,
+        ca_path,
+        client_auth,
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        false,
+    )
+}
+
+#[allow(deprecated)]
+pub fn load_h3_tls_config_with_sni(
+    cert_path: &str,
+    key_path: &str,
+    sni_certs: &[TlsCertPair],
+    ca_path: Option<&str>,
+    client_auth: ClientAuthMode,
+) -> Result<Arc<ServerConfig>, String> {
+    load_tls_config_with_sni_alpn(
+        cert_path,
+        key_path,
+        sni_certs,
+        ca_path,
+        client_auth,
+        vec![b"h3".to_vec()],
+        true,
+    )
+}
+
+#[allow(deprecated)]
+pub fn load_tls_config_with_sni_alpn(
+    cert_path: &str,
+    key_path: &str,
+    sni_certs: &[TlsCertPair],
+    ca_path: Option<&str>,
+    client_auth: ClientAuthMode,
+    alpn_protocols: Vec<Vec<u8>>,
+    tls13_only: bool,
+) -> Result<Arc<ServerConfig>, String> {
     let provider = Arc::new(default_provider());
-    let base = ServerConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS protocol config failed: {e}"))?;
+    let base_builder = ServerConfig::builder_with_provider(Arc::clone(&provider));
+    let base = if tls13_only {
+        base_builder
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| format!("TLS 1.3 protocol config failed: {e}"))?
+    } else {
+        base_builder
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS protocol config failed: {e}"))?
+    };
 
     let wants_certs = match client_auth {
         ClientAuthMode::None => base.with_no_client_auth(),
@@ -726,7 +773,7 @@ pub fn load_tls_config_with_sni(
         wants_certs.with_cert_resolver(resolver)
     };
 
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config.alpn_protocols = alpn_protocols;
 
     Ok(Arc::new(config))
 }

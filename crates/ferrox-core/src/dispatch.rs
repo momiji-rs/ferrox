@@ -583,6 +583,8 @@ pub struct ParsedRequest {
     pub keep_alive: bool,
     pub is_head: bool,
     pub is_tls: bool,
+    pub is_h3: bool,
+    pub h3_alt_svc_port: u16,
     pub client_cert_verified: bool,
     pub remote_addr: Option<Arc<str>>,
     pub pending_cors: Option<PendingCors>,

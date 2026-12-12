@@ -58,7 +58,9 @@ fn extract_access_log_meta(req: &ParsedRequest, queue_wait_ns: u64) -> Box<Acces
     };
     let path = String::from_utf8_lossy(req.path_info.slice(raw)).into_owned();
     let query = String::from_utf8_lossy(req.query_string.slice(raw)).into_owned();
-    let protocol = if req.h2_stream_id != 0 {
+    let protocol = if req.is_h3 {
+        "HTTP/3"
+    } else if req.h2_stream_id != 0 {
         "HTTP/2"
     } else if req.http11 {
         "HTTP/1.1"
@@ -143,6 +145,8 @@ struct RequestMeta {
     http11: bool,
     is_head: bool,
     is_tls: bool,
+    is_h3: bool,
+    h3_alt_svc_port: u16,
     chunked: bool,
     early_hints_sent: bool,
     stream_ctrl: Option<Arc<StreamControl>>,
@@ -453,6 +457,8 @@ impl NativeWorker {
             http11: req.http11,
             is_head: req.is_head,
             is_tls,
+            is_h3: req.is_h3,
+            h3_alt_svc_port: req.h3_alt_svc_port,
             chunked: false,
             early_hints_sent: false,
             stream_ctrl: None,
@@ -799,6 +805,8 @@ impl NativeWorker {
                 http11: m.http11,
                 is_head: m.is_head,
                 is_tls: m.is_tls,
+                is_h3: m.is_h3,
+                h3_alt_svc_port: m.h3_alt_svc_port,
                 chunked: false,
                 early_hints_sent: m.early_hints_sent,
                 stream_ctrl: None,
@@ -1333,7 +1341,7 @@ impl NativeWorker {
             if inner.in_flight_meta[idx].1.h2_stream_id != 0 {
                 return Err(Error::new(
                     ruby.exception_not_imp_error(),
-                    "full rack.hijack is not supported on HTTP/2 connections",
+                    "full rack.hijack is not supported on HTTP/2 or HTTP/3 connections",
                 ));
             }
             let meta = inner.in_flight_meta.swap_remove(idx).1;
@@ -1447,6 +1455,8 @@ impl NativeWorker {
                 http11: m.http11,
                 is_head: m.is_head,
                 is_tls: m.is_tls,
+                is_h3: m.is_h3,
+                h3_alt_svc_port: m.h3_alt_svc_port,
                 chunked: m.chunked,
                 early_hints_sent: true,
                 stream_ctrl: None,
@@ -1625,6 +1635,7 @@ fn collect_h2_headers(headers: RHash, meta: &RequestMeta) -> Result<Vec<(String,
     let mut saw_acao = false;
     let mut saw_acac = false;
     let mut saw_aceh = false;
+    let mut saw_alt_svc = false;
     let mut existing_vary: Option<String> = None;
     let has_cors = meta.pending_cors.is_some();
 
@@ -1645,6 +1656,8 @@ fn collect_h2_headers(headers: RHash, meta: &RequestMeta) -> Result<Vec<(String,
             saw_acac = true;
         } else if klower == "access-control-expose-headers" {
             saw_aceh = true;
+        } else if klower == "alt-svc" {
+            saw_alt_svc = true;
         } else if klower == "vary" && has_cors {
             if let Some(vs) = RString::from_value(val) {
                 let s = unsafe { std::str::from_utf8(vs.as_slice()) }
@@ -1708,6 +1721,13 @@ fn collect_h2_headers(headers: RHash, meta: &RequestMeta) -> Result<Vec<(String,
         }
     }
 
+    if meta.h3_alt_svc_port != 0 && !meta.is_h3 && !saw_alt_svc {
+        out.push((
+            "alt-svc".to_string(),
+            format!("h3=\":{}\"; ma=86400", meta.h3_alt_svc_port),
+        ));
+    }
+
     Ok(out)
 }
 
@@ -1730,6 +1750,7 @@ fn write_response_head(
     let mut saw_acao = false;
     let mut saw_acac = false;
     let mut saw_aceh = false;
+    let mut saw_alt_svc = false;
     let mut saw_content_length = false;
     let mut existing_vary: Option<String> = None;
     let has_cors = meta.pending_cors.is_some();
@@ -1754,6 +1775,8 @@ fn write_response_head(
             saw_acac = true;
         } else if kbytes.eq_ignore_ascii_case(b"access-control-expose-headers") {
             saw_aceh = true;
+        } else if kbytes.eq_ignore_ascii_case(b"alt-svc") {
+            saw_alt_svc = true;
         } else if kbytes.eq_ignore_ascii_case(b"vary") && has_cors {
             if let Some(vs) = RString::from_value(val) {
                 let s = unsafe { std::str::from_utf8(vs.as_slice()) }
@@ -1836,6 +1859,13 @@ fn write_response_head(
             write_buf.extend_from_slice(cors.vary.as_bytes());
         }
         write_buf.extend_from_slice(b"\r\n");
+    }
+
+    if meta.h3_alt_svc_port != 0 && !meta.is_h3 && !saw_alt_svc {
+        write_buf.extend_from_slice(b"alt-svc: h3=\":");
+        let mut pbuf = itoa::Buffer::new();
+        write_buf.extend_from_slice(pbuf.format(meta.h3_alt_svc_port).as_bytes());
+        write_buf.extend_from_slice(b"\"; ma=86400\r\n");
     }
 
     Ok((saw_content_length, effective_keep_alive))
@@ -1930,7 +1960,9 @@ fn build_rack_env(
     )?;
     env.aset(
         ruby.get_inner(es.k_server_protocol),
-        if req.h2_stream_id != 0 {
+        if req.is_h3 {
+            ruby.get_inner(es.v_http3)
+        } else if req.h2_stream_id != 0 {
             ruby.get_inner(es.v_http2)
         } else if req.http11 {
             ruby.get_inner(es.v_http11)

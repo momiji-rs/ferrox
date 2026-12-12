@@ -40,7 +40,8 @@ module Rackup
         [:access_log, nil, :access_log],
         [:access_log_format, nil, :access_log_format],
         [:fiber_scheduler, nil, :bool],
-        [:stream_input, nil, :bool]
+        [:stream_input, nil, :bool],
+        [:http3, nil, :bool]
       ].freeze
       private_constant :OPTION_SPECS
 
@@ -90,7 +91,8 @@ module Rackup
           "access_log_format=FORMAT" => "Access log format: json, clf, combined, or text (default: json)",
           "config_file=PATH" => "Path to Ferrox configuration file",
           "fiber_scheduler=BOOL" => "Enable per-worker Fiber Scheduler (default: true in :ractor, false in :threaded)",
-          "stream_input=BOOL" => "Enable full-duplex streaming rack.input with backpressure (default: false)"
+          "stream_input=BOOL" => "Enable full-duplex streaming rack.input with backpressure (default: false)",
+          "http3=BOOL" => "Enable opt-in HTTP/3 over QUIC (requires TLS; default: false)"
         }
       end
 

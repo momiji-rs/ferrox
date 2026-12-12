@@ -30,6 +30,8 @@ fn dummy_req_with_buf(req_id: u64, raw_buf: Vec<u8>) -> ParsedRequest {
         keep_alive: true,
         is_head: false,
         is_tls: false,
+        is_h3: false,
+        h3_alt_svc_port: 0,
         client_cert_verified: false,
         remote_addr: None,
         pending_cors: None,

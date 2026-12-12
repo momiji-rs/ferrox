@@ -7,6 +7,7 @@ pub mod cors;
 pub mod date;
 pub mod dispatch;
 pub mod h2;
+pub mod h3;
 pub mod http;
 pub mod metrics;
 pub mod proxy_protocol;

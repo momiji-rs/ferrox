@@ -1582,6 +1582,8 @@ pub fn h2_request_to_parsed(
         keep_alive: true,
         is_head,
         is_tls: false,
+        is_h3: false,
+        h3_alt_svc_port: 0,
         client_cert_verified: false,
         remote_addr: None,
         pending_cors,

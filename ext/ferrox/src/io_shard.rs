@@ -50,6 +50,7 @@ pub struct NewConn {
     pub remote_addr: Option<Arc<str>>,
     pub proxy_mode: ProxyProtocolMode,
     pub pending_tls: Option<Arc<ServerConfig>>,
+    pub h3_port: u16,
 }
 
 pub struct InputResume {
@@ -118,6 +119,7 @@ impl IoShardHandle {
         remote_addr: Option<Arc<str>>,
         proxy_mode: ProxyProtocolMode,
         pending_tls: Option<Arc<ServerConfig>>,
+        h3_port: u16,
     ) {
         self.active_conns.fetch_add(1, Ordering::Relaxed);
         {
@@ -126,6 +128,7 @@ impl IoShardHandle {
                 remote_addr,
                 proxy_mode,
                 pending_tls,
+                h3_port,
             });
         }
         self.pending.fetch_add(1, Ordering::SeqCst);
@@ -274,14 +277,17 @@ struct Conn {
     h2_write_credits: Vec<(Arc<StreamControl>, usize)>,
     proxy_mode: ProxyProtocolMode,
     pending_tls: Option<Arc<ServerConfig>>,
+    h3_port: u16,
 }
 
 impl Conn {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         stream: ConnStream,
         remote_addr: Option<Arc<str>>,
         proxy_mode: ProxyProtocolMode,
         pending_tls: Option<Arc<ServerConfig>>,
+        h3_port: u16,
         gen: u16,
         read_buf: Vec<u8>,
         now: Instant,
@@ -320,6 +326,7 @@ impl Conn {
             h2_write_credits: Vec::new(),
             proxy_mode,
             pending_tls,
+            h3_port,
         }
     }
 }
@@ -688,6 +695,7 @@ impl ShardRunner {
                     nc.remote_addr,
                     nc.proxy_mode,
                     nc.pending_tls,
+                    nc.h3_port,
                     gen,
                     read_buf,
                     now,
@@ -1594,6 +1602,7 @@ impl ShardRunner {
 
         conn.keep_alive = head.keep_alive;
         let is_tls = conn.stream.is_tls();
+        let h3_alt_svc_port = if is_tls { conn.h3_port } else { 0 };
         let client_cert_verified = conn.stream.has_verified_client_cert();
         let remote_addr = conn.remote_addr.clone();
         let (decoded_body, body_file) = match finished {
@@ -1619,6 +1628,8 @@ impl ShardRunner {
             keep_alive: head.keep_alive,
             is_head: head.is_head,
             is_tls,
+            is_h3: false,
+            h3_alt_svc_port,
             client_cert_verified,
             remote_addr,
             pending_cors,
@@ -2678,21 +2689,24 @@ impl ShardRunner {
                     let sid = h2_req.stream_id;
                     let req_id = pack_req_id(self.shard_id, conn_gen, conn_id);
                     let raw_buf = self.take_buf();
-                    let (is_tls, client_cert_verified, remote_addr) = self
+                    let (is_tls, client_cert_verified, remote_addr, h3_alt_svc_port) = self
                         .conns
                         .get(conn_id)
                         .and_then(|c| c.as_ref())
-                        .map_or((false, false, None), |c| {
+                        .map_or((false, false, None, 0), |c| {
+                            let tls = c.stream.is_tls();
                             (
-                                c.stream.is_tls(),
+                                tls,
                                 c.stream.has_verified_client_cert(),
                                 c.remote_addr.clone(),
+                                if tls { c.h3_port } else { 0 },
                             )
                         });
                     let mut parsed =
                         h2_request_to_parsed(h2_req, req_id, &self.server.cors, raw_buf);
                     parsed.enqueued_at_ns = self.server.elapsed_ns();
                     parsed.is_tls = is_tls;
+                    parsed.h3_alt_svc_port = h3_alt_svc_port;
                     parsed.client_cert_verified = client_cert_verified;
                     parsed.remote_addr = remote_addr;
                     match self.server.dispatcher.try_dispatch(parsed) {

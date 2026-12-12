@@ -6,6 +6,8 @@ mod cache;
 mod control;
 mod env_strings;
 mod gvl;
+mod h3_client;
+mod h3_shard;
 mod io_shard;
 mod logger;
 mod server;
@@ -51,6 +53,16 @@ fn gc_audit_info(ruby: &Ruby) -> Result<RHash, Error> {
     bs_entry.aset(ruby.to_symbol("thread_safe_free_ready"), true)?;
     classes.push(bs_entry)?;
 
+    let h3c_entry = ruby.hash_new();
+    h3c_entry.aset(ruby.to_symbol("class_name"), "Ferrox::Native::H3Client")?;
+    h3c_entry.aset(ruby.to_symbol("free_immediately"), true)?;
+    h3c_entry.aset(ruby.to_symbol("wb_protected"), true)?;
+    h3c_entry.aset(ruby.to_symbol("size_reporting"), true)?;
+    h3c_entry.aset(ruby.to_symbol("send_sync"), true)?;
+    h3c_entry.aset(ruby.to_symbol("holds_ruby_values"), false)?;
+    h3c_entry.aset(ruby.to_symbol("thread_safe_free_ready"), true)?;
+    classes.push(h3c_entry)?;
+
     info.aset(ruby.to_symbol("typed_data_classes"), classes)?;
     Ok(info)
 }
@@ -90,6 +102,7 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
         "server_bound_ports",
         function!(server::server_bound_ports, 1),
     )?;
+    native.define_singleton_method("server_h3_ports", function!(server::server_h3_ports, 1))?;
     native.define_singleton_method("server_stop", function!(server::server_stop, 1))?;
     native.define_singleton_method(
         "server_reopen_access_log",
@@ -373,11 +386,38 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
         method!(body_stream::NativeBodyStream::trailers, 0),
     )?;
 
+    let h3c_class = native.define_class("H3Client", ruby.class_object())?;
+    h3c_class
+        .define_singleton_method("connect", function!(h3_client::NativeH3Client::connect, 3))?;
+    h3c_class.define_method("request", method!(h3_client::NativeH3Client::request, 5))?;
+    h3c_class.define_method(
+        "batch_requests",
+        method!(h3_client::NativeH3Client::batch_requests, 1),
+    )?;
+    h3c_class.define_method(
+        "open_stream",
+        method!(h3_client::NativeH3Client::open_stream, 3),
+    )?;
+    h3c_class.define_method(
+        "send_data",
+        method!(h3_client::NativeH3Client::send_data, 3),
+    )?;
+    h3c_class.define_method(
+        "send_trailers",
+        method!(h3_client::NativeH3Client::send_trailers, 2),
+    )?;
+    h3c_class.define_method(
+        "read_chunk",
+        method!(h3_client::NativeH3Client::read_chunk, 2),
+    )?;
+    h3c_class.define_method("close", method!(h3_client::NativeH3Client::close, 0))?;
+
     // Eagerly initialize Magnus's TypedData class cache on the Main Ractor
     // so Worker Ractors never race on OnceLock during YJIT Ractor spawn barriers.
     let _ = <worker::NativeWorker as magnus::TypedData>::class(ruby);
     let _ = <ws::NativeWebSocket as magnus::TypedData>::class(ruby);
     let _ = <body_stream::NativeBodyStream as magnus::TypedData>::class(ruby);
+    let _ = <h3_client::NativeH3Client as magnus::TypedData>::class(ruby);
 
     Ok(())
 }
